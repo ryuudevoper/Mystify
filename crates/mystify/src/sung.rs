@@ -250,6 +250,21 @@ pub fn rows(l: &lyrics::Lyrics, duration: u64) -> Vec<Row> {
     out
 }
 
+/// Whether nobody sings for a while at row `n`: between lines, before the first or after the last.
+pub fn alone(rows: &[Row], n: usize, now: u64, duration: u64) -> bool {
+    const LEAST: u64 = 5000;
+    const EARLY: u64 = 900;
+    let r = &rows[n];
+    let (from, until) = if r.line.is_none() {
+        (r.from, r.until)
+    } else if n + 1 == rows.len() {
+        (r.words.last().map_or(r.until, |w| w.until) + 1500, duration)
+    } else {
+        return false;
+    };
+    until.saturating_sub(from) >= LEAST && now >= from && now + EARLY < until
+}
+
 /// Focuses the primary row for smooth scrolling. Keeps scroll anchored on an
 /// earlier still-singing lead line when the latest row is a supporting vocal,
 /// has already finished, or is a shorter ad-lib nested inside that lead's span.
@@ -503,6 +518,17 @@ mod tests {
         assert_eq!(indices, vec![0, 1, 2]);
         assert_eq!(next_supporting_transition(&l, 16_000), Some(1_000));
         assert_eq!(next_supporting_transition(&l, 18_000), Some(3_000));
+    }
+
+    #[test]
+    fn nobody_sings_between_lines_and_at_the_end() {
+        let row = |line, from, until| Row { line, from, until, words: Vec::new() };
+        let all = [row(None, 0, 8000), row(Some(0), 8000, 12_000), row(None, 12_000, 15_000), row(Some(1), 15_000, 18_000)];
+        assert!(alone(&all, 0, 100, 40_000) && !alone(&all, 0, 7500, 40_000), "closed before the voice begins");
+        assert!(!alone(&all, 1, 9000, 40_000));
+        assert!(!alone(&all, 2, 12_500, 40_000), "a short breath");
+        assert!(!alone(&all, 3, 16_000, 40_000) && alone(&all, 3, 20_000, 40_000));
+        assert!(!alone(&all, 3, 20_000, 22_000));
     }
 
     #[test]

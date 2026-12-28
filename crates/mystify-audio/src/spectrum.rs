@@ -91,9 +91,56 @@ impl Spectrum {
     }
 }
 
+/// How strong the kick and the bass are, from the samples since the last look.
+#[derive(Default)]
+pub struct Bass {
+    last: usize,
+    low: [f32; 2],
+}
+impl Bass {
+    /// `None` while no new samples have come.
+    pub fn read(&mut self, eq: &EqShared) -> Option<f32> {
+        const CUTOFF: f32 = 110.;
+        let tap = &eq.tap;
+        tap.lease.store(24, Ordering::Relaxed);
+        let h = tap.head.load(Ordering::Acquire);
+        // The older half of the ring may be written over while it is read.
+        let count = h.wrapping_sub(self.last).min(N);
+        self.last = h;
+        if count == 0 {
+            return None;
+        }
+        let part = 1. - (-std::f32::consts::TAU * CUTOFF / eq.sample_rate().max(8000) as f32).exp();
+        let mut power = 0.;
+        for i in 0..count {
+            let bits = tap.ring[h.wrapping_sub(count).wrapping_add(i) % CAP].load(Ordering::Relaxed);
+            let x = (f32::from_bits(bits as u32) + f32::from_bits((bits >> 32) as u32)) * 0.5;
+            self.low[0] += (if x.is_finite() { x } else { 0. } - self.low[0]) * part;
+            self.low[1] += (self.low[0] - self.low[1]) * part;
+            power += self.low[1] * self.low[1];
+        }
+        Some((power / count as f32).sqrt())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bass_hears_low_tones_only() {
+        let level = |hz: f32| {
+            let (eq, mut bass) = (EqShared::new(), Bass::default());
+            assert_eq!(bass.read(&eq), None);
+            for i in 0..N {
+                let x = (i as f32 * std::f32::consts::TAU * hz / eq.sample_rate() as f32).sin() * 0.5;
+                eq.tap.push(&[x, x]);
+            }
+            let level = bass.read(&eq).unwrap();
+            assert_eq!(bass.read(&eq), None);
+            level
+        };
+        assert!(level(60.) > 0.2 && level(2000.) < 0.01);
+    }
     #[test]
     fn locates_antiphase_tone_and_sleeps_when_hidden() {
         let eq = EqShared::new();

@@ -265,6 +265,8 @@ pub struct Snapshot {
     pub ab_available: bool,
     pub ab: mystify_player::AbRepeat,
     pub lyrics: LyricsPanel,
+    /// The colors of the cover move behind the lyrics.
+    pub live: Option<living::Wash>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MiniAction {
@@ -365,6 +367,7 @@ pub struct LyricsPanel {
     pub offline:bool,
     pub page:Option<Arc<Page>>,
     pub scale:f32,
+    pub translated:bool,
     /// How much earlier the lines come, in milliseconds.
     pub offset:i64,
 }
@@ -432,7 +435,7 @@ impl MiniLyricsCache{
             }
         }
         if self.worker.is_some(){ctx.request_repaint_after(Duration::from_millis(80));}
-        LyricsPanel{open:true,local:true,loading:self.requested&&self.path.is_some()&&!self.ready,
+        LyricsPanel{open:true,local:true,translated:false,loading:self.requested&&self.path.is_some()&&!self.ready,
             can_load:self.path.is_some()&&(!self.requested||self.ready&&self.page.is_none()),offline:false,page:self.page.clone(),offset:0,scale:0.}
     }
 }
@@ -570,7 +573,8 @@ fn marker_start(ab:mystify_player::AbRepeat)->Option<u64> {
 fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
     use rust_glass::{accessibility::Role,widgets::scroll::{scroll_to,set_scroll_offset}};
     use std::rc::Rc;
-    surface(ui,a,16.,0.22);
+    let live=snapshot.live;
+    if live.is_none(){surface(ui,a,16.,0.22);}
     text(ui,sub(a,10.,3.,a.width()-20.,25.),tr("Lyrics"),13.,Weight::Bold,WHITE);
     let b=sub(a,10.,33.,a.width()-20.,(a.height()-42.).max(1.));
     let page=snapshot.lyrics.page.as_ref();
@@ -610,10 +614,14 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
     let font_size=17.*if snapshot.lyrics.scale>0.{snapshot.lyrics.scale}else{1.};
     ui.in_rect(("mini-lyrics",snapshot.track_key.as_str(),page_id),b,|ui|{
         let style=TextStyle::new(font_size).weight(Weight::Bold).wrap((b.width()-12.).max(8.));
-        let id=ui.make_id(("lyrics-metrics",b.width().to_bits(),font_size.to_bits(),lines.len()));
+        let small=TextStyle{size:(font_size*0.72).max(11.),weight:Weight::Medium,..style};
+        let translated=snapshot.lyrics.translated;
+        let below=|line:&lyrics::LyricLine|line.translation.clone().filter(|t|translated&&!t.trim().is_empty());
+        let id=ui.make_id(("lyrics-metrics",b.width().to_bits(),font_size.to_bits(),lines.len(),translated));
         let heights:Rc<Vec<f32>>=ui.ctx.try_get(id).unwrap_or_else(||{
             let v:Rc<Vec<f32>>=Rc::new(lines.iter().map(|line|
-                ui.layout_text(&line.words,&style).size.y.max(font_size)+12.).collect());
+                ui.layout_text(&line.words,&style).size.y.max(font_size)+12.
+                    +below(line).map_or(0.,|t|ui.layout_text(&t,&small).size.y+2.)).collect());
             ui.ctx.set(id,v.clone());v
         });
         let manual=ui.make_id("manual");
@@ -626,6 +634,11 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
         let tail=if synced{(b.height()-heights.last().copied().unwrap_or(0.)).max(0.)*0.5}else{0.};
         let n=active.filter(|&n|n<lines.len()).unwrap_or(0);
         let last=ui.ctx.try_get::<usize>(id.with("last"));
+        // Sharp for whoever reads ahead.
+        let reading=ui.ctx.time<resume;
+        if live.is_some()&&reading {
+            ui.ctx.request_repaint_after(std::time::Duration::from_secs_f64((resume-ui.ctx.time).max(0.02)));
+        }
         ScrollArea::new().id("mini-lyric-lines").height(b.height()).fade(8.,8.).show(ui,|ui|{
             ui.spacing=0.;ui.space(lead);
             for (i,line) in lines.iter().enumerate(){
@@ -633,10 +646,26 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
                 if !ui.clip.intersects(&r){continue;}
                 let on=synced&&sung::is_line_active(l,i,active,now_ms);
                 let words=if line.words.trim().is_empty(){"· · ·"}else{line.words.as_str()};
-                let color=if !synced||on{WHITE}else{MUTED.fade(0.66)};
+                let lit=if on{1.}else{0.};
+                let (lit,soft)=match live {
+                    Some(wash)=>(
+                        ui.ctx.animate_bool(id.with(("lit",i)),on,Tuning::new(0.42,0.86)).clamp(0.,1.),
+                        ui.ctx.animate_bool(id.with(("soft",i)),wash.blur&&synced&&!on&&!reading,Tuning::new(0.42,1.)).clamp(0.,1.)),
+                    None=>(lit,0.),
+                };
+                let dim=if live.is_some(){Color::white(0.5)}else{MUTED.fade(0.66)};
+                let color=if !synced{WHITE}else{dim.lerp(WHITE,lit)};
                 let layout=ui.layout_text(words,&style);
-                let x=if l.is_rtl{r.right()-layout.size.x-4.}else{r.left()+4.};
-                ui.painter().text(vec2(x,r.center().y-layout.size.y*0.5),&layout,color);
+                let meaning=below(line).map(|t|ui.layout_text(&t,&small));
+                let left=|w:f32|if l.is_rtl{r.right()-w-4.}else{r.left()+4.};
+                let top=r.center().y-(layout.size.y+meaning.as_ref().map_or(0.,|m|m.size.y+2.))*0.5;
+                let reach=living::softness(i.abs_diff(n));
+                let at=vec2(left(layout.size.x),top);
+                verse::soft_text(ui,at,&layout,color,1.,at,soft,reach);
+                if let Some(m)=&meaning {
+                    let at=vec2(left(m.size.x),top+layout.size.y+2.);
+                    verse::soft_text(ui,at,m,color.fade(0.78),1.,at,soft,reach);
+                }
                 let aid=ui.make_id(("mini-lyric-line",i));
                 if let Some(node)=ui.access(aid,Role::Label,r){node.label(words).selected(on);}
             }
@@ -678,6 +707,7 @@ pub fn draw(
     // the client edges; a GDI region would disable antialiased corners.
     // Keep the glass rim and refraction outside the client area. DWM owns the edge.
     Panel::new("mini-player",a.expand(32.)).padding(32.).corner(0.).show(ctx,|ui| {
+        if let Some(wash)=&snapshot.live {living::paint(ui,a.expand(1.),0.,false,1.,wash);}
         if cover {
             // Glass antialiases even square edges. Put its coverage ramp
             // one physical pixel outside the viewport at every scale.
@@ -700,9 +730,9 @@ pub fn draw(
             ui.painter().stroke(art.shrink(0.5),radius,1.,Color::white(0.12));
         }
         let meta_artist=if snapshot.loading {tr("Loading track…")} else {&snapshot.artist};
-        text(ui,l.title,&snapshot.title,if cover{18.}else{14.},Weight::Bold,if cover{WHITE}else{text_color()});
+        text(ui,l.title,&snapshot.title,if cover{18.}else{14.},Weight::Bold,if cover||snapshot.live.is_some(){WHITE}else{text_color()});
         text(ui,l.artist,meta_artist,if cover{13.}else{11.},Weight::Regular,
-            if cover{Color::white(0.86)}else{muted_color()});
+            if cover||snapshot.live.is_some(){Color::white(0.86)}else{muted_color()});
         label_node(ui,"mini-title-label",l.title,&snapshot.title);
         label_node(ui,"mini-artist-label",l.artist,meta_artist);
         if icon(ui,"mini-restore",l.restore,Icon::ArrowsOut,tr("Restore window"),false) {
@@ -800,8 +830,9 @@ pub fn draw(
         }
         let displayed=if can_seek { (f64::from(pos)*duration as f64).round() as u64 }
             else { snapshot.position_ms.min(duration) };
-        center(ui,l.elapsed,&format_ms(displayed),10.,Weight::Medium,MUTED);
-        center(ui,l.duration,&format_ms(duration),10.,Weight::Medium,MUTED);
+        let time=if snapshot.live.is_some(){Color::white(0.8)}else{MUTED};
+        center(ui,l.elapsed,&format_ms(displayed),10.,Weight::Medium,time);
+        center(ui,l.duration,&format_ms(duration),10.,Weight::Medium,time);
         if snapshot.lyrics.open && a.bottom()>compact.bottom()+44. {
             let panel=rect(a.left()+12.,compact.bottom()+3.,a.width()-24.,a.bottom()-compact.bottom()-13.);
             if mini_lyrics_panel(ui,panel,snapshot){action=Some(MiniAction::LoadLyrics);}
@@ -855,6 +886,7 @@ impl Desk {
                         self.v.mini_lyrics.clear();
                         let key=Route::Lyrics(t.uri.clone());
                         let mut panel=LyricsPanel{open:true,page:self.pages.get(&key).cloned(),..Default::default()};
+                        if let Some(page)=&panel.page {self.translate(t,page);}
                         if remote_lyrics_route(&t.uri).is_some() {
                             if self.v.offline && panel.page.is_none() {
                                 panel.offline=true;
@@ -870,6 +902,7 @@ impl Desk {
                 }else{self.v.mini_lyrics.clear();LyricsPanel{open:true,..Default::default()}};
                 panel.scale=scale;
                 panel.offset=song.as_ref().map_or(0,|t|self.extra.effective_lyric_offset(&t.uri));
+                panel.translated=self.extra.lively(self.extra.no_lyric_translation);
                 panel
             };
         let snap=Snapshot {
@@ -882,6 +915,7 @@ impl Desk {
             can_seek:caps.seek,can_volume:caps.volume,position_ms:self.audio.position_ms,
             duration_ms:self.audio.duration_ms,volume,ab_available:self.ab_available(),ab:self.audio.ab_repeat,
             lyrics:lyric_panel,
+            live:(lyrics_open&&self.living()&&!self.extra.no_lyric_mini).then(||self.wash(ctx.time,ctx.theme.reduce_motion)),
         };
         draw(ctx,glow,&snap,|ui,a| {
             if let Some(t)=&song {
@@ -1142,7 +1176,7 @@ mod tests {
                 title:"Night Drive — Extended Mix".into(),artist:"Synthetic local fixture".into(),
                 playing:true,loading:false,has_track:true,can_toggle:true,can_previous:true,can_next:true,
                 can_seek:true,can_volume:true,position_ms:42000,duration_ms:225000,volume:0.65,
-                ab_available:true,ab:AbRepeat::Off,lyrics:LyricsPanel::default(),
+                ab_available:true,ab:AbRepeat::Off,lyrics:LyricsPanel::default(),live:None,
             }};
             host.step(&mut app,0.05,&[E::Focus(true)]);
             for _ in 0..8 {host.step(&mut app,0.05,&[])}
@@ -1288,13 +1322,17 @@ mod tests {
             }
         }}
         i18n::set(i18n::Language::English);
-        for (w,h,dpi) in [(320,388,1.),(400,485,1.25),(640,776,2.),(472,388,1.),(944,776,2.)]{
+        let orange=living::from_one(Color::hex(0xd8743a));
+        let wash=living::Wash{goal:orange,playing:true,still:false,beat:0.5,blur:true,eco:false,song:0,sure:true,spread:true,solo:false};
+        for (w,h,dpi,live) in [(320,388,1.,None),(400,485,1.25,None),(640,776,2.,None),(472,388,1.,None),(944,776,2.,None),
+            (320,388,1.,Some(wash)),(944,776,2.,Some(wash))]{
             let mut host=Headless::new(w,h,dpi).unwrap();
             host.ctx.theme.dark=true;host.ctx.set_accessibility(true);
             let glow=super::glow(&mut host.ctx);
             let lines=b"[00:00]The room is quiet, the night is blue
 [00:05]A little light moves through the air
 [00:10]We follow the road past sleeping lights
+[00:10]Seguimos a estrada entre luzes que dormem
 [00:15]The morning waits beyond the hill
 [00:20]A new day slowly starts";
             let page=Arc::new(Page::Lyrics(lyrics::parse_lrc(true,lines).unwrap()));
@@ -1304,7 +1342,7 @@ mod tests {
                 playing:true,loading:false,has_track:true,can_toggle:true,can_previous:true,can_next:true,
                 can_seek:true,can_volume:true,position_ms:1000,duration_ms:24000,volume:0.68,
                 ab_available:false,ab:mystify_player::AbRepeat::Off,
-                lyrics:LyricsPanel{page:Some(page),local:true,..Default::default()},
+                lyrics:LyricsPanel{page:Some(page),local:true,translated:true,..Default::default()},live,
             }};
             host.step(&mut app,0.05,&[E::Focus(true)]);
             for _ in 0..5{host.step(&mut app,0.05,&[]);}
@@ -1321,7 +1359,7 @@ mod tests {
             assert!(!selected(&host,"The room is quiet, the night is blue"));
             if let Some(dir)=std::env::var_os("MYSTIFY_MINI_SHOTS"){
                 image::RgbaImage::from_raw(w,h,host.pixels()).unwrap()
-                    .save(PathBuf::from(dir).join(format!("mini-lyrics-{w}x{h}@{dpi}.png"))).unwrap();
+                    .save(PathBuf::from(dir).join(format!("mini-lyrics-{w}x{h}@{dpi}{}.png",if live.is_some(){"-live"}else{""}))).unwrap();
             }
             app.snapshot.track_key="synthetic:lyrics:none".into();
             app.snapshot.lyrics.page=None;

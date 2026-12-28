@@ -1076,6 +1076,7 @@ struct ImageEntry {
     id: ImageId,
     bytes: usize,
     avg: u32,
+    tones: living::Tones,
     born: f64,
     seen: u64,
     aspect: f32,
@@ -1408,6 +1409,7 @@ impl Art {
             (Some(ctx.add_image(edge, edge, backdrop)), light)
         };
         self.bytes += size;
+        let tones = living::tones(&bytes);
         self.images.insert(
             u,
             ImageEntry {
@@ -1415,6 +1417,7 @@ impl Art {
                 blur,
                 id: ctx.add_image(w, h, bytes),
                 avg,
+                tones,
                 born,
                 seen: ctx.frame,
                 aspect: w as f32 / h as f32,
@@ -1579,6 +1582,10 @@ impl Art {
         };
         ui.painter().image(a, 0., entry.id, uv, WHITE);
         true
+    }
+    /// The colors that stand out in a cover, once it is here.
+    pub fn tones(&self, art: &ImageSet) -> Option<living::Tones> {
+        urls(art).find_map(|u| self.images.get(&*u).map(|i| i.tones))
     }
     pub fn color(&self, art: &ImageSet) -> Option<u32> {
         urls(art).find_map(|u| self.images.get(&*u).map(|i| i.avg))

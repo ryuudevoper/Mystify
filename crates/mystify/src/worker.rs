@@ -61,6 +61,8 @@ pub enum Event {
     LibraryFolder(String, u64, Result<Vec<LibraryItem>, &'static str>),
     Credits(String, Result<TrackCredits, &'static str>),
     Readings(String, Vec<mystify_core::readings::LineReading>),
+    /// What the lines of a song mean.
+    Translated(String, Vec<mystify_core::translations::Voices<Option<String>>>),
     ConnectTracks(Vec<String>, Vec<Track>),
     DownloadProgress(String, String, usize, usize),
     DownloadDone(String, DownloadOutcome),
@@ -857,6 +859,19 @@ impl Jobs {
     pub fn readings(&self, uri: String, lines: Vec<String>) {
         let j = self.clone();
         tokio::task::spawn_blocking(move || j.send(Event::Readings(uri, mystify_core::readings::read(&lines))));
+    }
+    pub fn translate(&self, song: Track, language: String, lines: Vec<mystify_core::translations::Voices<String>>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let work = mystify_core::translations::load_translation(&j.api, &song, &language, &lines);
+            if let Ok(Some(found)) = tokio::time::timeout(Duration::from_secs(20), work).await {
+                j.send(Event::Translated(song.uri, found))
+            } else if let Some(rest) = mystify_core::translations::resting() {
+                // Asked again after that if the song is still there.
+                tokio::time::sleep(rest).await;
+                j.send(Event::Translated(song.uri, Vec::new()))
+            }
+        });
     }
     pub fn credits(&self, uri: String) {
         let j = self.clone();

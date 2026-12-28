@@ -852,10 +852,7 @@ impl Desk {
     }
     /// Closes the lyrics where they lie over the page.
     fn uncover(&mut self) {
-        self.v.lyrics_open = false;
-        if css::spotify() && self.v.pane == Pane::Lyrics {
-            self.v.pane = Pane::None
-        }
+        self.close_lyrics()
     }
     pub fn switch(&mut self, r: Route) {
         self.v.menu = None;
@@ -2082,7 +2079,9 @@ impl Desk {
         self.v.startup_deferred_done = true;
         if !cfg!(test) {
             self.jobs.dj_access();
-            self.updater.check_quiet();
+            if self.extra.official_updates {
+                self.updater.check_quiet()
+            }
         }
         if !self.v.history_loading && self.v.history_at == 0. {
             self.v.history_loading = true;

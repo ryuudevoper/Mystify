@@ -580,14 +580,19 @@ impl Desk {
         let color = self.cover_color(Some((&song.art, song.color)));
         region(ctx, "lyrics-page", a, |ui| {
             ui.opacity = shown;
-            ui.painter().fill(a, 8., color);
+            if self.living() {
+                self.living_wash(ui, a, 8., false, 1.)
+            } else {
+                ui.painter().fill(a, 8., color)
+            }
             let pad = if a.width() < 700. { 24. } else { 64. };
             self.verse(ui, a.shrink2(vec2(pad, 16.)), song, self.audio.position_ms, true);
             if icon(ui, "close-lyrics", sub(a, a.width() - 48., 12., 36., 36.), Icon::Close, tr("Close panel"), false) {
-                self.v.lyrics_open = false;
-                if self.v.pane == Pane::Lyrics {
-                    self.v.pane = Pane::None
-                }
+                self.close_lyrics()
+            }
+            let side = self.v.pane == Pane::Details;
+            if !self.extra.no_living && icon(ui, "lyrics-side", sub(a, a.width() - 86., 12., 36., 36.), Icon::Sidebar, tr("Song details"), side) {
+                self.flip_lyrics_side()
             }
         })
     }

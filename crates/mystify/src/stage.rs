@@ -576,6 +576,9 @@ impl Desk {
             .unwrap_or_else(accent_color);
         region(ctx, "stage", area.translate(vec2(0., 12. * (1. - t))), |ui| {
             ui.opacity = t;
+            let wash = ui.ctx.animate_bool(Id::new("living-stage"), words && self.living(), Tuning::SMOOTH).clamp(0., 1.);
+            let screen = ui.ctx.screen;
+            self.living_wash(ui, screen, 0., true, wash * t);
             let a = ui.available();
             self.stage_visualizer(ui, a, vis_tint);
             if icon(ui, "down", sub(a, 0., 0., 40., 40.), Icon::ChevronDown, tr("Close player"), false) {
@@ -708,13 +711,20 @@ impl Desk {
             ctx.request_repaint();
         }
     }
+    /// Whether the Canvas of the current track is wanted and here.
+    pub fn has_video(&self) -> bool {
+        self.extra.canvas && !self.movie.frames.is_empty() && self.audio.now_playing.as_ref().is_some_and(|t| t.uri == self.movie.uri)
+    }
+    /// Whether it fills the side panel.
+    pub fn video_behind(&self) -> bool {
+        self.extra.lively(self.extra.no_side_video) && self.has_video()
+    }
     /// The Canvas of the current track when it has one and it is wanted, otherwise its cover.
     pub fn now_art(&mut self, ui: &mut Ui, a: Rect) {
-        let video = self.extra.canvas && !self.movie.frames.is_empty() && self.audio.now_playing.as_ref().is_some_and(|t| t.uri == self.movie.uri);
-        if video {
+        if self.has_video() {
             let clip = Rect::from_center_size(a.center(), vec2(a.height() * worker::VW as f32 / worker::VH as f32, a.height()));
             ui.painter().shadow(clip, 30., 25., Color::black(0.48));
-            self.movie.draw(ui, clip, self.audio.is_playing())
+            self.movie.draw(ui, clip, self.audio.is_playing(), (clip, 30., Default::default()))
         } else {
             self.now_cover(ui, a)
         }

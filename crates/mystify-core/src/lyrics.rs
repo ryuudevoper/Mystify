@@ -35,6 +35,8 @@ pub struct LyricLine {
     pub background_words: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_syllables: Vec<Syllable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_translation: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_background: bool,
 }
@@ -244,6 +246,10 @@ pub fn parse_lyrics(v: &Value) -> Option<Lyrics> {
             line.background_syllables.clear();
         }
     }
+    let language = l.get("language").and_then(|x| x.as_str());
+    if let Some(wanted) = crate::client::language_code().filter(|w| !same_language(language.unwrap_or(""), w)) {
+        add_alternative(&mut lines, l, &wanted);
+    }
     Some(Lyrics {
         sync_type,
         lines,
@@ -258,6 +264,118 @@ pub fn parse_lyrics(v: &Value) -> Option<Lyrics> {
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
     })
+}
+
+pub fn same_language(a: &str, b: &str) -> bool {
+    let primary = |s: &str| s.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    !a.is_empty() && primary(a) == primary(b)
+}
+
+/// Spotify sends a translation as another list with a text for every line.
+fn add_alternative(lines: &mut [LyricLine], lyrics: &Value, wanted: &str) {
+    let texts = lyrics.get("alternatives").and_then(Value::as_array).into_iter().flatten().find_map(|a| {
+        let language = a.get("language")?.as_str()?;
+        a.get("lines")?.as_array().filter(|_| same_language(language, wanted))
+    });
+    // Without a text for each line there is no telling which belongs where.
+    let Some(texts) = texts.filter(|t| t.len() == lines.len()) else { return };
+    for (line, text) in lines.iter_mut().zip(texts) {
+        let text = text.as_str().or_else(|| text.get("words")?.as_str()).unwrap_or("").trim();
+        if !letters(text).is_empty() && letters(text) != letters(&line.words) {
+            line.translation = Some(text.to_owned())
+        }
+    }
+}
+
+/// What is left of a line when spelling habits are taken away.
+pub(crate) fn letters(s: &str) -> Vec<char> {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Neighboring letters in order, to compare lines in any script.
+pub(crate) fn pairs(s: &str) -> Vec<(char, char)> {
+    let l = letters(s);
+    let mut pairs: Vec<_> = l.windows(2).map(|w| (w[0], w[1])).collect();
+    if let [one] = l[..] {
+        pairs.push((one, one))
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
+/// How much two lines have in common, from 0 to 1.
+pub(crate) fn likeness(a: &[(char, char)], b: &[(char, char)]) -> f32 {
+    let (mut i, mut j, mut same) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            _ => (i, j, same) = (i + 1, j + 1, same + 1),
+        }
+    }
+    2. * same as f32 / (a.len() + b.len()).max(1) as f32
+}
+
+/// Takes the translation of `from` over to the same song written down by someone else, who may
+/// break lines elsewhere. Lines are matched in order, and one that is not found stays without.
+fn carry_translation(from: &Lyrics, to: &mut Lyrics) {
+    const ALIKE: f32 = 0.72;
+    const SHAPES: [(usize, usize); 5] = [(1, 1), (1, 2), (2, 1), (1, 3), (3, 1)];
+    if !from.lines.iter().any(|l| l.translation.is_some()) || from.lines.len().max(to.lines.len()) > 600 {
+        return;
+    }
+    let source: Vec<&LyricLine> = from.lines.iter().filter(|l| !letters(&l.words).is_empty()).collect();
+    let target: Vec<usize> = (0..to.lines.len()).filter(|&i| !letters(&to.lines[i].words).is_empty()).collect();
+    let joined = |parts: &[String]| pairs(&parts.concat());
+    let whole = |l: &LyricLine| format!("{} {}", l.words, l.background_words.as_deref().unwrap_or(""));
+    let a: Vec<String> = source.iter().map(|l| whole(l)).collect();
+    let b: Vec<String> = target.iter().map(|&i| whole(&to.lines[i])).collect();
+    let group = |all: &[String], n: usize| -> Vec<Vec<(char, char)>> {
+        (0..all.len()).map(|i| if i + n <= all.len() { joined(&all[i..i + n]) } else { Vec::new() }).collect()
+    };
+    let (ga, gb) = ([1, 2, 3].map(|n| group(&a, n)), [1, 2, 3].map(|n| group(&b, n)));
+    let width = b.len() + 1;
+    // The best match of what follows line i of one and line j of the other, and how it begins.
+    let mut best = vec![(0f32, None::<(usize, usize)>); (a.len() + 1) * width];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            let skip = best[(i + 1) * width + j].0.max(best[i * width + j + 1].0);
+            let mut here = (skip, None);
+            for (n, m) in SHAPES {
+                if i + n > a.len() || j + m > b.len() {
+                    continue;
+                }
+                let (x, y) = (&ga[n - 1][i], &gb[m - 1][j]);
+                if x.len().min(y.len()) * 2 < x.len().max(y.len()) {
+                    continue;
+                }
+                let alike = likeness(x, y);
+                let score = alike * (x.len() + y.len()) as f32 + best[(i + n) * width + j + m].0;
+                if alike >= ALIKE && score > here.0 {
+                    here = (score, Some((n, m)))
+                }
+            }
+            best[i * width + j] = here;
+        }
+    }
+    for l in &mut to.lines {
+        l.translation = None
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match best[i * width + j].1 {
+            Some((n, m)) => {
+                let text: Vec<&str> = source[i..i + n].iter().filter_map(|l| l.translation.as_deref()).collect();
+                if !text.is_empty() {
+                    // Below the first of several lines, so that it is there when they begin.
+                    to.lines[target[j]].translation = Some(text.join(" "))
+                }
+                (i, j) = (i + n, j + m)
+            }
+            None if best[(i + 1) * width + j].0 >= best[i * width + j + 1].0 => i += 1,
+            None => j += 1,
+        }
+    }
 }
 
 fn parse_lrc_timestamp(s: &str) -> Option<u64> {
@@ -563,6 +681,7 @@ pub fn parse_ttml(bytes: &[u8]) -> Option<Lyrics> {
                                             syllables: std::mem::take(&mut lead_syls),
                                             background_words: (!bg.is_empty()).then_some(bg),
                                             background_syllables: std::mem::take(&mut bg_syls),
+                                            background_translation: None,
                                             is_background: false,
                                             translation: None,
                                         });
@@ -919,7 +1038,7 @@ fn normalize_match_name(value: &str) -> String {
     out.trim().to_owned()
 }
 
-fn clean_search_title(title: &str) -> String {
+pub(crate) fn clean_search_title(title: &str) -> String {
     let mut s = title.trim().to_owned();
     // Strip trailing " - Remastered ..." or " - Single/Radio Edit/Explicit/Clean"
     if let Some((head, tail)) = s.rsplit_once(" - ") {
@@ -1262,8 +1381,8 @@ async fn load_binilyrics(api: &ApiClient, title: &str, artist: &str, duration_ms
     Some(l)
 }
 
-struct CommunityCandidate {
-    lyrics: Lyrics,
+pub(crate) struct CommunityCandidate {
+    pub(crate) lyrics: Lyrics,
     /// True when the provider returned matching track title + artist metadata
     /// (or used an exact-match endpoint like LRCLIB `/api/get`).
     /// Candidates without verified metadata are only accepted when cross-verified
@@ -1430,6 +1549,7 @@ fn parse_lyricsplus(body: &Value, duration_ms: u64) -> Option<Lyrics> {
                 syllables: lead_syls,
                 background_words: (!bg_clean.is_empty()).then_some(bg_clean),
                 background_syllables: bg_syls,
+                background_translation: None,
                 is_background: false,
                 translation: None,
             });
@@ -1444,6 +1564,7 @@ fn parse_lyricsplus(body: &Value, duration_ms: u64) -> Option<Lyrics> {
                 syllables: bg_syls,
                 background_words: None,
                 background_syllables: Vec::new(),
+                background_translation: None,
                 is_background: true,
                 translation: None,
             });
@@ -1457,6 +1578,7 @@ fn parse_lyricsplus(body: &Value, duration_ms: u64) -> Option<Lyrics> {
                     syllables: Vec::new(),
                     background_words: None,
                     background_syllables: Vec::new(),
+                    background_translation: None,
                     is_background: false,
                     translation: None,
                 });
@@ -1567,7 +1689,7 @@ fn pick_lrclib_search(
     best.map(|(_, l)| l)
 }
 
-async fn load_lrclib(
+pub(crate) async fn load_lrclib(
     api: &ApiClient,
     title: &str,
     artist: &str,
@@ -1919,6 +2041,8 @@ fn pick_best_lyrics(
                     if align.shift_ms.abs() > 700 {
                         shift_lyrics(&mut c, align.shift_ms);
                     }
+                    carry_translation(&sp, &mut c);
+                    c.language = c.language.or(sp.language);
                     c
                 }
                 None => sp,
@@ -2085,9 +2209,13 @@ async fn load_spotify(api: &ApiClient, track_uri: &str) -> Result<Lyrics, Spotif
     let id = track_uri
         .strip_prefix("spotify:track:")
         .unwrap_or(track_uri);
-    let url = format!(
+    let mut url = format!(
         "{SPCLIENT_BASE}/color-lyrics/v2/track/{id}?format=json&vocalRemoval=false&market=from_token"
     );
+    // Asks for a translation as well, if there is one.
+    if let Some(language) = crate::client::language_code() {
+        url += &format!("&clientLanguage={language}");
+    }
     let v = api.get_json(&url).await?;
     parse_lyrics(&v).ok_or_else(|| SpotifyError::Status {
         status: 200,
@@ -2157,6 +2285,66 @@ mod tests {
         assert_eq!(l.lines[1].words, "World");
         assert_eq!(l.lines[1].end_ms, Some(4000));
         assert_eq!(l.provider.as_deref(), Some("musixmatch"));
+    }
+
+    fn plain(lines: &[(&str, Option<&str>)]) -> Lyrics {
+        let line = |&(words, tr): &(&str, Option<&str>)| LyricLine {
+            words: words.into(),
+            translation: tr.map(Into::into),
+            ..Default::default()
+        };
+        Lyrics { sync_type: "LINE_SYNCED".into(), lines: lines.iter().map(line).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn alternatives_become_translations_of_their_lines() {
+        let body = json!({"language": "en", "alternatives": [
+            {"language": "es", "lines": ["Hola", "", "Oh"]},
+            {"language": "pt-BR", "lines": ["Olá", "", "Oh!"]},
+            {"language": "de", "lines": ["Zu kurz"]},
+        ]});
+        let found = |wanted: &str| {
+            let mut l = plain(&[("Hello", None), ("♪", None), ("Oh", None)]).lines;
+            add_alternative(&mut l, &body, wanted);
+            l.into_iter().map(|l| l.translation).collect::<Vec<_>>()
+        };
+        assert_eq!(found("pt"), [Some("Olá".into()), None, None]);
+        assert_eq!(found("de"), [None, None, None]);
+        assert_eq!(found("fr"), [None, None, None]);
+        assert!(same_language("pt-BR", "pt") && !same_language("", "") && !same_language("en", "pt"));
+    }
+
+    #[test]
+    fn translations_follow_lines_that_are_broken_elsewhere() {
+        let from = plain(&[
+            ("The river's cold tonight", Some("O rio está frio")),
+            ("I walk along the stones and count the lamps", Some("Ando nas pedras e conto as luzes")),
+            ("Nobody else is here", Some("Ninguém mais aqui")),
+            ("Stay", Some("Fica")),
+            ("The river's cold tonight", Some("O rio está frio")),
+        ]);
+        let mut to = plain(&[
+            ("the rivers cold tonight,", Some("旧")),
+            ("I walk along the stones", None),
+            ("and count the lamps", None),
+            ("Something only they wrote down", None),
+            ("Nobody else is here (stay)", None),
+            ("The river’s cold tonight", None),
+        ]);
+        carry_translation(&from, &mut to);
+        let got: Vec<_> = to.lines.iter().map(|l| l.translation.as_deref()).collect();
+        assert_eq!(got, [
+            Some("O rio está frio"),
+            Some("Ando nas pedras e conto as luzes"),
+            None,
+            None,
+            Some("Ninguém mais aqui Fica"),
+            Some("O rio está frio"),
+        ]);
+        // Nothing to give leaves what was there.
+        let mut kept = plain(&[("a line", Some("uma linha"))]);
+        carry_translation(&plain(&[("a line", None)]), &mut kept);
+        assert_eq!(kept.lines[0].translation.as_deref(), Some("uma linha"));
     }
 
     #[test]

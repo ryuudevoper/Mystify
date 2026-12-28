@@ -21,6 +21,25 @@
   <img src="docs/images/home.webp" alt="Mystify Home page in Liquid Glass layout">
 </p>
 
+> [!NOTE]
+> **This is an unofficial fork** of [Angelydapeely56/Mystify](https://github.com/Angelydapeely56/Mystify). Mystify is the work of its authors, and the downloads and links on this page lead to their official version, which does not include the changes below. Please report problems with living lyrics [here](https://github.com/ryuudevoper/mystify-letras-vivas/issues), not to them.
+
+## Living Lyrics
+
+What this fork adds. All of it is optional: **Settings > Audio > Living lyrics** has one switch that brings back the official lyrics, and one for each part.
+
+- **Moving colors** from the cover or the video, with the dark of the app between them. They pulse with the bass, take more room while nobody sings and spread into the next song.
+- **Focus on the sung line:** the others are blurred until you scroll.
+- **Translation below each line**, in the language of the app, where the Musixmatch community wrote one. The title, artist, length and Spotify ID of the song are sent there. This access is unofficial and may stop working.
+- **The song next to the lyrics**, with its video behind the panel.
+- **The same colors in the mini player.**
+
+Official updates are not offered unless you turn them on under **Updates**, as they would replace this version.
+
+There are no downloads here. [Build it from source](#build-from-source) with this repository's address, or add these changes to an installed official Mystify with [Letras Vivas](https://github.com/ryuudevoper/mystify-letras-vivas) (in Portuguese). The terms of [LICENSE](LICENSE) and of the parts listed [below](#feedback-disclaimer--license) apply here as well.
+
+---
+
 ## About Mystify
 
 Mystify is an independent desktop client for your Spotify library and local music collection, written from the ground up in Rust. Instead of wrapping a web browser in Electron or Chromium, Mystify draws its interface directly on the GPU using a custom `wgpu` UI toolkit (`rust-glass`). That keeps startup quick, scrolling responsive, and memory and VRAM usage low — even while you leave it open all day alongside games or heavy creative apps.

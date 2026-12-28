@@ -103,6 +103,7 @@ const SPRITE: u32 = 2;
 const IMAGE: u32 = 3;
 const NV12: u32 = 7;
 const WAVES: u32 = 8;
+const LIQUID: u32 = 9;
 const ARC: u32 = 4;
 const LINE: u32 = 5;
 
@@ -269,6 +270,23 @@ impl Paint {
 
 /// Marks a shape that does not care which image is bound.
 const ANY_IMAGE: ImageId = ImageId(u32::MAX);
+
+/// Lights that [`Painter::liquid`] draws.
+#[derive(Clone, Copy, Debug)]
+pub struct Liquid {
+    /// The first one is the largest.
+    pub colors: [Color; 4],
+    /// Seconds they have wandered.
+    pub time: f32,
+    /// Swells them, from 0 to 1.
+    pub beat: f32,
+    /// Gives them more room and stronger beats, from 0 to 1.
+    pub open: f32,
+    /// How much of `rect` they have reached from `corner`. 1 is all of it.
+    pub spread: f32,
+    /// 0 to 3: top left, top right, bottom left, bottom right.
+    pub corner: u32,
+}
 
 /// Draws shapes, text, images and glass into one layer. Get one from
 /// [`Ui::painter`](crate::Ui::painter) or
@@ -500,6 +518,21 @@ impl Painter<'_> {
         s.kind = WAVES;
         s.uv = [0., 0., 1., 1.];
         s.color2 = motion;
+        self.push(s, ANY_IMAGE);
+    }
+
+    /// Fills `rect` with black and four soft lights that wander over it.
+    pub fn liquid(&mut self, rect: Rect, look: &Liquid) {
+        let [a, b, c, d] = look.colors;
+        let mut s = self.base(rect, a.alpha(1.));
+        s.kind = LIQUID;
+        s.color2 = [b.r, b.g, b.b, look.beat];
+        s.uv = [c.r, c.g, c.b, look.open];
+        s.radius = [d.r, d.g];
+        s.stroke = d.b;
+        s.soft = look.time;
+        s.power = look.spread;
+        s.pad = look.corner as f32;
         self.push(s, ANY_IMAGE);
     }
 

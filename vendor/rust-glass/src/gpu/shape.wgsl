@@ -30,6 +30,7 @@ const LINE: u32 = 5u;
 const HALF: u32 = 6u;
 const NV12: u32 = 7u;
 const WAVES: u32 = 8u;
+const LIQUID: u32 = 9u;
 
 // Same palette and resting curves as the software wallpaper. Only the
 // wave geometry and the position of the highlights change over time.
@@ -61,6 +62,54 @@ fn waves(uv: vec2f, dark: f32, m: vec4f, pixel: vec2f) -> vec3f {
     // Screen-space dither keeps long gradients smooth without temporal noise.
     let noise = fract(52.982 * fract(dot(pixel, vec2f(0.06711056, 0.00583715)))) - 0.5;
     return (col + noise) / 255.;
+}
+
+// Four lights over black that wander about. Their edges bend like a liquid, and between them the
+// black stays.
+fn liquid(p: vec2f, s: Shape) -> vec4f {
+    let size = max(s.rect.zw - s.rect.xy, vec2f(1.));
+    let uv = (p - s.rect.xy) / size;
+    let t = s.soft;
+    let beat = s.color2.a;
+    let open = s.uv.w;
+    // Bent twice, the second time finer. Not so far that a light would fold over itself.
+    var q = uv * vec2f(clamp(size.x / size.y, 0.6, 2.2), 1.);
+    var bend = 0.075 * vec2f(sin(q.y * 4.3 + t * 0.23 + 1.7), cos(q.x * 3.7 - t * 0.19 + 2.9));
+    q += bend * 2.;
+    bend += 0.035 * vec2f(sin(q.y * 7.9 - t * 0.27 + 0.6), cos(q.x * 7.1 + t * 0.31 + 4.4));
+    let at = uv + bend;
+    let colors = array<vec3f, 4>(s.color.rgb, s.color2.rgb, s.uv.xyz, vec3f(s.radius, s.stroke));
+    // Where each light is, how far it goes, how fast, and how large it is.
+    let mid = array<vec2f, 4>(vec2f(0.72, 0.30), vec2f(0.22, 0.78), vec2f(0.60, 0.92), vec2f(0.12, 0.12));
+    let way = array<vec2f, 4>(vec2f(0.20, 0.22), vec2f(0.18, 0.18), vec2f(0.28, 0.14), vec2f(0.16, 0.20));
+    let pace = array<vec2f, 4>(vec2f(0.23, 0.17), vec2f(0.16, 0.21), vec2f(0.19, 0.13), vec2f(0.12, 0.18));
+    let large = vec4f(1.05, 0.95, 0.80, 0.75);
+    let swell = vec4f(0.15, 0.11, 0.08, 0.08);
+    // Rounder than the page, but still as wide as it is on a wide window.
+    let side = size * 0.8 + size.yx * 0.2;
+    var c = s.color.rgb * 0.08;
+    for (var i = 3; i >= 0; i--) {
+        let phase = f32(i) * 1.9;
+        let o = mid[i] + way[i] * vec2f(sin(t * pace[i].x + phase), cos(t * pace[i].y + phase * 1.3));
+        let reach = side * 0.5 * large[i] * (1. + 0.1 * sin(t * 0.21 + phase))
+            * (1. + 0.20 * open) * (1. + beat * swell[i] * (1. + 0.9 * open));
+        let r = clamp(1. - length((at - o) * size / reach), 0., 1.);
+        c = mix(c, mix(colors[i], vec3f(1.), beat * 0.07), r * r * (3. - 2. * r) * (0.90 + beat * (0.08 + 0.02 * open)));
+    }
+    // Words start on the left, so it stays calmer there.
+    c *= mix(mix(0.66, 0.88, open), 0.94, uv.x);
+    // New colors run in from a corner like ink. The front carries the strongest of them, or black
+    // would come first where no light is.
+    var cover = 1.;
+    if (s.power < 1.) {
+        let far = abs(at - vec2f(f32(u32(s.pad) & 1u), f32(u32(s.pad) >> 1u)));
+        let front = s.power * 1.75 - length(far) / 1.4142;
+        cover = smoothstep(0., 0.45, front);
+        let crest = smoothstep(0.05, 0.35, front) * (1. - smoothstep(0.35, 0.80, front));
+        c = mix(c, s.color.rgb, crest * 0.60 * (1. - s.power * s.power));
+    }
+    let noise = fract(52.982 * fract(dot(p, vec2f(0.06711056, 0.00583715)))) - 0.5;
+    return vec4f(clamp(c + noise / 255., vec3f(0.), vec3f(1.)), 1.) * cover;
 }
 
 struct VOut {
@@ -105,6 +154,9 @@ fn fs(in: VOut) -> @location(0) vec4f {
     if (s.kind == WAVES) {
         let rgb = waves(in.t, s.color.r, s.color2, p);
         return vec4f(rgb, 1.) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
+    }
+    if (s.kind == LIQUID) {
+        return liquid(p, s) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
     }
     if (s.kind == NV12) {
         // The aligned Y plane is followed by interleaved CbCr at half resolution.

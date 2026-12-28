@@ -9,6 +9,7 @@ use rust_glass::{accessibility::Node, headless::Headless, input::{Event as E, Mo
 
 mod casting;
 mod discover;
+mod living;
 mod lyric_timing;
 mod downloads;
 mod found;

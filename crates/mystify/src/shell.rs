@@ -123,6 +123,8 @@ impl Desk {
             self.ab_action(mystify_player::AbRepeatAction::Clear);
         } else if self.v.fullscreen {
             self.v.fullscreen = false
+        } else if self.v.lyrics_open && self.v.lyrics_side && !self.v.expanded {
+            self.close_lyrics()
         } else if self.v.pane != Pane::None {
             self.v.pane = Pane::None
         } else if self.v.lyrics_open {
@@ -512,8 +514,10 @@ impl Desk {
                     || !self.prefs.repeat.eq_ignore_ascii_case(match self.local.repeat {
                         RepeatMode::Off => "off", RepeatMode::Context => "context", RepeatMode::Track => "track",
                     }))));
-        if self.extra.open_pane != self.v.pane || (changed && !ctx.input.down) {
-            self.extra.open_pane = self.v.pane;
+        // What opened with the lyrics is not there without them after a restart.
+        let pane = if self.v.lyrics_side { Pane::None } else { self.v.pane };
+        if self.extra.open_pane != pane || (changed && !ctx.input.down) {
+            self.extra.open_pane = pane;
             self.save();
         }
         #[cfg(feature = "lab")]
@@ -626,6 +630,9 @@ impl Desk {
             };
             region(ctx, "glass-lyrics-page", lyrics_box, |ui| {
                 ui.opacity = (1. - expand * 2.).max(0.) * lang_alpha;
+                if self.living() {
+                    self.living_wash(ui, lyrics_box, t.radius, false, 1.)
+                }
                 let pad = if lyrics_box.width() < 700. { 16. } else { 44. };
                 self.verse(ui, lyrics_box.shrink2(vec2(pad, 8.)), &song, self.audio.position_ms, lyrics_box.width() >= 640.);
                 if icon(ui, "close-glass-lyrics", sub(lyrics_box, lyrics_box.width() - 40., 4., 36., 36.), Icon::Close, tr("Close panel"), false) {

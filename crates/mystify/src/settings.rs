@@ -245,6 +245,7 @@ impl Desk {
             self.playback_settings(ui);
             self.everyday_settings(ui);
             self.lyrics_settings(ui);
+            self.living_settings(ui);
         }
         if show(SettingsTab::Appearance) {
             self.appearance_settings(ui);
@@ -777,6 +778,46 @@ impl Desk {
         );
     }
 
+    /// What this copy adds to the official app. All of it can be turned off, at once or one by one.
+    fn living_settings(&mut self, ui: &mut Ui) {
+        self.settings_card(ui, "living", tr("Living lyrics"), tr("What this version adds to Mystify"), |this, ui| {
+            if this.setting_switch(ui, tr("Use living lyrics"), !this.extra.no_living) {
+                this.extra.no_living ^= true;
+                // Without translations that others wrote, or with them again.
+                this.pages.retain(|route, _| !matches!(route, Route::Lyrics(_)));
+                this.v.translated.clear();
+                this.save()
+            }
+            setting_hint(ui, tr("When off, lyrics look and work as in the official Mystify."));
+            if this.extra.no_living {
+                return;
+            }
+            type Pick = fn(&mut Extras) -> &mut bool;
+            let mut switch = |ui: &mut Ui, label: &str, pick: Pick| {
+                let off = *pick(&mut this.extra);
+                if this.setting_switch(ui, label, !off) {
+                    *pick(&mut this.extra) = !off;
+                    this.save()
+                }
+                !off
+            };
+            let colors = switch(ui, tr("Moving colors behind lyrics"), |e| &mut e.no_lyric_live);
+            setting_hint(ui, tr("Large lyrics take their colors from the cover."));
+            if colors {
+                switch(ui, tr("Colors pulse with the beat"), |e| &mut e.no_lyric_pulse);
+                switch(ui, tr("More color while nobody sings"), |e| &mut e.no_lyric_solo);
+                switch(ui, tr("Colors spread into the next song"), |e| &mut e.no_lyric_spread);
+                switch(ui, tr("Colors follow the video"), |e| &mut e.no_lyric_film);
+                switch(ui, tr("Blur lines that aren't sung"), |e| &mut e.no_lyric_blur);
+                switch(ui, tr("Colors in the mini player"), |e| &mut e.no_lyric_mini);
+            }
+            switch(ui, tr("Song next to the lyrics"), |e| &mut e.lyrics_alone);
+            switch(ui, tr("Video fills the side panel"), |e| &mut e.no_side_video);
+            switch(ui, tr("Translation below each line"), |e| &mut e.no_lyric_translation);
+            setting_hint(ui, tr("Written by the Musixmatch community, in the language of the app. The title and artist of the song are sent there."));
+        });
+    }
+
     /// How lyrics are shown.
     fn lyrics_settings(&mut self, ui: &mut Ui) {
         self.settings_card(
@@ -1100,6 +1141,17 @@ impl Desk {
             tr("Updates"),
             tr("Check for newer Mystify releases"),
             |this, ui| {
+                if this.setting_switch(ui, tr("Offer official updates"), this.extra.official_updates) {
+                    this.extra.official_updates ^= true;
+                    if !this.extra.official_updates {
+                        this.updater.forget()
+                    }
+                    this.save()
+                }
+                setting_hint(ui, tr("An official version replaces this one, and living lyrics are gone until they are added again."));
+                if !this.extra.official_updates {
+                    return;
+                }
                 let checking = this.updater.checking();
                 let a = row(ui, 36.);
                 let offset = if checking && !this.extra.reduce {

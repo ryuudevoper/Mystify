@@ -1,0 +1,552 @@
+//! Translations of lyrics that listeners wrote for Musixmatch, asked for without an account.
+
+use crate::catalog::Track;
+use crate::client::ApiClient;
+use crate::error::SpotifyError;
+use crate::lyrics::{clean_search_title, letters, likeness, pairs};
+use crate::user_data::data_dir;
+use crate::util::replace_file;
+use serde_json::Value;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const HOST: &str = "https://apic-appmobile.musixmatch.com/ws/1.1/";
+const APP: &str = "mac-ios-v2.0";
+const AGENT: &str = concat!("Mystify/", env!("CARGO_PKG_VERSION"));
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+/// How long it is left alone after it refused to answer.
+const PAUSE: Duration = Duration::from_secs(120);
+/// Lines written down differently are the same from here on.
+const ALIKE: f32 = 0.82;
+/// The same for a translation that no line has taken: likely the line that was heard differently.
+const ALIKE_LEFT: f32 = 0.65;
+/// How many lines here can be one line there.
+const SPREAD: usize = 3;
+/// Ways to write what sounds the same.
+const SPOKEN: [(&str, &str); 38] = [
+    ("tryna", "trying to"), ("gonna", "going to"), ("wanna", "want to"), ("gotta", "got to"),
+    ("cause", "because"), ("cuz", "because"), ("coz", "because"), ("em", "them"), ("til", "until"), ("till", "until"),
+    ("zero", "0"), ("one", "1"), ("two", "2"), ("three", "3"), ("four", "4"), ("five", "5"), ("six", "6"),
+    ("seven", "7"), ("eight", "8"), ("nine", "9"), ("ten", "10"), ("eleven", "11"), ("twelve", "12"),
+    ("thirteen", "13"), ("fourteen", "14"), ("fifteen", "15"), ("sixteen", "16"), ("seventeen", "17"),
+    ("eighteen", "18"), ("nineteen", "19"), ("twenty", "20"), ("thirty", "30"), ("forty", "40"), ("fifty", "50"),
+    ("sixty", "60"), ("seventy", "70"), ("eighty", "80"), ("ninety", "90"),
+];
+
+#[derive(Default)]
+struct Access {
+    token: Option<String>,
+    paused: Option<Instant>,
+}
+static ACCESS: Mutex<Access> = Mutex::new(Access { token: None, paused: None });
+
+/// The answer to one call, or the status it was refused with.
+async fn ask(api: &ApiClient, method: &str, query: &[(&str, &str)]) -> Result<Value, u16> {
+    let fixed = [("app_id", APP), ("format", "json")];
+    let url = reqwest::Url::parse_with_params(&format!("{HOST}{method}"), fixed.iter().chain(query)).map_err(|_| 0u16)?;
+    let bytes = match api.get_public_bytes_limited(url.as_str(), &[("User-Agent", AGENT)], MAX_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(SpotifyError::Status { status, .. }) => return Err(status),
+        Err(_) => return Err(0),
+    };
+    let mut answer: Value = serde_json::from_slice(&bytes).map_err(|_| 0u16)?;
+    match answer["message"]["header"]["status_code"].as_u64() {
+        Some(200) => Ok(answer["message"]["body"].take()),
+        // Too many calls, and no fault of the token.
+        Some(401) if answer["message"]["header"]["hint"] == "captcha" => Err(429),
+        status => Err(status.unwrap_or(0) as u16),
+    }
+}
+
+/// How long it is still left alone.
+pub fn resting() -> Option<Duration> {
+    PAUSE.checked_sub(ACCESS.lock().ok()?.paused?.elapsed())
+}
+
+/// Few new tokens are given out, so one is kept for the next start.
+fn token_file() -> std::path::PathBuf {
+    data_dir().join("lyrics_token")
+}
+
+fn forget_token() {
+    if let Ok(mut access) = ACCESS.lock() {
+        access.token = None
+    }
+    let _ = std::fs::remove_file(token_file());
+}
+
+async fn token(api: &ApiClient) -> Option<String> {
+    {
+        let access = ACCESS.lock().ok()?;
+        if access.paused.is_some_and(|at| at.elapsed() < PAUSE) {
+            return None;
+        }
+        if access.token.is_some() {
+            return access.token.clone();
+        }
+    }
+    if let Some(kept) = std::fs::read_to_string(token_file()).ok().filter(|t| !t.is_empty()) {
+        ACCESS.lock().ok()?.token = Some(kept.clone());
+        return Some(kept);
+    }
+    let answer = ask(api, "token.get", &[]).await;
+    let token = answer.ok().and_then(|b| Some(b["user_token"].as_str()?.to_owned())).filter(|t| !t.is_empty());
+    if let Some(token) = &token {
+        replace_file(&token_file(), token)
+    }
+    let mut access = ACCESS.lock().ok()?;
+    access.paused = token.is_none().then(Instant::now);
+    access.token = token.clone();
+    token
+}
+
+/// Like [`ask`], with a token that is renewed once.
+async fn ask_known(api: &ApiClient, method: &str, query: &[(&str, &str)]) -> Option<Value> {
+    for _ in 0..2 {
+        let token = token(api).await?;
+        let mut all = query.to_vec();
+        all.push(("usertoken", &token));
+        match ask(api, method, &all).await {
+            Ok(body) => return Some(body),
+            Err(401) => forget_token(),
+            Err(402 | 403 | 429) => {
+                ACCESS.lock().ok()?.paused = Some(Instant::now());
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    ACCESS.lock().ok()?.paused = Some(Instant::now());
+    None
+}
+
+/// The lead and the supporting voice of a line, or what they mean.
+pub type Voices<T> = (T, Option<String>);
+
+/// What each of `lines` means in `language`, where someone has translated it.
+pub async fn load_translation(api: &ApiClient, track: &Track, language: &str, lines: &[Voices<String>]) -> Option<Vec<Voices<Option<String>>>> {
+    let title = clean_search_title(&track.title);
+    let artist = track.artists.first().map_or(&track.artist_names, |a| &a.name);
+    let seconds = (track.duration_ms as f64 / 1000.).round().to_string();
+    let mut query = vec![("q_track", title.as_str()), ("q_artist", artist), ("q_duration", &seconds)];
+    if let Some(id) = track.uri.strip_prefix("spotify:track:") {
+        query.push(("track_spotify_id", id))
+    }
+    let found = ask_known(api, "matcher.track.get", &query).await?;
+    let id = found["track"]["track_id"].as_u64()?.to_string();
+    let query = [("track_id", id.as_str()), ("selected_language", language), ("translation_fields_set", "minimal"), ("comment_format", "text")];
+    let body = ask_known(api, "crowd.track.translations.get", &query).await?;
+    let known: Vec<(String, String)> = body["translations_list"].as_array()?.iter().flat_map(|t| {
+        let t = &t["translation"];
+        // The two can differ by a word, and either may be how the line is written here.
+        ["matched_line", "snippet"].into_iter().filter_map(|k| Some((t[k].as_str()?.to_owned(), t["description"].as_str()?.trim().to_owned())))
+    }).collect();
+    let placed = place_voices(lines, &known);
+    placed.iter().any(|(lead, other)| lead.is_some() || other.is_some()).then_some(placed)
+}
+
+/// Like [`place`], for lines that a second voice may answer. There both are often one line, as in
+/// "I went away (don't go)".
+fn place_voices(lines: &[Voices<String>], known: &[(String, String)]) -> Vec<Voices<Option<String>>> {
+    let leads: Vec<String> = lines.iter().map(|l| l.0.clone()).collect();
+    let placed = place(&leads, known, ALIKE_LEFT);
+    let known_whole = prepare(known);
+    lines.iter().enumerate().map(|(i, (lead, other))| {
+        let Some(other) = other.as_deref().filter(|o| !letters(o).is_empty()) else { return (placed[i].clone(), None) };
+        let bracketed = |text: &str| {
+            let text = text.trim_matches(|c: char| c.is_whitespace() || "(),".contains(c));
+            if other.trim_start().starts_with('(') { format!("({text})") } else { text.to_owned() }
+        };
+        let (alone, both) = (plain(lead), plain(&format!("{lead} {other}")));
+        let whole = known_whole.iter().find(|k| k.letters == letters(&both)).or_else(|| {
+            let (alone, both) = (pairs(&alone), pairs(&both));
+            known_whole.iter().map(|k| (likeness(&both, &k.pairs), k))
+                // Not when it is the lead alone.
+                .filter(|(alike, k)| *alike >= ALIKE && *alike > likeness(&alone, &k.pairs))
+                .max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, k)| k)
+        });
+        if let Some(k) = whole.filter(|k| !k.same && !letters(&alone).is_empty()) {
+            if let Some((a, b)) = k.text.split_once('(').filter(|(a, b)| !letters(a).is_empty() && !letters(b).is_empty()) {
+                return (Some(a.trim().to_owned()), Some(bracketed(b)));
+            }
+            if let [a, b] = &spread(k.text, &[letters(lead).len(), letters(other).len()])[..] {
+                return (Some(a.clone()), Some(bracketed(b)));
+            }
+        }
+        // It often repeats a line of the lead. Few words are easily taken for others, so they have to fit well.
+        let echo = leads.iter().position(|l| letters(l) == letters(other)).and_then(|j| placed[j].clone());
+        let own = echo.or_else(|| place(&[other.to_owned()], known, ALIKE).remove(0));
+        (placed[i].clone(), own.map(|t| bracketed(&t)))
+    }).collect()
+}
+
+/// A line with slang, shortened words and numbers written the same way everywhere.
+fn plain(line: &str) -> String {
+    let line = line.to_lowercase().replace('\u{2019}', "'");
+    let words = line.split(|c: char| !c.is_alphanumeric() && c != '\'').map(|w| {
+        let bare = w.trim_matches('\'');
+        if let Some((_, long)) = SPOKEN.iter().find(|(short, _)| *short == bare) {
+            (*long).to_owned()
+        } else if w.ends_with("in'") {
+            format!("{bare}g")
+        } else {
+            bare.to_owned()
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+struct Known<'a> {
+    letters: Vec<char>,
+    pairs: Vec<(char, char)>,
+    text: &'a str,
+    same: bool,
+    /// Only what stands before or within the brackets of a line.
+    part: bool,
+}
+
+/// The words before the brackets a line ends with, and those within.
+fn brackets(line: &str) -> Option<(&str, &str)> {
+    let (lead, echo) = line.trim_end().strip_suffix(')')?.split_once('(')?;
+    (!letters(lead).is_empty() && !letters(echo).is_empty()).then(|| (lead.trim(), echo.trim()))
+}
+
+fn prepare(known: &[(String, String)]) -> Vec<Known<'_>> {
+    let one = |from: &str, text, part| {
+        let plain = plain(from);
+        Known { letters: letters(&plain), pairs: pairs(&plain), text, same: letters(from) == letters(text), part }
+    };
+    let whole = known.iter().map(|(from, to)| one(from, to, false));
+    // An echo in brackets is often left out here, or is a voice of its own.
+    let parts = known.iter().filter_map(|(from, to)| Some((brackets(from)?, brackets(to)?)))
+        .flat_map(|(from, to)| [one(from.0, to.0, true), one(from.1, to.1, true)]);
+    whole.chain(parts).filter(|k| !k.letters.is_empty() && !letters(k.text).is_empty()).collect()
+}
+
+/// Puts translations of single lines below the lines of a song that someone else wrote down.
+/// Those that no line has taken go to lines that are alike by `left`.
+fn place(lines: &[String], known: &[(String, String)], left: f32) -> Vec<Option<String>> {
+    let known = prepare(known);
+    let plain: Vec<String> = lines.iter().map(|l| plain(l)).collect();
+    let own: Vec<Vec<char>> = plain.iter().map(|l| letters(l)).collect();
+    let closest = |line: &str, least: f32, among: &dyn Fn(&Known) -> bool| {
+        let mine = pairs(line);
+        known.iter().filter(|k| among(k))
+            .map(|k| (likeness(&mine, &k.pairs), k))
+            .filter(|(alike, _)| *alike >= least)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let mut out = vec![None; lines.len()];
+    let mut found = vec![false; lines.len()];
+    let mut used: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &own[i];
+        if line.is_empty() {
+            i += 1;
+            continue;
+        }
+        let exact = known.iter().find(|k| k.letters == *line);
+        if let Some(parts) = exact.is_none().then(|| joined(line, &known)).flatten() {
+            out[i] = Some(join(&lines[i], &parts));
+            found[i] = true;
+            used.extend(parts.iter().map(|k| stem(k.text)));
+            i += 1;
+            continue;
+        }
+        // One line there can be several here.
+        let most = own[i..].iter().take(SPREAD).take_while(|l| !l.is_empty()).count();
+        let best = exact.map(|k| (k, 1)).or_else(|| {
+            let any = (1..=most).rev().filter_map(|n| closest(&plain[i..i + n].concat(), ALIKE, &|_| true).map(|(alike, k)| (alike, k, n)))
+                // Not when it fits better without the line it would begin with.
+                .filter(|&(alike, k, n)| n == 1 || likeness(&pairs(&plain[i + 1..i + n].concat()), &k.pairs) < alike);
+            any.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, k, n)| (k, n))
+        });
+        let Some((k, n)) = best else {
+            i += 1;
+            continue;
+        };
+        // A line that is the same in both languages needs nothing below it.
+        if !k.same {
+            let lengths: Vec<usize> = own[i..i + n].iter().map(Vec::len).collect();
+            for (at, part) in spread(k.text, &lengths).into_iter().enumerate() {
+                out[i + at] = Some(part)
+            }
+        }
+        found[i..i + n].fill(true);
+        used.push(stem(k.text));
+        i += n
+    }
+    for i in (0..lines.len()).filter(|&i| !found[i] && !own[i].is_empty()) {
+        // Half of a line there may come again without the other half.
+        let again = (0..lines.len()).find(|&j| found[j] && own[j] == own[i]).map(|j| out[j].as_ref().map(|t| t.trim_end_matches(',').to_owned()));
+        out[i] = again.unwrap_or_else(|| closest(&plain[i], left, &|k| !k.same && !k.part && !used.contains(&stem(k.text))).map(|(_, k)| k.text.to_owned()))
+    }
+    for (line, text) in lines.iter().zip(&mut out) {
+        // One that is all in brackets stays so.
+        if let Some(text) = text.as_mut().filter(|t| !t.starts_with('(') && line.starts_with('(') && line.ends_with(')')) {
+            *text = format!("({text})")
+        }
+    }
+    out
+}
+
+/// Divides a translation among lines of these lengths, at a pause close to where they break.
+fn spread(text: &str, lengths: &[usize]) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < lengths.len() {
+        return vec![text.to_owned()];
+    }
+    let size = |w: &[&str]| w.iter().map(|w| w.chars().count()).sum::<usize>() as f32;
+    let (all, total) = (size(&words), lengths.iter().sum::<usize>() as f32);
+    let (mut parts, mut from, mut before) = (Vec::new(), 0, 0);
+    for (n, length) in lengths.iter().enumerate() {
+        before += length;
+        let left = lengths.len() - n - 1;
+        let cost = |to: usize| {
+            let last = words[to - 1];
+            let pause = if last.ends_with([',', ';', ':', '.', '!', '?', '\u{2026}']) {
+                -0.25
+            } else if last.chars().count() <= 3 {
+                0.1
+            } else {
+                0.
+            };
+            (size(&words[..to]) / all - before as f32 / total).abs() + pause
+        };
+        let to = if left == 0 {
+            words.len()
+        } else {
+            (from + 1..=words.len() - left).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(from + 1)
+        };
+        parts.push(words[from..to].join(" "));
+        from = to
+    }
+    parts
+}
+
+/// A translation without its echo, which tells whether it has been used.
+fn stem(text: &str) -> &str {
+    brackets(text).map_or(text, |b| b.0)
+}
+
+/// The translations of a line that is several lines there.
+fn joined<'k, 'a>(line: &[char], known: &'k [Known<'a>]) -> Option<Vec<&'k Known<'a>>> {
+    let mut rest = line;
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        // Short exclamations would fit in the middle of words.
+        let k = known.iter().filter(|k| k.letters.len() > 3 && rest.starts_with(&k.letters)).max_by_key(|k| k.letters.len())?;
+        rest = &rest[k.letters.len()..];
+        parts.push(k)
+    }
+    Some(parts)
+}
+
+/// Makes one line of `parts`, with commas and small letters where `line` has them.
+fn join(line: &str, parts: &[&Known]) -> String {
+    let (mut out, mut at) = (String::new(), 0);
+    for k in parts {
+        let (mut before, mut comma, mut small) = (0, false, false);
+        for word in line.split_whitespace() {
+            if before >= at {
+                small = word.starts_with(char::is_lowercase) || word == "I" || word.starts_with("I'") || word.starts_with("I\u{2019}");
+                break;
+            }
+            before += letters(&plain(word)).len();
+            comma = word.ends_with(',')
+        }
+        at += k.letters.len();
+        if out.is_empty() {
+            out.push_str(k.text);
+            continue;
+        }
+        if comma && out.ends_with(char::is_alphanumeric) {
+            out.push(',')
+        }
+        out.push(' ');
+        let mut text = k.text.chars();
+        match text.next().filter(|_| small) {
+            Some(first) => out.extend(first.to_lowercase().chain(text)),
+            None => out.push_str(k.text),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translations_find_their_lines() {
+        let known = [
+            ("The river is cold tonight", "O rio está frio hoje"),
+            ("I count the lamps", "Eu conto as luzes"),
+            ("and walk along the stones", "e ando pelas pedras"),
+            ("Nobody else is here, only me", "Ninguém mais aqui, só eu"),
+            ("Oh la la", "Oh, la la"),
+        ].map(|(a, b)| (a.to_string(), b.to_string()));
+        let lines = [
+            "The river is cold tonight,",
+            "The rivers cold tonight",
+            "I count the lamps and walk along the stones",
+            "♪",
+            "Nobody else is here,",
+            "only me",
+            "Oh la la",
+            "Nothing they know",
+            "THE RIVER IS COLD TONIGHT",
+        ].map(String::from);
+        let got = place(&lines, &known, ALIKE_LEFT);
+        let got: Vec<_> = got.iter().map(Option::as_deref).collect();
+        assert_eq!(got, [
+            Some("O rio está frio hoje"),
+            Some("O rio está frio hoje"),
+            Some("Eu conto as luzes e ando pelas pedras"),
+            None,
+            Some("Ninguém mais aqui,"),
+            Some("só eu"),
+            None,
+            None,
+            Some("O rio está frio hoje"),
+        ]);
+        assert_eq!(place(&lines, &[], ALIKE_LEFT), vec![None; lines.len()]);
+    }
+
+    #[test]
+    fn translations_left_over_find_lines_written_differently() {
+        let known = [
+            ("18, I'm tall enough to reach it", "18, tenho altura para alcançar"),
+            ("The boats are leaving the harbor", "Os barcos saem do porto"),
+        ].map(|(a, b)| (a.to_string(), b.to_string()));
+        let lines = [
+            "Eighteen, I'm tall enough to reach it",
+            "The boats are leaving the harbor",
+            "The boats were lost in the winter",
+            "Eighteen, I'm tall enough to reach it",
+        ].map(String::from);
+        let got = place(&lines, &known, ALIKE_LEFT);
+        let got: Vec<_> = got.iter().map(Option::as_deref).collect();
+        assert_eq!(got, [
+            Some("18, tenho altura para alcançar"),
+            Some("Os barcos saem do porto"),
+            None,
+            Some("18, tenho altura para alcançar"),
+        ]);
+    }
+
+    #[test]
+    fn a_translation_is_divided_among_lines_that_are_one_there() {
+        let known = [
+            ("Paintin' all the walls, tryin' to stay awake", "Pintando todas as paredes, tentando ficar acordado"),
+            ("Carry the lantern right over the bridge", "Leve a lanterna por cima da ponte"),
+            ("Maybe I only started to hear a little thunder", "Talvez eu tenha começado a ouvir um trovão"),
+        ].map(|(a, b)| (a.to_string(), b.to_string()));
+        let lines = [
+            "Painting all the walls",
+            "Tryna stay awake",
+            "Carry the lantern",
+            "right over the bridge",
+            "Maybe I only thought you'd hear a little thunder",
+            "Painting all the walls",
+            "Nobody knows",
+            "right over the bridge",
+        ].map(String::from);
+        let got = place(&lines, &known, ALIKE_LEFT);
+        let got: Vec<_> = got.iter().map(Option::as_deref).collect();
+        assert_eq!(got, [
+            Some("Pintando todas as paredes,"),
+            Some("tentando ficar acordado"),
+            Some("Leve a lanterna"),
+            Some("por cima da ponte"),
+            Some("Talvez eu tenha começado a ouvir um trovão"),
+            Some("Pintando todas as paredes"),
+            None,
+            Some("por cima da ponte"),
+        ]);
+        assert_eq!(spread("Fim", &[4, 5]), ["Fim"]);
+        // The first line is no part of what follows it.
+        let known = [("I would never leave it on the table (leave it on the table)".to_string(), "Eu nunca deixaria na mesa (deixaria na mesa)".to_string())];
+        let lines = ["(Back to the sea)", "I would never leave it on the table", "(Leave it on the table)"].map(String::from);
+        let got = place(&lines, &known, ALIKE_LEFT);
+        assert_eq!(got.iter().map(Option::as_deref).collect::<Vec<_>>(), [None, Some("Eu nunca deixaria na mesa"), Some("(deixaria na mesa)")]);
+    }
+
+    #[test]
+    fn an_echo_in_brackets_does_not_hide_the_line() {
+        let known = [
+            ("So wake me (Wake me)", "Então me acorde (Me acorde)"),
+            ("Before we land (We land)", "Antes que a gente pouse (A gente pouse)"),
+            ("So wake me", "Então me acorde"),
+            ("I don't wanna sleep again (Again)", "Eu não quero dormir de novo (De novo)"),
+            ("Somebody painted the ceiling blue (Blue)", "Alguém pintou o teto de azul (Azul)"),
+        ].map(|(a, b)| (a.to_string(), b.to_string()));
+        let lines = [
+            ("So wake me before we land", None),
+            ("So wake me, I don't wanna sleep again", None),
+            ("Somebody painted the ceiling blue", None),
+            ("Somebody painted the ceiling blue (blue)", None),
+            ("Somebody painted the ceiling blue", Some("(Blue)")),
+            ("So wake me before we land", Some("(We land)")),
+        ].map(|(a, b): (&str, Option<&str>)| (a.to_string(), b.map(String::from)));
+        let got = place_voices(&lines, &known);
+        let got: Vec<_> = got.iter().map(|(a, b)| (a.as_deref().unwrap_or(""), b.as_deref())).collect();
+        assert_eq!(got, [
+            ("Então me acorde antes que a gente pouse", None),
+            ("Então me acorde, eu não quero dormir de novo", None),
+            ("Alguém pintou o teto de azul", None),
+            ("Alguém pintou o teto de azul (Azul)", None),
+            ("Alguém pintou o teto de azul", Some("(Azul)")),
+            ("Então me acorde antes que a gente pouse", Some("(A gente pouse)")),
+        ]);
+    }
+
+    #[test]
+    fn a_second_voice_has_its_own_translation() {
+        let known = [
+            ("Maybe the lamp was out (we came too late)", "Talvez a luz estivesse apagada (nós chegamos tarde)"),
+            ("Maybe the lamp was out (I came too late)", "Talvez a luz estivesse apagada (eu cheguei tarde)"),
+            ("Maybe the lamp was out", "Talvez a luz estivesse apagada"),
+            ("Row until the morning, row with me", "Reme até de manhã, reme comigo"),
+            ("The harbor is closed", "O porto está fechado"),
+        ].map(|(a, b)| (a.to_string(), b.to_string()));
+        let lines = [
+            ("Maybe the lamp was out", Some("(I came too late)")),
+            ("Maybe the lamp was out", Some("(We came too late)")),
+            ("Maybe the lamp was out", None),
+            ("Maybe the lamp was out", Some("(Hey, hey)")),
+            ("Row until the morning", Some("Row with me")),
+            ("The harbor is closed", Some("(The harbor is closed)")),
+        ].map(|(a, b)| (a.to_string(), b.map(String::from)));
+        let got = place_voices(&lines, &known);
+        let got: Vec<_> = got.iter().map(|(a, b)| (a.as_deref().unwrap_or(""), b.as_deref())).collect();
+        assert_eq!(got, [
+            ("Talvez a luz estivesse apagada", Some("(eu cheguei tarde)")),
+            ("Talvez a luz estivesse apagada", Some("(nós chegamos tarde)")),
+            ("Talvez a luz estivesse apagada", None),
+            ("Talvez a luz estivesse apagada", None),
+            ("Reme até de manhã,", Some("reme comigo")),
+            ("O porto está fechado", Some("(O porto está fechado)")),
+        ]);
+    }
+
+    #[tokio::test]
+    #[ignore = "asks Musixmatch"]
+    async fn a_known_song_has_a_translation() {
+        let api = ApiClient::new("");
+        let track = Track {
+            uri: "spotify:track:0VjIjW4GlUZAMYd2vXMi3b".into(),
+            title: "Blinding Lights".into(),
+            artist_names: "The Weeknd".into(),
+            duration_ms: 200_040,
+            ..Default::default()
+        };
+        let lyrics = crate::lyrics::load_lrclib(&api, "Blinding Lights", "The Weeknd", "The Weeknd", "After Hours", 200_040).await.unwrap().lyrics;
+        let lines: Vec<_> = lyrics.lines.iter().map(|l| (l.words.clone(), l.background_words.clone())).collect();
+        let found = load_translation(&api, &track, "pt", &lines).await.unwrap();
+        let (some, all) = (found.iter().filter(|l| l.0.is_some()).count(), lines.iter().filter(|l| !letters(&l.0).is_empty()).count());
+        eprintln!("{some} of {all} lines");
+        assert!(some * 10 >= all * 6);
+    }
+}

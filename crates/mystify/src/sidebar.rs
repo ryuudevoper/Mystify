@@ -4,7 +4,7 @@ use super::*;
 use changes::Change;
 use menus::Menu;
 use rust_glass::geometry::lerp;
-use spotify::{panel_color, raised_color};
+use spotify::raised_color;
 use std::hash::Hash;
 
 pub const WIDTH: f32 = 378.;
@@ -95,11 +95,11 @@ fn sliding_text(ui: &mut Ui, key: &str, a: Rect, s: &str, size: f32, color: Colo
     ui.ctx.set(id, (since, x));
     let clip = ui.clip;
     ui.clip = clip.intersect(a);
+    let before = ui.mask;
+    let soft = rust_glass::paint::Feather { left: x.min(16.), right: 16., ..Default::default() };
+    ui.mask = ui.painter().add_mask(a, 0., false, soft);
     ui.painter().text(vec2(a.left() - x, y), &l, color);
-    let edge = |x| rect(x, a.top(), 16., a.height());
-    let left = (x / 16.).min(1.);
-    ui.painter().gradient(edge(a.right() - 16.), 0., panel_color().fade(0.), panel_color(), vec2(1., 0.));
-    ui.painter().gradient(edge(a.left()), 0., panel_color().fade(left), panel_color().fade(0.), vec2(1., 0.));
+    ui.mask = before;
     ui.clip = clip
 }
 /// The outlined button for an artist, `right` aligned. Returns its width and whether it was pressed.
@@ -166,6 +166,7 @@ impl Desk {
         let head = sub(a, PAD, 0., a.width() - 2. * PAD, HEAD);
         let body = Rect { min: vec2(a.left(), a.top() + HEAD), max: a.max };
         if pane == Pane::Details {
+            self.now_backdrop(ui, a);
             self.now_head(ui, a, head);
             ui.in_rect("now", body, |ui| self.now_playing_view(ui));
             return;
@@ -386,7 +387,7 @@ impl Desk {
         let before = ui.opacity;
         ui.opacity *= h;
         if icon(ui, "hide", place(a.left() + 21.), Icon::Sidebar, tr("Close panel"), false) {
-            self.v.pane = Pane::None
+            if self.v.lyrics_open && !self.extra.no_living { self.flip_lyrics_side() } else { self.v.pane = Pane::None }
         }
         if self.audio.now_playing.is_some() {
             if icon(ui, "song", place(a.right() - 59.), Icon::Ellipsis, tr("Song options"), false) {
@@ -397,6 +398,33 @@ impl Desk {
             }
         }
         ui.opacity = before
+    }
+    /// The Canvas behind the panel, and next to moving lyrics their colors.
+    fn now_backdrop(&mut self, ui: &mut Ui, a: Rect) {
+        let radius = self.look.radius;
+        let colors = self.v.lyrics_open && self.living();
+        if colors {
+            self.living_wash(ui, a, radius, false, 1.)
+        }
+        let video = self.video_behind();
+        if video {
+            // As wide as the panel, and wider where that leaves a gap below.
+            let h = (a.width() * worker::VH as f32 / worker::VW as f32).max(a.height() * 0.8);
+            let w = h * worker::VW as f32 / worker::VH as f32;
+            let place = rect(a.center().x - w * 0.5, a.top(), w, h);
+            let cut = Rect { min: a.min, max: vec2(a.max.x, a.max.y.min(place.max.y)) };
+            let soft = if place.max.y < a.max.y { rust_glass::paint::Feather { bottom: h * 0.3, ..Default::default() } } else { Default::default() };
+            self.movie.draw(ui, place, self.audio.is_playing(), (cut, radius, soft))
+        }
+        if video || colors {
+            // Darker the further the cards have come up.
+            let up = (ui.ctx.try_get::<f32>(Id::new("now-scroll")).unwrap_or(0.) / 320.).clamp(0., 1.);
+            let mut p = ui.painter();
+            p.fill(a, radius, Color::black(0.10 + 0.45 * up));
+            p.gradient(sub(a, 0., 0., a.width(), 110.), radius, Color::black(0.45), Color::black(0.), vec2(0., 1.));
+            let low = a.height() * 0.62;
+            p.gradient(sub(a, 0., a.height() - low, a.width(), low), radius, Color::black(0.), Color::black(0.62), vec2(0., 1.))
+        }
     }
     /// Whether the pointer is on the panel, eased.
     fn side_hover(&mut self, ui: &mut Ui, a: Rect) -> f32 {
@@ -419,11 +447,18 @@ impl Desk {
         }
         let hover: f32 = ui.ctx.try_get::<rust_glass::animation::Spring>(Id::new("side-hover")).map_or(0., |s| s.value.clamp(0., 1.));
         let view = ui.available_width();
+        let tall = ui.available().height();
+        let up = rust_glass::widgets::scroll::scroll_offset(ui, "scroll").y;
+        ui.ctx.set(Id::new("now-scroll"), up);
         ScrollArea::new().id("scroll").content_width(view - 2. * PAD).fade(4., 12.).show(ui, |ui| {
             ui.spacing = 0.;
             let w = ui.available_width();
-            let a = row(ui, w);
-            self.now_art(ui, a);
+            // The video lies behind everything, so the title only leaves room for it.
+            let video = self.video_behind();
+            let a = row(ui, if video { (tall * 0.50).max(w * 0.6) } else { w });
+            if !video {
+                self.now_art(ui, a)
+            }
             let cover_tip = song
                 .album
                 .as_ref()

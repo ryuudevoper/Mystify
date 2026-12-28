@@ -120,6 +120,8 @@ pub struct Movie {
     pub meta_failures: u32,
     pub video_retry_at: f64,
     pub video_failures: u32,
+    /// Its colors, kept while the song plays.
+    pub tones: Option<living::Tones>,
     tex: Option<ImageId>,
     last: usize,
 }
@@ -178,6 +180,7 @@ impl Movie {
         self.meta_retry_at = now + canvas_retry_delay(self.meta_failures);
     }
     pub fn video_loaded(&mut self, now: f64, frames: Vec<Arc<Vec<u8>>>) {
+        self.tones.get_or_insert_with(|| living::video_tones(&frames, VW as usize, VH as usize));
         self.frames = frames;
         self.available = Some(true);
         self.video_failures = 0;
@@ -197,7 +200,8 @@ impl Movie {
             self.video_retry_at = now + canvas_retry_delay(self.video_failures);
         }
     }
-    pub fn draw(&mut self, ui: &mut Ui, a: Rect, playing: bool) {
+    /// Draws the video over `a`, cut to `shape`.
+    pub fn draw(&mut self, ui: &mut Ui, a: Rect, playing: bool, shape: (Rect, f32, rust_glass::paint::Feather)) {
         if self.frames.is_empty() {
             return;
         }
@@ -222,7 +226,7 @@ impl Movie {
         }
         if let Some(id) = self.tex {
             let mut p = ui.painter();
-            let mask = p.add_mask(a, 30., false, Default::default());
+            let mask = p.add_mask(shape.0, shape.1, false, shape.2);
             p.with_mask(mask, |p| p.video_nv12(a, id, VW, VH))
         }
     }
@@ -995,10 +999,15 @@ impl Desk {
     pub fn flip(&mut self, pane: Pane) {
         if pane == Pane::Lyrics {
             if css::spotify() {
-                let was_open = self.v.lyrics_open || self.v.pane == Pane::Lyrics;
-                self.v.lyrics_open = !was_open;
-                if self.v.pane == Pane::Lyrics {
-                    self.v.pane = Pane::None;
+                if self.v.lyrics_open || self.v.pane == Pane::Lyrics {
+                    self.close_lyrics()
+                } else {
+                    self.v.lyrics_open = true;
+                    // Next to the song, where that leaves the words enough room.
+                    if self.v.pane == Pane::None && self.extra.lively(self.extra.lyrics_alone) && !self.v.library_narrow {
+                        self.v.pane = Pane::Details;
+                        self.v.lyrics_side = true
+                    }
                 }
             } else if self.v.lyrics_open {
                 self.v.lyrics_open = false;
@@ -1011,6 +1020,10 @@ impl Desk {
             }
             return;
         }
+        if pane == Pane::Details && css::spotify() && self.v.lyrics_open && !self.extra.no_living {
+            return self.flip_lyrics_side();
+        }
+        self.v.lyrics_side = false;
         if !css::spotify() && self.v.pane == Pane::Lyrics && pane == Pane::Queue {
             self.v.lyrics_open = true;
             self.v.pane = Pane::Queue;
@@ -1023,6 +1036,21 @@ impl Desk {
             Pane::Friends => self.refresh_friends(false),
             _ => (),
         }
+    }
+    /// Closes lyrics that lie over the page, and the song next to them if it came with them.
+    pub fn close_lyrics(&mut self) {
+        self.v.lyrics_open = false;
+        let side = std::mem::take(&mut self.v.lyrics_side) && self.v.pane == Pane::Details;
+        if side || css::spotify() && self.v.pane == Pane::Lyrics {
+            self.v.pane = Pane::None
+        }
+    }
+    /// Shows the song next to the lyrics or leaves them alone, the next time as well.
+    pub fn flip_lyrics_side(&mut self) {
+        self.v.lyrics_side = self.v.pane != Pane::Details;
+        self.v.pane = if self.v.lyrics_side { Pane::Details } else { Pane::None };
+        self.extra.lyrics_alone = !self.v.lyrics_side;
+        self.save()
     }
     /// The menu of what is playing.
     pub fn song_menu(&mut self, ctx: &mut Context) {

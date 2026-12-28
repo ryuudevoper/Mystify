@@ -762,6 +762,12 @@ impl Updater {
         });
     }
 
+    /// Official releases are no longer wanted.
+    pub fn forget(&mut self) {
+        self.check_rx = None;
+        self.available = None
+    }
+
     /// Manual check triggered from Settings. Opens the update sheet if a newer release exists.
     pub fn check_now(&mut self) {
         if self.offer.is_some() || self.transfer.is_some() || self.restarting {

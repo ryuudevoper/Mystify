@@ -104,6 +104,24 @@ impl Desk {
                 self.v.readings.insert(uri, Some(Arc::new(found)));
                 ctx.request_repaint()
             }
+            Event::Translated(uri, found) if found.is_empty() => {
+                self.v.translated.remove(&uri);
+                ctx.request_repaint()
+            }
+            Event::Translated(uri, found) => {
+                let key = Route::Lyrics(uri);
+                if let Some(Page::Lyrics(l)) = self.pages.get(&key).map(Arc::as_ref) {
+                    // Other lyrics may have come in the meantime.
+                    if l.lines.len() == found.len() {
+                        let mut l = l.clone();
+                        for (line, text) in l.lines.iter_mut().zip(found) {
+                            (line.translation, line.background_translation) = text
+                        }
+                        self.pages.insert(key, Arc::new(Page::Lyrics(l)));
+                        ctx.request_repaint()
+                    }
+                }
+            }
             Event::Credits(uri, result) => self.credits_loaded(ctx, &uri, result),
             Event::ConnectTracks(requested, tracks) => self.remote_tracks_loaded(requested, tracks),
             Event::Earlier(tracks) => self.player.send(PlayerCommand::SetEarlier(tracks)),

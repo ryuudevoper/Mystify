@@ -528,6 +528,11 @@ impl Extras {
         self.track_offsets.get(uri).copied().unwrap_or(0)
     }
 
+    /// Whether something that living lyrics add is wanted, given whether it is turned off by itself.
+    pub fn lively(&self, off: bool) -> bool {
+        !self.no_living && !off
+    }
+
     pub fn effective_lyric_offset(&self, uri: &str) -> i64 {
         self.offset as i64 + self.track_offset(uri) as i64
     }
@@ -1033,6 +1038,42 @@ pub struct Extras {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub track_offsets: HashMap<String, i32>,
     pub lyric_mode: LyricMode,
+    /// Everything below up to the translation is off, whatever is chosen there.
+    #[serde(default)]
+    pub no_living: bool,
+    /// Releases of the official app are looked for. They replace this one.
+    #[serde(default)]
+    pub official_updates: bool,
+    /// Lyrics that fill the page keep a plain background and sharp lines.
+    #[serde(default)]
+    pub no_lyric_live: bool,
+    /// Lyrics open without the song next to them.
+    #[serde(default)]
+    pub lyrics_alone: bool,
+    /// Those colors don't follow the beat.
+    #[serde(default)]
+    pub no_lyric_pulse: bool,
+    /// They take no more room while nobody sings.
+    #[serde(default)]
+    pub no_lyric_solo: bool,
+    /// Those of the next song fade in everywhere at once.
+    #[serde(default)]
+    pub no_lyric_spread: bool,
+    /// Lines that aren't sung stay sharp.
+    #[serde(default)]
+    pub no_lyric_blur: bool,
+    /// The colors are those of the cover, whatever video is shown.
+    #[serde(default)]
+    pub no_lyric_film: bool,
+    /// The mini player keeps a plain background.
+    #[serde(default)]
+    pub no_lyric_mini: bool,
+    /// The Canvas stays a picture above the title.
+    #[serde(default)]
+    pub no_side_video: bool,
+    /// Only the words that are sung.
+    #[serde(default)]
+    pub no_lyric_translation: bool,
     /// Kana above kanji.
     #[serde(default)]
     pub no_furigana: bool,
@@ -1319,6 +1360,9 @@ pub struct View {
     pub test_interface: Option<std::path::PathBuf>,
     pub card_seq: u64,
     pub eq: equalizer::Editor,
+    pub pulse: living::Pulse,
+    /// Whether nobody sings, and when the lyrics said so.
+    pub solo: (bool, f64),
     pub plan: String,
     pub market: String,
     pub edit_when_ready: Option<String>,
@@ -1408,6 +1452,8 @@ pub struct View {
     pub head_actions: Rect,
     /// Full-page synced lyrics open independently of the right side panel (so Lyrics + Queue work together).
     pub lyrics_open: bool,
+    /// The song next to the lyrics opened with them, and closes with them.
+    pub lyrics_side: bool,
     /// Available displays (`(id, label)`) populated from the host window for Settings → General.
     pub monitors: Vec<(String, String)>,
     /// What the sidebar showed last, and what fades out of it since `pane_at`.
@@ -1420,6 +1466,8 @@ pub struct View {
     /// Credits of the song in the sidebar, once they are there.
     pub side_credits: (String, Option<TrackCredits>),
     /// By song. `None` while they are worked out.
+    /// The lyrics a translation was last asked for, by song.
+    pub translated: HashMap<String, usize>,
     pub readings: HashMap<String, Option<Arc<Vec<mystify_core::readings::LineReading>>>>,
     /// The song that went into the played ones last.
     pub played_last: String,

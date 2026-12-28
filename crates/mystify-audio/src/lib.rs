@@ -12,7 +12,7 @@ pub mod playback;
 mod pulse;
 mod spectrum;
 pub mod text;
-pub use spectrum::Spectrum;
+pub use spectrum::{Bass, Spectrum};
 
 pub use eq::{EqShared, EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
 pub use flac::decode_flac;

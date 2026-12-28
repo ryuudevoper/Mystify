@@ -47,6 +47,7 @@ use rust_glass::winit::{
 mod canvas_codec;
 mod changes;
 mod library;
+mod living;
 mod menus;
 mod native;
 mod offline;
