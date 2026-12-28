@@ -31,6 +31,8 @@ class MainActivity : NativeActivity() {
     var seen = false
         private set
 
+    private var waiting: File? = null
+
     private companion object {
         val MUSIC = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
     }
@@ -64,6 +66,13 @@ class MainActivity : NativeActivity() {
     override fun onStart() {
         super.onStart()
         seen = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val apk = waiting ?: return
+        waiting = null
+        if (packageManager.canRequestPackageInstalls()) install(apk) else Bridge.send("install_failed", "permission")
     }
 
     override fun onStop() {
@@ -111,8 +120,9 @@ class MainActivity : NativeActivity() {
     /** Hands an update to Android, which asks before it installs anything. */
     private fun install(apk: File) {
         if (!packageManager.canRequestPackageInstalls()) {
+            // Goes on by itself once that is allowed.
+            waiting = apk
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-            Bridge.send("install_failed", "permission")
             return
         }
         Thread {
