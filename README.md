@@ -22,7 +22,7 @@
 </p>
 
 > [!NOTE]
-> **This is an unofficial fork** of [Angelydapeely56/Mystify](https://github.com/Angelydapeely56/Mystify). Mystify is the work of its authors, and the downloads and links on this page lead to their official version, which does not include the changes below. Please report problems with living lyrics [here](https://github.com/ryuudevoper/mystify-letras-vivas/issues), not to them.
+> **This is an unofficial fork** of [Angelydapeely56/Mystify](https://github.com/Angelydapeely56/Mystify). Mystify is the work of its authors, and the other downloads and links on this page lead to their official version, which does not include the changes below. Please report problems with living lyrics [here](https://github.com/ryuudevoper/mystify-letras-vivas/issues), not to them.
 
 ## Living Lyrics
 
@@ -40,7 +40,7 @@ What this fork adds. All of it is optional: **Settings > Audio > Living lyrics**
 - **Android:** the same app with a layout of its own for telephones, controls in the notifications and music that goes on in the background. See [docs/android.md](docs/android.md) to build it.
 - **Portuguese:** the texts that were still in English are translated.
 
-There are no downloads here. [Build it from source](#build-from-source) with this repository's address, or add these changes to an installed official Mystify with [Letras Vivas](https://github.com/ryuudevoper/mystify-letras-vivas) (in Portuguese). The terms of [LICENSE](LICENSE) and of the parts listed [below](#feedback-disclaimer--license) apply here as well.
+**[Download this fork for Windows and Android](https://github.com/ryuudevoper/Mystify/releases/latest)**, [build it from source](#build-from-source) with this repository's address, or add these changes to an installed official Mystify with [Letras Vivas](https://github.com/ryuudevoper/mystify-letras-vivas) (in Portuguese). The terms of [LICENSE](LICENSE) and of the parts listed [below](#feedback-disclaimer--license) apply here as well.
 
 ---
 
