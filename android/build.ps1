@@ -17,8 +17,10 @@ $bin = "$($ndk.FullName)\toolchains\llvm\prebuilt\windows-x86_64\bin".Replace('\
 $env:CC_aarch64_linux_android = "$bin/clang.exe"
 $env:CXX_aarch64_linux_android = "$bin/clang++.exe"
 $env:AR_aarch64_linux_android = "$bin/llvm-ar.exe"
-$env:CFLAGS_aarch64_linux_android = "--target=${target}29"
-$env:CXXFLAGS_aarch64_linux_android = "--target=${target}29"
+# C sources name the files they were built from, too.
+$plain = @($HOME, $HOME.Replace('\', '/') | ForEach-Object { "-ffile-prefix-map=$_=home" }) -join ' '
+$env:CFLAGS_aarch64_linux_android = "--target=${target}29 $plain"
+$env:CXXFLAGS_aarch64_linux_android = "--target=${target}29 $plain"
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$bin/clang.exe"
 # New devices load memory in pages of 16 KB. The folders of whoever builds it are nobody's business.
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = @(
@@ -41,6 +43,8 @@ try {
     [void](New-Item -ItemType Directory -Force $libs)
     & "$bin/llvm-strip.exe" --strip-unneeded -o "$libs\libmystify_android.so" "$env:CARGO_TARGET_DIR\$target\release\libmystify_android.so"
     if ($LASTEXITCODE) { throw 'strip failed' }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$libs\libmystify_android.so"))
+    if ($text -match [regex]::Escape($HOME).Replace('\\', '[\\/]')) { throw 'The library names your user folder.' }
     & "$PSScriptRoot\gradlew.bat" -p $PSScriptRoot assembleRelease --console=plain -q
     if ($LASTEXITCODE) { throw 'gradle failed' }
     Get-Item "$PSScriptRoot\app\build\outputs\apk\release\*.apk" | Select-Object FullName, Length
