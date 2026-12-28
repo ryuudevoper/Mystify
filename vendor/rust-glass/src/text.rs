@@ -324,6 +324,8 @@ impl TextEngine {
     fn load_system_db() -> (fontdb::Database, String, String) {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        #[cfg(target_os = "android")]
+        db.load_fonts_dir("/system/fonts");
         let has =
             |db: &fontdb::Database, name: &str| db.faces().any(|f| f.families.iter().any(|x| x.0 == name));
         let pick =
@@ -338,6 +340,7 @@ impl TextEngine {
                 "Segoe UI Variable",
                 "Segoe UI",
                 "Cantarell",
+                "Roboto",
                 "Noto Sans",
                 "DejaVu Sans",
                 "Arial",
@@ -346,7 +349,7 @@ impl TextEngine {
         .unwrap_or_else(|| "sans-serif".into());
         let mono = pick(
             &db,
-            &["SF Mono", "Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo", "DejaVu Sans Mono"],
+            &["SF Mono", "Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo", "DejaVu Sans Mono", "Droid Sans Mono"],
         )
         .unwrap_or_else(|| "monospace".into());
         (db, sans, mono)

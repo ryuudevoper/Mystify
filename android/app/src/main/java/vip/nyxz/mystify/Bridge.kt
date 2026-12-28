@@ -1,0 +1,60 @@
+package vip.nyxz.mystify
+
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import org.json.JSONObject
+
+/** Everything that the Rust program and Android tell each other. Both sides send small JSON objects. */
+object Bridge {
+    init {
+        System.loadLibrary("mystify_android")
+    }
+
+    /** Waits for what the program wants next. */
+    @JvmStatic
+    private external fun next(): String?
+
+    @JvmStatic
+    private external fun tell(message: String)
+
+    private val main = Handler(Looper.getMainLooper())
+    var activity: MainActivity? = null
+    private var listening = false
+
+    fun send(kind: String, value: Any = true) = tell(JSONObject().put(kind, value).toString())
+
+    fun listen() {
+        if (listening) return
+        listening = true
+        Thread({
+            while (true) {
+                val text = next() ?: break
+                main.post {
+                    try {
+                        handle(JSONObject(text))
+                    } catch (e: Exception) {
+                        Log.w("Mystify", "a request failed", e)
+                    }
+                }
+            }
+        }, "bridge").start()
+    }
+
+    private fun handle(m: JSONObject) {
+        if (m.has("song")) {
+            val at = activity ?: PlayerService.running ?: return
+            PlayerService.song = m.getJSONObject("song")
+            val running = PlayerService.running
+            when {
+                running != null -> running.show()
+                // Android only lets a service start while the app is seen.
+                PlayerService.song?.optBoolean("playing") == true && activity?.seen == true ->
+                    at.startForegroundService(Intent(at, PlayerService::class.java))
+            }
+            return
+        }
+        activity?.handle(m)
+    }
+}

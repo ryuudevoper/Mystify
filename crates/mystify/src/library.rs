@@ -452,11 +452,7 @@ impl Desk {
     }
     /// Dismissible update button pinned to the bottom of the library sidebar.
     pub fn update_banner(&mut self, ui: &mut Ui, a: Rect) -> f32 {
-        let Some(version) = self
-            .updater
-            .banner_version(&self.extra.dismissed_update)
-            .map(str::to_owned)
-        else {
+        let Some((version, id)) = self.updater.banner_version(&self.extra.dismissed_update) else {
             return 0.;
         };
         let card = sub(a, 14., a.height() - 52., (a.width() - 28.).max(80.), 40.);
@@ -486,7 +482,7 @@ impl Desk {
             WHITE,
         );
         if cr.clicked() {
-            self.extra.dismissed_update = version;
+            self.extra.dismissed_update = id;
             self.save();
             ui.ctx.request_repaint();
         } else if r.clicked() {
@@ -494,6 +490,17 @@ impl Desk {
             ui.ctx.request_repaint();
         }
         58.
+    }
+    /// The same where the library has no room for it. Returns whether there is one.
+    pub fn update_icon(&mut self, ui: &mut Ui, a: Rect) -> bool {
+        let Some((version, _)) = self.updater.banner_version(&self.extra.dismissed_update) else { return false };
+        if icon(ui, "update-icon", a, Icon::Download, &tf("Update to {version}", &[("version", &version)]), true) {
+            self.updater.open_offer(ui.ctx.time);
+            ui.ctx.request_repaint()
+        }
+        let dot = Rect::from_center_size(vec2(a.right() - 7., a.top() + 7.), Vec2::splat(7.));
+        ui.painter().fill(dot, Corner::Capsule, accent_color());
+        true
     }
     /// The search field of the library alone.
     pub fn library_field(&mut self, ui: &mut Ui, a: Rect) {
@@ -1058,6 +1065,9 @@ impl Desk {
             tone(0.10),
         );
         y += 6.;
+        if self.update_icon(ui, sub(a, a.width() * 0.5 - 18., y, 36., 36.)) {
+            y += 40.
+        }
         y += self.offline_rail_badge(ui, a, y);
         self.dj_button(rect(-99., -99., 32., 32.));
         self.items(ui, Rect { min: vec2(a.left(), a.top() + y), max: a.max }, true)

@@ -12,30 +12,33 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELEASES_API: &str = "https://api.github.com/repos/Angelydapeely56/Mystify/releases/latest";
 const MAX_UPDATE_BYTES: u64 = 400 * 1024 * 1024;
 
-#[derive(Clone, Debug, serde::Deserialize)]
-struct AssetJson {
-    name: String,
-    browser_download_url: String,
-    size: u64,
+#[derive(Clone, Debug, Default)]
+pub(super) struct UpdateRelease {
+    pub version: String,
+    /// The version of living lyrics that comes with it.
+    pub living: String,
+    pub asset: String,
+    /// The official program, unless it is here already.
+    pub url: String,
+    pub official: u64,
+    pub sha256: String,
+    /// What makes this program of it, and the checksum of that.
+    pub change: adapted::Part,
+    pub result: String,
+    /// All that is downloaded.
+    pub size: u64,
+    pub notes: Vec<String>,
 }
-
-#[derive(Clone, Debug, serde::Deserialize)]
-struct ReleaseJson {
-    tag_name: String,
-    #[serde(default)]
-    assets: Vec<AssetJson>,
-}
-
-#[derive(Clone, Debug)]
-struct UpdateRelease {
-    version: String,
-    asset: String,
-    url: String,
-    size: u64,
-    sha256: String,
+impl UpdateRelease {
+    fn named(&self) -> String {
+        adapted::named(&self.version, &self.living)
+    }
+    /// What of it is new, where there is little room.
+    pub fn short(&self) -> String {
+        if version_newer(&self.version, CURRENT_VERSION) { self.version.clone() } else { format!("{} {}", tr("Living lyrics"), self.living) }
+    }
 }
 
 fn parse_version(raw: &str) -> (u32, u32, u32) {
@@ -53,6 +56,7 @@ pub(super) fn version_newer(latest: &str, current: &str) -> bool {
     parse_version(latest) > parse_version(current)
 }
 
+#[cfg(test)]
 fn checksum_from_sums(text: &str, asset: &str) -> Option<String> {
     for line in text.lines() {
         let mut fields = line.split_whitespace();
@@ -66,7 +70,7 @@ fn checksum_from_sums(text: &str, asset: &str) -> Option<String> {
     None
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 fn asset_name(version: &str) -> String {
     format!("Mystify-{version}-Portable.exe")
 }
@@ -84,7 +88,7 @@ fn appimage_of(exe: &Path, appimage: PathBuf, appdir: &Path) -> Option<PathBuf> 
     inside.then_some(appimage)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn asset_name(version: &str) -> String {
     if own_appimage().is_some() {
         format!("Mystify-{version}-x86_64.AppImage")
@@ -93,19 +97,19 @@ fn asset_name(version: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn asset_name(version: &str) -> String {
     format!("Mystify-{version}-macos-universal.zip")
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, not(any(target_os = "windows", target_os = "linux", target_os = "macos"))))]
 fn asset_name(version: &str) -> String {
     format!("Mystify-{version}-linux-x86_64")
 }
 
 fn http_client(seconds: u64) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::ClientBuilder::from(mystify_core::proxy::client_builder())
-        .user_agent(format!("Mystify/{CURRENT_VERSION}"))
+        .user_agent(format!("Mystify/{CURRENT_VERSION} {}", adapted::TAG))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(seconds))
         .build()
@@ -113,52 +117,8 @@ fn http_client(seconds: u64) -> Result<reqwest::blocking::Client, String> {
 }
 
 fn fetch_latest() -> Result<Option<UpdateRelease>, String> {
-    let client = http_client(18)?;
-    let release: ReleaseJson = client
-        .get(RELEASES_API)
-        .header("Accept", "application/vnd.github+json")
-        .header("Cache-Control", "no-cache")
-        .send()
-        .map_err(|e| format!("update check: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("update check: {e}"))?
-        .json()
-        .map_err(|e| format!("update check: {e}"))?;
-    if !version_newer(&release.tag_name, CURRENT_VERSION) {
-        return Ok(None);
-    }
-    let version = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
-    let wanted = asset_name(&version);
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == wanted)
-        .ok_or_else(|| format!("release {} has no asset {wanted}", release.tag_name))?;
-    if asset.size == 0 || asset.size > MAX_UPDATE_BYTES {
-        return Err(tr("release asset has an invalid size").into());
-    }
-    let sums_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == "SHA256SUMS.txt")
-        .ok_or(tr("release has no SHA256SUMS.txt"))?;
-    let sums = client
-        .get(&sums_asset.browser_download_url)
-        .send()
-        .map_err(|e| format!("checksum download: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("checksum download: {e}"))?
-        .text()
-        .map_err(|e| format!("checksum download: {e}"))?;
-    let sha256 = checksum_from_sums(&sums, &asset.name)
-        .ok_or_else(|| format!("no checksum for {}", asset.name))?;
-    Ok(Some(UpdateRelease {
-        version,
-        asset: asset.name.clone(),
-        url: asset.browser_download_url.clone(),
-        size: asset.size,
-        sha256,
-    }))
+    adapted::prune();
+    adapted::latest(&http_client(18)?)
 }
 
 fn update_dir() -> PathBuf {
@@ -200,6 +160,9 @@ struct DownloadProgress {
 }
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum StagedInstall {
+    /// Android replaces the app itself, after asking.
+    #[cfg(target_os = "android")]
+    Apk(PathBuf),
     ReplaceExe {
         stage: PathBuf,
         target: PathBuf,
@@ -224,6 +187,10 @@ impl Drop for StagedUpdate {
             return;
         }
         match &self.install {
+            #[cfg(target_os = "android")]
+            StagedInstall::Apk(apk) => {
+                let _ = fs::remove_file(apk);
+            }
             StagedInstall::ReplaceExe { stage, .. } => {
                 let _ = fs::remove_file(stage);
             }
@@ -239,10 +206,12 @@ impl Drop for StagedUpdate {
     }
 }
 
+/// `before` is what was downloaded for this update already.
 fn download_to_part(
-    release: &UpdateRelease,
+    release: &adapted::Part,
     part: &Path,
     progress: &DownloadProgress,
+    before: u64,
 ) -> Result<(), String> {
     if let Some(parent) = part.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("updates folder: {e}"))?;
@@ -292,7 +261,7 @@ fn download_to_part(
             return Err(format!("write update: {e}"));
         }
         hash.update(&buf[..n]);
-        progress.bytes.store(total, Ordering::Relaxed);
+        progress.bytes.store(before + total, Ordering::Relaxed);
     }
     if let Err(e) = file.sync_all() {
         drop(file);
@@ -320,7 +289,7 @@ fn download_to_part(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android")))]
 fn finalize_update(_r: &UpdateRelease, _part: &Path) -> Result<(PathBuf, PathBuf, bool), String> {
     Err(tr("Automatic updates aren't supported on this platform").into())
 }
@@ -488,7 +457,18 @@ fn finalize_update(r: &UpdateRelease, part: &Path) -> Result<StagedInstall, Stri
     })
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+fn stage_update(
+    _r: &UpdateRelease,
+    part: &Path,
+    _progress: &DownloadProgress,
+) -> Result<StagedUpdate, String> {
+    let apk = update_dir().join("Mystify.apk");
+    fs::rename(part, &apk).map_err(|e| format!("stage update: {e}"))?;
+    Ok(StagedUpdate { install: StagedInstall::Apk(apk), cleanup: true })
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android")))]
 fn stage_update(
     r: &UpdateRelease,
     part: &Path,
@@ -537,16 +517,49 @@ fn stage_update(
     })
 }
 
-fn download_update(r: &UpdateRelease, progress: &DownloadProgress) -> Result<StagedUpdate, String> {
-    let part = update_dir().join(format!("{}.{}.part", r.asset, unique_suffix()));
-    download_to_part(r, &part, progress)?;
-    match stage_update(r, &part, progress) {
-        Ok(staged) => Ok(staged),
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            Err(e)
+/// Files that are gone once this is.
+struct Scrap(Vec<PathBuf>);
+impl Drop for Scrap {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
         }
     }
+}
+
+fn download_update(r: &UpdateRelease, progress: &DownloadProgress) -> Result<StagedUpdate, String> {
+    #[cfg(target_os = "android")]
+    {
+        let part = update_dir().join(format!("{}.{}.part", r.asset, unique_suffix()));
+        let _scrap = Scrap(vec![part.clone()]);
+        download_to_part(&adapted::Part { url: r.url.clone(), size: r.size, sha256: r.sha256.clone() }, &part, progress, 0)?;
+        return stage_update(r, &part, progress);
+    }
+    #[cfg(not(target_os = "android"))]
+    download_program(r, progress)
+}
+
+#[cfg(not(target_os = "android"))]
+fn download_program(r: &UpdateRelease, progress: &DownloadProgress) -> Result<StagedUpdate, String> {
+    let part = |what: &str| update_dir().join(format!("{}.{what}.{}.part", r.asset, unique_suffix()));
+    let (official, change, made) = (part("official"), part("change"), part("new"));
+    let _scrap = Scrap(vec![official.clone(), change.clone(), made.clone()]);
+    let kept = adapted::official_copy(&r.version);
+    if r.official > 0 {
+        let whole = adapted::Part { url: r.url.clone(), size: r.official, sha256: r.sha256.clone() };
+        download_to_part(&whole, &official, progress, 0)?;
+        // Kept, so that the official app can be brought back.
+        kept.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::copy(&official, &kept)).map_err(|e| format!("keep the official version: {e}"))?;
+    }
+    if adapted::sum_of(&kept).is_none_or(|sum| sum != r.sha256) {
+        return Err(tr("Update checksum mismatch").into());
+    }
+    download_to_part(&r.change, &change, progress, r.official)?;
+    adapted::apply(&kept, &change, &made)?;
+    if adapted::sum_of(&made).is_none_or(|sum| sum != r.result) {
+        return Err(tr("Update checksum mismatch").into());
+    }
+    stage_update(r, &made, progress)
 }
 
 #[cfg(target_os = "linux")]
@@ -630,6 +643,12 @@ fn prune_backups(exe: &Path) {
 impl StagedUpdate {
     fn install(&mut self) -> Result<(), String> {
         match &self.install {
+            #[cfg(target_os = "android")]
+            StagedInstall::Apk(apk) => {
+                android::install(apk);
+                self.cleanup = false;
+                Ok(())
+            }
             StagedInstall::ReplaceExe {
                 stage,
                 target,
@@ -762,7 +781,7 @@ impl Updater {
         });
     }
 
-    /// Official releases are no longer wanted.
+    /// Updates are no longer wanted.
     pub fn forget(&mut self) {
         self.check_rx = None;
         self.available = None
@@ -776,7 +795,7 @@ impl Updater {
         if let Some(release) = self.available.clone() {
             self.status = tf(
                 "Update available: Mystify {version}",
-                &[("version", &release.version)],
+                &[("version", &release.named())],
             );
             self.offer = Some(release);
             self.opened = 0.;
@@ -798,8 +817,9 @@ impl Updater {
         #[cfg(all(test, feature = "lab"))]
         if let Some(available) = self.simulated_update.take() {
             tx.send(Ok(available.then(|| UpdateRelease {
-                version: "99.0.0".into(), asset: asset_name("99.0.0"), size: 40_000_000,
-                url: String::new(), sha256: String::new(),
+                version: "99.0.0".into(), living: "9.0.0".into(), asset: asset_name("99.0.0"), size: 40_000_000,
+                notes: ["Um verso repetido usa a mesma tradução de quando apareceu antes, mesmo que venha sozinho.", "Fundo mais leve."].map(Into::into).into(),
+                ..Default::default()
             }))).unwrap();
             return;
         }
@@ -809,15 +829,16 @@ impl Updater {
         });
     }
 
-    /// Version to display in the sidebar update button, unless dismissed or already open.
-    pub fn banner_version(&self, dismissed: &str) -> Option<&str> {
+    /// What is new, for the buttons that open it, unless dismissed or already open.
+    /// The second name tells versions apart.
+    pub fn banner_version(&self, dismissed: &str) -> Option<(String, String)> {
         if self.offer.is_some() || self.transfer.is_some() || self.ready.is_some() || self.restarting {
             return None;
         }
         self.available
             .as_ref()
-            .map(|r| r.version.as_str())
-            .filter(|v| *v != dismissed)
+            .map(|r| (r.short(), format!("{}+{}", r.version, r.living)))
+            .filter(|(_, id)| id != dismissed)
     }
 
     /// Opens the interactive update sheet for a previously discovered release (never auto-downloads).
@@ -827,7 +848,7 @@ impl Updater {
         };
         self.status = tf(
             "Update available: Mystify {version}",
-            &[("version", &release.version)],
+            &[("version", &release.named())],
         );
         self.offer = Some(release);
         self.opened = now;
@@ -871,12 +892,12 @@ impl Updater {
             if self.closing_at.is_none() || self.offer.is_none() {
                 return tf(
                     "Update available: Mystify {version}",
-                    &[("version", &r.version)],
+                    &[("version", &r.named())],
                 );
             }
         }
         if self.status.is_empty() {
-            tr("Updates arrive through GitHub Releases").into()
+            format!("Mystify {}", adapted::named(CURRENT_VERSION, adapted::VERSION))
         } else {
             self.status.clone()
         }
@@ -916,6 +937,10 @@ impl Updater {
 
     pub fn show(&mut self, ctx: &mut Context, reduce: bool) -> bool {
         let now = ctx.time;
+        #[cfg(target_os = "android")]
+        if android::refused().is_some() {
+            ctx.toast(Some(Icon::Warning), tr("Couldn’t install the update"))
+        }
         // Poll the background update check.
         if self.check_rx.is_some() {
             let polled = match self.check_rx.as_ref().unwrap().try_recv() {
@@ -934,7 +959,7 @@ impl Updater {
                         Ok(Ok(Some(release))) => {
                             self.status = tf(
                                 "Update available: Mystify {version}",
-                                &[("version", &release.version)],
+                                &[("version", &release.named())],
                             );
                             self.available = Some(release.clone());
                             if !quiet {
@@ -1017,7 +1042,13 @@ impl Updater {
         }
         let release = self.offer.clone().unwrap();
         let screen = ctx.screen;
-        let area = Rect::from_center_size(screen.center(), vec2(440., 260.));
+        let width = 440f32.min(screen.width() - 24.);
+        // As tall as what there is to tell, and it scrolls where the window is small.
+        let news: Vec<_> = release.notes.iter().map(|n| ctx.text.layout(n, &TextStyle::new(14.).wrap(width - 52. - 16.))).collect();
+        let tall = news.iter().map(|l| l.size.y + 8.).sum::<f32>();
+        let room = tall.min(screen.height() - 360.).clamp(0., 240.);
+        let more = 34. + if tall > 0. { room + 44. } else { 0. };
+        let area = Rect::from_center_size(screen.center(), vec2(width, 260. + more));
         let layer = ctx.layer(Id::new("update-modal-scrim"), Order::Modal);
         ctx.interact(
             Id::new("update-modal-block"),
@@ -1093,13 +1124,7 @@ impl Updater {
                 } else if failed {
                     self.status.clone()
                 } else {
-                    tf(
-                        "Mystify {version}  ·  {size} MB",
-                        &[
-                            ("version", &release.version),
-                            ("size", &format!("{:.1}", release.size as f64 / 1_000_000.)),
-                        ],
-                    )
+                    format!("{:.1} MB", release.size as f64 / 1_000_000.)
                 };
                 center(
                     ui,
@@ -1109,6 +1134,28 @@ impl Updater {
                     Weight::Medium,
                     MUTED,
                 );
+                let step = |now: &str, next: &str| if now == next { now.to_owned() } else { format!("{now} → {next}") };
+                let both = format!(
+                    "Mystify {}   ·   {} {}",
+                    step(CURRENT_VERSION, &release.version),
+                    tr("Living lyrics"),
+                    step(adapted::VERSION, &release.living)
+                );
+                center(ui, sub(a, 0., 66., a.width(), 22.), &both, 14., Weight::Semibold, WHITE);
+                if tall > 0. {
+                    text(ui, sub(a, 0., 100., a.width(), 22.), tr("What’s new"), 14., Weight::Bold, WHITE);
+                    ui.in_rect("update-notes", sub(a, 0., 126., a.width(), room), |ui| {
+                        ScrollArea::new().id("notes").height(room).show(ui, |ui| {
+                            ui.spacing = 0.;
+                            for l in &news {
+                                let line = row(ui, l.size.y + 8.);
+                                ui.painter().fill(rect(line.left() + 2., line.top() + 8., 5., 5.), Corner::Capsule, accent_color());
+                                ui.painter().text(vec2(line.left() + 16., line.top()), l, text_color())
+                            }
+                        })
+                    });
+                }
+                let a = sub(a, 0., more, a.width(), a.height() - more);
                 let primary_label = if downloading {
                     if paused {
                         tr("Resume")
@@ -1145,6 +1192,8 @@ impl Updater {
             } else if self.ready.is_some() {
                 let mut staged = self.ready.take().unwrap();
                 match staged.install() {
+                    // The question of Android comes up over the app, which goes on if it is refused.
+                    Ok(()) if cfg!(target_os = "android") => self.dismiss(now),
                     Ok(()) => {
                         self.installed = true;
                         self.restarting = true;
@@ -1642,12 +1691,11 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "queries Mystify's public GitHub release metadata"]
+    #[ignore = "queries the public list of versions"]
     fn check_public_release() {
         let latest = fetch_latest().expect("query Mystify releases");
         if let Some(release) = latest {
-            assert!(version_newer(&release.version, CURRENT_VERSION));
-            assert_eq!(release.asset, asset_name(&release.version));
+            assert!(version_newer(&release.version, CURRENT_VERSION) || version_newer(&release.living, adapted::VERSION));
         }
     }
 
@@ -1718,16 +1766,19 @@ mod tests {
     fn quiet_update_banner_respects_dismiss_and_manual_open() {
         let mut up = Updater::default();
         up.available = Some(UpdateRelease {
-            version: "9.0.0".into(),
-            asset: asset_name("9.0.0"),
+            version: "99.0.0".into(),
+            living: "2.0.0".into(),
+            asset: asset_name("99.0.0"),
             size: 1000,
-            url: String::new(),
-            sha256: String::new(),
+            ..Default::default()
         });
+        let name = |up: &Updater, dismissed| up.banner_version(dismissed).map(|b| b.0);
         assert!(!up.visible(), "quiet discovery must not auto-open the sheet");
-        assert_eq!(up.banner_version(""), Some("9.0.0"));
-        assert_eq!(up.banner_version("9.0.0"), None, "dismissed version stays hidden");
-        assert_eq!(up.banner_version("8.0.0"), Some("9.0.0"), "newer version shows again");
+        assert_eq!(name(&up, ""), Some("99.0.0".into()));
+        assert_eq!(name(&up, "99.0.0+2.0.0"), None, "dismissed version stays hidden");
+        assert_eq!(name(&up, "99.0.0+1.0.0"), Some("99.0.0".into()), "newer version shows again");
+        up.available.as_mut().unwrap().version = CURRENT_VERSION.into();
+        assert!(name(&up, "").unwrap().ends_with(" 2.0.0"), "only what is added is new");
         up.open_offer(1.0);
         assert!(up.visible());
         assert_eq!(up.banner_version(""), None);

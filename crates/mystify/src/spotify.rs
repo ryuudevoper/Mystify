@@ -358,7 +358,7 @@ impl Desk {
         text(&mut ui, title, &name, 21.5, Weight::Bold, WHITE);
     }
     /// The panel under the page, tinted by the page down to where its songs begin.
-    fn page_panel(&mut self, ctx: &mut Context, a: Rect, shown: f32) {
+    pub fn page_panel(&mut self, ctx: &mut Context, a: Rect, shown: f32) {
         let page = self.pages.get(&self.route).cloned();
         let art = match page.as_deref() {
             Some(Page::List(p)) => Some(&p.art),
@@ -471,6 +471,9 @@ impl Desk {
                 if icon(ui, label, sub(a, x, 14., 36., 36.), i, tr(label), on) {
                     self.visit(route)
                 }
+            }
+            if self.update_icon(ui, sub(a, x - 40., 14., 36., 36.)) {
+                x -= 40.
             }
             x -= 42.;
             self.dj_button(sub(a, x, 14., 36., 36.));

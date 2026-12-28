@@ -203,6 +203,8 @@ impl Default for Options {
 #[derive(Debug)]
 pub(crate) enum HostEvent {
     Access(accesskit_winit::Event),
+    #[cfg(target_os = "android")]
+    Input(Event),
     Wake,
 }
 
@@ -520,8 +522,15 @@ struct Host<A: App> {
 /// Returns an error when the window or the GPU cannot be set up.
 pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
     let start = Instant::now();
-    let el = EventLoop::<HostEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    let mut builder = EventLoop::<HostEvent>::with_user_event();
+    #[cfg(target_os = "android")]
+    if let Some(app) = crate::android::app() {
+        winit::platform::android::EventLoopBuilderExtAndroid::with_android_app(&mut builder, app);
+    }
+    let el = builder.build().map_err(|e| e.to_string())?;
     let proxy = el.create_proxy();
+    #[cfg(target_os = "android")]
+    crate::android::connect(proxy.clone());
     let wake_proxy = proxy.clone();
     let ctx = Context::new_with_text(crate::text::TextEngine::new_deferred(move || {
         let _ = wake_proxy.send_event(HostEvent::Wake);
@@ -845,6 +854,8 @@ impl<A: App> Host<A> {
             match self.ctx.ime_area {
                 Some(r) => {
                     if live.ime.is_none() {
+                        #[cfg(target_os = "android")]
+                        crate::android::ask(crate::android::Request::Keyboard(true));
                         live.window.set_ime_allowed(true);
                     }
                     live.window.set_ime_cursor_area(
@@ -852,7 +863,11 @@ impl<A: App> Host<A> {
                         PhysicalSize::new(r.width().max(1.0) * ppp, r.height().max(1.0) * ppp),
                     );
                 }
-                None => live.window.set_ime_allowed(false),
+                None => {
+                    #[cfg(target_os = "android")]
+                    crate::android::ask(crate::android::Request::Keyboard(false));
+                    live.window.set_ime_allowed(false)
+                }
             }
             live.ime = self.ctx.ime_area;
         }
@@ -1115,6 +1130,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         use accesskit_winit::WindowEvent as W;
         let ev = match ev {
             HostEvent::Access(ev) => ev,
+            #[cfg(target_os = "android")]
+            HostEvent::Input(ev) => {
+                self.events.push(ev);
+                self.redraw = true;
+                return;
+            }
             HostEvent::Wake => {
                 self.redraw = true;
                 self.app.woken(&mut self.ctx);
@@ -1142,7 +1163,27 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         self.clipboard = None;
     }
 
+    /// Android takes the surface away while the app is not seen. The rest waits for the next one.
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        self.enter_idle();
+        let Some(Live { gpu, config, renderer, .. }) = self.live.take() else { return };
+        self.app.window_dropped();
+        self.parked = Some(Parked { gpu, config, renderer });
+        self.events = abandoned_input();
+        self.was_animating = false;
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.parked.is_some() {
+            self.was_idle = false;
+            self.idle_since = None;
+            self.reopen(el);
+            self.present = true;
+            self.redraw = true;
+            return;
+        }
         if self.live.is_some() || self.parked.is_some() {
             return;
         }
@@ -1274,6 +1315,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                     alt: s.alt_key(),
                     command: if cfg!(target_os = "macos") { s.super_key() } else { s.control_key() },
                 }));
+            }
+            #[cfg(target_os = "android")]
+            WindowEvent::KeyboardInput { event, .. } if event.logical_key == WKey::Named(NamedKey::BrowserBack) => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    self.events.push(Event::Back)
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // A whole chord may arrive between redraws. Use the most
@@ -2001,6 +2048,14 @@ fn open_url_windows(u: &str) -> std::io::Result<()> {
     }
 }
 
+#[cfg(target_os = "android")]
+fn open_url(u: &str) {
+    if u.starts_with("https://") || u.starts_with("http://") {
+        crate::android::ask(crate::android::Request::Open(u.into()))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 fn open_url(u: &str) {
     if !(u.starts_with("https://") || u.starts_with("http://")) {
         return;

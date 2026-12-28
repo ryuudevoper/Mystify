@@ -290,7 +290,7 @@ impl Desk {
         let filter = if search { self.v.search_filter } else { 0 };
         let key = (route.clone(), filter);
         let column = if css::spotify() && !search {
-            (area.width() - 2. * (crate::spotify::SIDE + 24.)).max(120.)
+            (area.width() - 2. * if phone::narrow(ui.ctx) { phone::SIDE } else { crate::spotify::SIDE + 24. }).max(120.)
         } else {
             0.
         };
@@ -888,7 +888,7 @@ impl Desk {
         let mut idx = choices.iter().position(|k| *k == current.key).unwrap_or(0);
         let flat = css::spotify();
         // There it stands at the end of the line of buttons above.
-        let a = if flat { self.v.head_actions } else { row(ui, 38.) };
+        let a = if flat && !phone::narrow(ui.ctx) { self.v.head_actions } else { row(ui, 38.) };
         self.v.head_actions = a;
         let combo_w = if flat { 176. } else { (a.width() * 0.4).clamp(150., 240.) };
         let combo = if flat { sub(a, a.width() - combo_w - 38., 11., combo_w, 34.) } else { sub(a, 0., 2., combo_w, 34.) };
@@ -960,7 +960,7 @@ impl Desk {
         let labels: Vec<&str> = choices.iter().map(|k| k.label()).collect();
         let mut idx = choices.iter().position(|k| *k == current).unwrap_or(0);
         let flat = css::spotify();
-        let a = if flat { self.v.head_actions } else { row(ui, 38.) };
+        let a = if flat && !phone::narrow(ui.ctx) { self.v.head_actions } else { row(ui, 38.) };
         self.v.head_actions = a;
         let w = if flat { 176. } else { (a.width() * 0.4).clamp(150., 240.) };
         let combo = if flat { sub(a, a.width() - w, 11., w, 34.) } else { sub(a, 0., 2., w, 34.) };

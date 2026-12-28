@@ -2079,7 +2079,7 @@ impl Desk {
         self.v.startup_deferred_done = true;
         if !cfg!(test) {
             self.jobs.dj_access();
-            if self.extra.official_updates {
+            if !self.extra.no_updates {
                 self.updater.check_quiet()
             }
         }

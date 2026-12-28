@@ -1041,9 +1041,9 @@ pub struct Extras {
     /// Everything below up to the translation is off, whatever is chosen there.
     #[serde(default)]
     pub no_living: bool,
-    /// Releases of the official app are looked for. They replace this one.
+    /// New versions of this copy are not looked for.
     #[serde(default)]
-    pub official_updates: bool,
+    pub no_updates: bool,
     /// Lyrics that fill the page keep a plain background and sharp lines.
     #[serde(default)]
     pub no_lyric_live: bool,

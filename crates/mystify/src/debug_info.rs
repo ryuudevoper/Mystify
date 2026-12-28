@@ -97,7 +97,7 @@ impl Desk {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn system() -> System {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let field = |text: &str, key: &str| Some(text.lines().find_map(|l| l.strip_prefix(key))?.trim_matches([' ', '\t', ':', '"', '\'']).to_owned());

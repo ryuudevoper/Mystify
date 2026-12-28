@@ -214,7 +214,13 @@ pub fn set(language: Language) {
 }
 
 pub fn lookup(language: Language, key: &str) -> Option<&'static str> {
-    catalog(language)?.get(key).map(String::as_str)
+    let found = catalog(language)?.get(key).or_else(|| {
+        // What the other languages still lack, so it is not one of the catalogs that have the same keys.
+        static MORE: OnceLock<Catalog> = OnceLock::new();
+        let more = MORE.get_or_init(|| serde_json::from_str(include_str!("pt-more.json")).expect("language catalog"));
+        more.get(key).filter(|_| language == Language::Portuguese)
+    });
+    found.map(String::as_str)
 }
 
 /// Translates a static UI key in the current language.

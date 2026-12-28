@@ -10,6 +10,7 @@ use rust_glass::{accessibility::Node, headless::Headless, input::{Event as E, Mo
 mod casting;
 mod discover;
 mod living;
+mod phone;
 mod lyric_timing;
 mod downloads;
 mod found;
@@ -168,7 +169,8 @@ struct Demo(Desk, ImageId, (u32, u32));
 impl App for Demo {
     fn zoom(&self) -> f32 {
         // The window host leaves the layout as much room.
-        let room = (self.2.0 as f32 / MIN_SIZE.0).min(self.2.1 as f32 / MIN_SIZE.1).max(0.5);
+        let least = if self.2.0 < 600 { (320., 320.) } else { MIN_SIZE };
+        let room = (self.2.0 as f32 / least.0).min(self.2.1 as f32 / least.1).max(0.5);
         (self.0.extra.percent() as f32 / 100.).min(room)
     }
     fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {

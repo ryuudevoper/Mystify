@@ -83,3 +83,36 @@ async fn living_lyrics_are_a_choice() {
     assert!(!SWITCHES.iter().any(|l| w.node_anywhere(tr(l)).is_some()));
     w.save("living-3-off");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn an_update_is_told_and_explained() {
+    for (skin, tag, size) in [(Skin::Spotify, "flat", NORMAL), (Skin::Glass, "glass", SMALL)] {
+        let mut w = Walk::new(size).await;
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        i18n::set(i18n::Language::Portuguese);
+        w.desk().extra.compact = true;
+        w.desk().extra.dismissed_update.clear();
+        w.desk().updater.simulated_update = Some(true);
+        w.desk().updater.check_now();
+        w.wait().await;
+        w.save(&format!("update-{tag}-1-sheet"));
+        w.click(tr("Not Now"));
+        w.wait().await;
+        assert!(!w.desk().updater.visible());
+        w.save(&format!("update-{tag}-0-icon"));
+        let icon = tf("Update to {version}", &[("version", "99.0.0")]);
+        w.click(&icon);
+        w.wait().await;
+        assert!(w.desk().updater.visible() && w.find(tr("Update Now")).is_some());
+        w.click(tr("Not Now"));
+        w.wait().await;
+        w.desk().v.settings_tab = settings::SettingsTab::System;
+        w.go(Route::Settings).await;
+        w.scroll_to(tr("Tell me about updates"), 330.).await;
+        w.save(&format!("update-{tag}-2-settings"));
+        w.click(tr("Tell me about updates"));
+        w.wait().await;
+        assert!(w.desk().extra.no_updates && w.find(&icon).is_none());
+    }
+}

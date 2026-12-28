@@ -76,7 +76,7 @@ pub fn step_hover_sidebar(
 
 impl Desk {
     /// Closes the topmost thing, one per press.
-    fn escape(&mut self, ctx: &mut Context) {
+    pub fn escape(&mut self, ctx: &mut Context) {
         if self.updater.visible() {
             let now = ctx.time;
             self.updater.dismiss(now);
@@ -169,7 +169,7 @@ impl Desk {
         ctx.set_focus(None);
     }
     /// Clears the search, and leaves its results for the page it began on.
-    fn leave_search(&mut self, ctx: &mut Context) {
+    pub fn leave_search(&mut self, ctx: &mut Context) {
         self.v.query.clear();
         self.v.search_at = None;
         self.v.searching = false;
@@ -362,6 +362,9 @@ impl Desk {
             if self.v.save_menu.is_some() && ctx.input.take_key(Key::Escape) {
                 self.close_save_menu(ctx);
             }
+            if phone::narrow(ctx) && std::mem::take(&mut ctx.input.back) {
+                self.phone_back(ctx)
+            }
             self.keys(ctx);
         }
         self.v.editing = false;
@@ -473,7 +476,7 @@ impl Desk {
                     self.backdrop(ctx, g);
                 }
             }
-            self.spotify_layout(ctx)
+            if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.spotify_layout(ctx) }
         } else {
             if desktop {
                 // It is painted already.
@@ -495,7 +498,7 @@ impl Desk {
             } else {
                 self.backdrop(ctx, g);
             }
-            self.layout(ctx)
+            if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.layout(ctx) }
         }
         self.overlays(ctx, show_news);
         if let Some(input) = preview_input {

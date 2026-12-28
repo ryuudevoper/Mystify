@@ -143,7 +143,7 @@ impl Desk {
             Some(Page::Lyrics(l)) if l.lines.iter().any(|line| !line.words.trim().is_empty())
         )
     }
-    fn stage_has_lyrics(&mut self, song: &Track) -> bool {
+    pub fn stage_has_lyrics(&mut self, song: &Track) -> bool {
         let key = Route::Lyrics(song.uri.clone());
         if song.uri.starts_with("spotify:track:") {
             self.ensure(&key);
@@ -600,7 +600,10 @@ impl Desk {
                 let deck = w.min(480.);
                 self.deck(ui, sub(b, (w - deck) * 0.5, h - DECK, deck, DECK));
                 if let Some(t) = &playing {
-                    self.verse(ui, sub(b, 0., 0., w, h - DECK - 16.), t, self.audio.position_ms, false)
+                    {
+                        let large = phone::narrow(ui.ctx);
+                        self.verse(ui, sub(b, 0., 0., w, h - DECK - 16.), t, self.audio.position_ms, large)
+                    }
                 }
             } else if words {
                 let (mut col, min_col, max_col) = stage_column_width(w, gap, self.extra.stage_split);
@@ -689,7 +692,7 @@ impl Desk {
     }
 
     /// Compact Equalizer + live spectrum popover anchored above the stage EQ button.
-    fn stage_eq_popup(&mut self, ctx: &mut Context) {
+    pub fn stage_eq_popup(&mut self, ctx: &mut Context) {
         let anchor = self.v.stage.eq_btn;
         let popup_rect = stage_eq_popup_rect(ctx.screen, anchor);
         let had_popup = ctx.any_popup_open();

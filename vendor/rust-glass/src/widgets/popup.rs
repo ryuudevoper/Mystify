@@ -163,7 +163,8 @@ fn place(anchor: Rect, size: Vec2, screen: Rect) -> Rect {
 /// Shows `text` in a small bubble above `anchor` after the pointer rests on
 /// it. Call it every frame the anchor is hovered.
 pub fn tooltip(ctx: &mut Context, id: Id, anchor: Rect, text: &str) {
-    if text.is_empty() {
+    // A finger covers what it points at, and leaves nothing to rest on it.
+    if text.is_empty() || cfg!(target_os = "android") {
         return;
     }
     let key = id.with("tooltip");

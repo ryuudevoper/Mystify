@@ -1,0 +1,48 @@
+# The app of `crates/mystify` as a library that an Android activity loads. Both are built from
+# the same sources, and only what they are linked with differs. See `docs/android.md`.
+[package]
+name = "mystify-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "../mystify/build.rs"
+
+[lib]
+name = "mystify_android"
+path = "../mystify/src/main.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+lab = ["mystify-player/lab"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+rust-glass = { path = "../../vendor/rust-glass" }
+mystify-core = { path = "../mystify-core" }
+mystify-player = { path = "../mystify-player" }
+tokio = { workspace = true, features = ["time"] }
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { workspace = true, features = ["blocking"] }
+ring = "0.17"
+protobuf = "3.7"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", features = ["sink"] }
+flate2 = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+rust_h264 = "0.6.1"
+jni-sys = "0.4"
+libc = "0.2"
+# Its bindings lack Android. `android/build.ps1` puts those of Linux in their place.
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+mystify-player = { path = "../mystify-player" }
+
+[build-dependencies]
+protobuf-codegen = "3.7"
+winresource = { version = "0.1.34", default-features = false }

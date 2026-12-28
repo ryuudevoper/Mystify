@@ -1,0 +1,396 @@
+//! The layout for telephones and other narrow screens. The pages, the big player and the panels
+//! are those of the large layouts, so what is changed there is changed here as well.
+use super::*;
+use rust_glass::widgets::popup::popup_at;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Narrower than this there is no room for a library next to the page. No window gets there,
+/// as it stops at [`MIN_SIZE`].
+const WIDEST: f32 = 600.;
+const HEAD: f32 = 58.;
+const TABS: f32 = 54.;
+const BAR: f32 = 56.;
+pub const SIDE: f32 = 16.;
+
+/// What the system draws over the top and the bottom of the screen, and the height of the
+/// keyboard, in pixels.
+static INSETS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_insets(top: u32, bottom: u32, keyboard: u32) {
+    for (to, px) in INSETS.iter().zip([top, bottom, keyboard]) {
+        to.store(px, Ordering::Relaxed)
+    }
+}
+
+/// How much of the screen the keyboard covers.
+fn keyboard(ctx: &Context) -> f32 {
+    INSETS[2].load(Ordering::Relaxed) as f32 / ctx.pixels_per_point.max(0.1)
+}
+
+pub fn narrow(ctx: &Context) -> bool {
+    ctx.screen.width() < WIDEST
+}
+
+/// Whether this runs on something held in the hand, where there are no windows, keys or folders.
+pub fn handheld() -> bool {
+    cfg!(target_os = "android") || HANDHELD.load(Ordering::Relaxed)
+}
+/// Lets the tests see what is only there on a telephone.
+pub static HANDHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The part of the screen that is only ours.
+pub fn safe(ctx: &Context) -> Rect {
+    let px = |n: usize| INSETS[n].load(Ordering::Relaxed) as f32 / ctx.pixels_per_point.max(0.1);
+    let s = ctx.screen;
+    Rect { min: s.min + vec2(0., px(0)), max: s.max - vec2(0., px(1)) }
+}
+
+/// Draws something that stays above the page, whichever of the two was pressed last.
+fn above(ctx: &mut Context, name: &str, a: Rect, add: impl FnOnce(&mut Ui)) {
+    let id = Id::new(name);
+    let layer = ctx.layer(id, Order::Bar);
+    add(&mut Ui::new(ctx, layer, id, a))
+}
+
+impl Desk {
+    /// Steps back by one: out of what lies on top, then to the page before, then out of the app.
+    pub fn phone_back(&mut self, ctx: &mut Context) {
+        let covered = ctx.any_popup_open()
+            || self.v.menu.is_some()
+            || self.v.save_menu.is_some()
+            || self.v.credits.is_some()
+            || self.v.artist_modal.is_some()
+            || self.v.expanded
+            || self.v.pane != Pane::None
+            || self.v.lyrics_open
+            || self.v.searching
+            || self.v.editing
+            || self.v.playlist_find_open
+            || self.dj.open
+            || self.updater.visible();
+        if covered {
+            self.escape(ctx)
+        } else if !self.v.past.is_empty() {
+            self.history_back()
+        } else {
+            #[cfg(target_os = "android")]
+            android::leave()
+        }
+    }
+
+    pub fn phone_layout(&mut self, ctx: &mut Context) {
+        let (all, s) = (ctx.screen, safe(ctx));
+        self.v.library_typing = false;
+        self.v.playlist_find_typing = false;
+        // The library is a page of its own here, with the filters on it.
+        (self.v.rail, self.v.library_narrow, self.v.library_open) = (true, true, false);
+        (self.v.sidebar_hover_open, self.v.sidebar_leave_at) = (false, None);
+        self.dj_button(rect(-99., -99., 32., 32.));
+        let slide = |ctx: &mut Context, name: &str, on: bool| ctx.animate_bool(Id::new(name), on, Tuning::new(0.30, 1.)).clamp(0., 1.);
+        // The lyrics are part of the big player.
+        if self.v.lyrics_open || self.v.pane == Pane::Lyrics {
+            (self.v.lyrics_open, self.v.lyrics_side) = (false, false);
+            if self.v.pane != Pane::None {
+                self.v.pane = Pane::None
+            }
+            self.v.expanded = true;
+            self.show_mode(1)
+        }
+        let side_open = self.v.pane != Pane::None;
+        if side_open {
+            self.v.last_pane = self.v.pane
+        }
+        let expand = slide(ctx, "expand", self.v.expanded);
+        let pane = slide(ctx, "inspector", side_open);
+        let flat = css::spotify();
+
+        let tabs = Rect { min: vec2(s.left(), s.bottom() - TABS), max: s.max };
+        let bar = rect(s.left() + 8., tabs.top() - BAR - 2., s.width() - 16., BAR);
+        let head = rect(s.left(), s.top(), s.width(), HEAD);
+        // The flat layout scrolls up to the edges and keeps the margin inside.
+        let search = matches!(&self.route, Route::Search(q) if !q.is_empty());
+        let margin = if flat && !search { 0. } else { SIDE };
+        let page = Rect { min: vec2(s.left() + margin, all.top()), max: vec2(s.right() - margin, all.bottom()) };
+        let find = self.v.playlist_find_open && self.can_find() && expand < 0.5;
+        let find_rect = rect(s.left() + SIDE, head.bottom(), s.width() - 2. * SIDE, 44.);
+        self.v.floating = [
+            Rect { min: vec2(all.left(), bar.top()), max: all.max },
+            Rect { min: all.min, max: vec2(all.right(), head.bottom()) },
+            if find { find_rect } else { Rect::default() },
+            if side_open { all } else { Rect::default() },
+        ];
+        if expand < 0.999 && pane < 0.999 {
+            let below = all.bottom() - bar.top() + 16.;
+            self.content(ctx, page, (1. - expand * 2.).max(0.), (head.bottom() - all.top() + 8., below), (0., 0.), 1., 0.);
+            if flat {
+                // Up to the edges, as there is no panel around it.
+                self.page_panel(ctx, all, 1. - expand)
+            }
+            self.v.page_targets = self.v.right_targets.len();
+            self.phone_head(ctx, head, 1. - expand);
+            // Behind the keyboard they would only be in the way of what is typed.
+            if keyboard(ctx) < 80. {
+                above(ctx, "phone-foot", all, |ui| {
+                    ui.opacity = 1. - expand;
+                    self.phone_tabs(ui, tabs);
+                    self.phone_bar(ui, bar)
+                })
+            }
+        }
+        if expand > 0.001 {
+            self.phone_player(ctx, s, expand)
+        }
+        if pane > 0.001 {
+            let a = s.translate(vec2(0., (1. - pane) * 40.));
+            Panel::new("inspector", all).padding(0.).corner(0.).order(Order::Bar).presence(pane).show(ctx, |ui| {
+                ui.painter().fill(all, 0., if flat { spotify::panel_color() } else { Color::hex(0x141419).fade(0.72) });
+                ui.in_rect("sheet", if flat { a } else { a.shrink(16.) }, |ui| if flat { self.side_panel(ui) } else { self.inspector(ui) })
+            })
+        }
+        self.playlist_find_bar(ctx, find_rect, find, 1.);
+        self.recent_searches(ctx);
+        self.library_menu(ctx);
+        self.phone_more(ctx);
+        self.more_menu(ctx, f32::MAX)
+    }
+
+    /// Back, search and the profile.
+    fn phone_head(&mut self, ctx: &mut Context, a: Rect, shown: f32) {
+        let top = ctx.screen.top();
+        let scrolled = (self.v.page_scroll / 48.).clamp(0., 1.);
+        above(ctx, "phone-head", a, |ui| {
+            ui.opacity = shown;
+            ui.clip = Rect { min: vec2(a.left(), top), max: a.max + vec2(0., 16.) };
+            let ground = css::active().bg_top.unwrap_or(Color::BLACK).fade(0.94 * scrolled);
+            {
+                // The page goes away under it, the clock of the system included.
+                let mut p = ui.painter();
+                p.fill(Rect { min: vec2(a.left(), top), max: vec2(a.right(), a.bottom() - 6.) }, 0., ground);
+                p.gradient(rect(a.left(), a.bottom() - 6., a.width(), 16.), 0., ground, ground.fade(0.), vec2(0., 1.))
+            }
+            let mut x = SIDE;
+            if !self.v.past.is_empty() {
+                if icon(ui, "back", sub(a, 6., 9., 38., 38.), Icon::ChevronLeft, tr("Back"), false) {
+                    self.history_back()
+                }
+                x = 46.
+            }
+            let mut end = a.width() - SIDE - 30.;
+            self.me(ui, sub(a, end, 13., 30., 30.));
+            if self.update_icon(ui, sub(a, end - 42., 10., 36., 36.)) {
+                end -= 40.
+            }
+            let field = sub(a, x, 8., end - 12. - x, 40.);
+            ui.in_rect("find", field, |ui| {
+                let usual = std::mem::replace(&mut ui.ctx.theme.control_height, 40.);
+                self.search_box(ui, field.width(), tr("What do you want to play?"));
+                ui.ctx.theme.control_height = usual
+            })
+        })
+    }
+
+    /// What is playing, above the tabs. A press anywhere on it opens the big player.
+    fn phone_bar(&mut self, ui: &mut Ui, a: Rect) {
+        let song = self.audio.now_playing.clone();
+        let color = self.cover_color(song.as_ref().map(|t| (&t.art, t.color)));
+        let (r, _) = hit(ui, "expand", a, tr("Expand player"));
+        {
+            let mut p = ui.painter();
+            p.shadow(a, 8., 14., Color::black(0.5));
+            p.fill(a, 8., color.lerp(Color::BLACK, 0.42))
+        }
+        self.now_cover(ui, sub(a, 8., 8., 40., 40.));
+        let play = sub(a, a.width() - 46., 9., 38., 38.);
+        let heart = sub(a, a.width() - 86., 9., 38., 38.);
+        let (name, by) = match &song {
+            Some(t) => (item_title(&t.uri, &t.title).to_owned(), t.artist_names.clone()),
+            None => (tr("Nothing playing").to_owned(), tr("Press play for Liked Songs").to_owned()),
+        };
+        let line = heart.left() - a.left() - 64.;
+        text(ui, sub(a, 58., 9., line, 20.), &name, 13.5, Weight::Semibold, WHITE);
+        text(ui, sub(a, 58., 28., line, 18.), i18n::label(&by), 12., Weight::Regular, Color::white(0.7));
+        if let Some(t) = song.as_ref().filter(|t| t.narration.is_none()) {
+            self.heart(ui, "phone-like", heart, t, 1.)
+        }
+        let (pr, _) = hit(ui, "phone-play", play, tr(if self.audio.is_playing() { "Pause" } else { "Play" }));
+        ui.painter().icon(play.center(), 24., if self.audio.is_playing() { Icon::Pause } else { Icon::Play }, WHITE);
+        if pr.clicked() {
+            self.toggle()
+        } else if r.clicked() && song.is_some() && !self.v.expanded {
+            self.expand_player()
+        }
+        let part = self.audio.position_ms as f32 / self.audio.duration_ms.max(1) as f32;
+        let track = rect(a.left() + 8., a.bottom() - 2., a.width() - 16., 2.);
+        ui.painter().fill(track, 1., Color::white(0.22));
+        ui.painter().fill(Rect { max: vec2(track.left() + track.width() * part.clamp(0., 1.), track.max.y), ..track }, 1., WHITE);
+    }
+
+    fn phone_tabs(&mut self, ui: &mut Ui, a: Rect) {
+        let bottom = ui.ctx.screen.bottom();
+        let ground = css::active().bg_top.unwrap_or(Color::BLACK);
+        {
+            let mut p = ui.painter();
+            p.gradient(rect(a.left(), a.top() - 76., a.width(), 76.), 0., ground.fade(0.), ground, vec2(0., 1.));
+            p.fill(Rect { min: a.min, max: vec2(a.right(), bottom) }, 0., ground)
+        }
+        let tabs = [
+            (Icon::Home, "Home", Route::home(), matches!(self.route, Route::Home(_))),
+            (Icon::Library, "Library", Route::library(), matches!(self.route, Route::Library(_))),
+            (Icon::Clock, "History", Route::Listening, self.route == Route::Listening),
+            (Icon::Ellipsis, "More", Route::Settings, matches!(self.route, Route::Settings | Route::Files | Route::Releases | Route::Extensions(_))),
+        ];
+        let w = a.width() / tabs.len() as f32;
+        for (n, (glyph, label, route, on)) in tabs.into_iter().enumerate() {
+            let b = sub(a, n as f32 * w, 0., w, a.height());
+            let (r, _) = hit(ui, label, b, tr(label));
+            let color = if on { text_color() } else { muted_color() };
+            ui.painter().icon(vec2(b.center().x, b.top() + 19.), 22., glyph, color);
+            center(ui, sub(b, 0., 33., w, 16.), tr(label), 10.5, if on { Weight::Semibold } else { Weight::Medium }, color);
+            if label == "More" {
+                self.v.rail_more = b;
+                if r.clicked() {
+                    ui.ctx.toggle_popup(Self::rail_menu_id())
+                }
+            } else if r.clicked() {
+                self.leave_search(ui.ctx);
+                self.visit(route)
+            }
+        }
+    }
+
+    /// The big player: the cover, the video of the song or its lyrics, and the controls below.
+    fn phone_player(&mut self, ctx: &mut Context, s: Rect, t: f32) {
+        let all = ctx.screen;
+        let song = self.audio.now_playing.clone();
+        let words = self.v.stage.mode == 1 && song.as_ref().is_some_and(|t| self.stage_has_lyrics(t));
+        let film = !words && self.video_behind();
+        let color = self.cover_color(song.as_ref().map(|t| (&t.art, t.color)));
+        region(ctx, "stage", all.translate(vec2(0., 60. * (1. - t))), |ui| {
+            ui.opacity = t;
+            ui.clip = all;
+            let dark = css::active().bg_top.unwrap_or(Color::BLACK);
+            ui.painter().gradient(all, 0., color.lerp(dark, 0.30), color.lerp(dark, 0.88), vec2(0., 1.));
+            let wash = ui.ctx.animate_bool(Id::new("living-stage"), words && self.living(), Tuning::SMOOTH).clamp(0., 1.);
+            if wash > 0.002 {
+                ui.painter().fill(all, 0., Color::black(wash));
+                self.living_wash(ui, all, 0., false, wash)
+            }
+            if film {
+                // As tall as the screen, and cut at the sides.
+                let w = (all.height() * worker::VW as f32 / worker::VH as f32).max(all.width());
+                let place = Rect::from_center_size(all.center(), vec2(w, w * worker::VH as f32 / worker::VW as f32));
+                self.movie.draw(ui, place, self.audio.is_playing(), (all, 0., Default::default()));
+                let mut p = ui.painter();
+                p.gradient(sub(all, 0., 0., all.width(), 140.), 0., Color::black(0.5), Color::black(0.), vec2(0., 1.));
+                p.gradient(sub(all, 0., all.height() * 0.45, all.width(), all.height() * 0.55), 0., Color::black(0.), Color::black(0.86), vec2(0., 1.))
+            }
+            let a = s.shrink2(vec2(24., 0.));
+            if icon(ui, "down", sub(a, -10., 8., 40., 40.), Icon::ChevronDown, tr("Close player"), false) {
+                self.v.expanded = false;
+                self.v.stage.eq_open = false
+            }
+            let (label, uri) = (self.audio.context_label.clone(), self.audio.context_uri.clone());
+            if !label.is_empty() {
+                let b = sub(a, 36., 8., a.width() - 72., 40.);
+                let (r, _) = hit(ui, "from", b, &label);
+                center(ui, b, &label, 13., Weight::Semibold, WHITE);
+                if r.clicked() && !uri.is_empty() {
+                    self.v.expanded = false;
+                    self.open(ui.ctx, &uri)
+                }
+            }
+            self.more_button(ui, sub(a, a.width() - 30., 8., 40., 40.));
+
+            // From the bottom up, so that the controls are always in reach of the thumb.
+            let foot = a.bottom() - 18.;
+            let tools = rect(a.left(), foot - 40., a.width(), 40.);
+            let mid = tools.top() - 48.;
+            let line = rect(a.left(), mid - 82., a.width(), 40.);
+            let names = rect(a.left(), line.top() - 58., a.width(), 50.);
+            let room = Rect { min: vec2(a.left(), a.top() + 60.), max: vec2(a.right(), names.top() - 20.) };
+            match &song {
+                Some(t) if words => self.verse(ui, room, t, self.audio.position_ms, true),
+                _ if film => (),
+                _ => {
+                    let z = room.width().min(room.height());
+                    let art = Rect::from_center_size(room.center(), Vec2::splat(z));
+                    ui.painter().shadow(art, 8., 28., Color::black(0.45));
+                    self.now_cover(ui, art)
+                }
+            }
+            match &song {
+                Some(t) => {
+                    let w = names.width() - 52.;
+                    let title = item_title(&t.uri, &t.title);
+                    let (r, _) = hit(ui, "stage-title", sub(names, 0., 0., w, 28.), title);
+                    text(ui, sub(names, 0., 0., w, 28.), title, 21., Weight::Bold, WHITE);
+                    if r.clicked() {
+                        self.open_song_release(t);
+                    }
+                    self.artist_line_in(ui, ui.make_id("stage-by"), sub(names, 0., 29., w, 21.), t, 14.5, Weight::Regular, Color::white(0.72));
+                    self.heart(ui, "stage-like", sub(names, names.width() - 40., 5., 40., 40.), t, 1.25)
+                }
+                None => text(ui, names, tr("Nothing playing"), 21., Weight::Bold, WHITE),
+            }
+            if song.as_ref().is_some_and(|t| t.narration.is_some()) {
+                self.v.seek = None
+            } else {
+                self.phone_progress(ui, line)
+            }
+            self.transport(ui, vec2(a.center().x, mid), (a.width() / 268.).clamp(1., 1.45));
+            let n = 4.;
+            let step = (tools.width() - 40.) / (n - 1.);
+            let at = |i: f32| rect(tools.left() - 8. + i * (step + 16. / (n - 1.)), tools.top(), 40., 40.);
+            if icon(ui, "stage-devices", at(0.), Icon::Devices, tr("Devices"), self.v.pane == Pane::Connect) {
+                self.flip(Pane::Connect)
+            }
+            self.v.stage.eq_btn = at(1.);
+            if icon(ui, "stage-eq", at(1.), Icon::Sliders, tr("Equalizer"), self.v.stage.eq_open || self.extra.eq_enabled) {
+                self.v.stage.eq_open ^= true
+            }
+            if icon(ui, "stage-words", at(2.), Icon::Lyrics, tr("Lyrics"), self.v.stage.mode == 1) {
+                self.show_mode(1 - self.v.stage.mode.min(1))
+            }
+            if icon(ui, "stage-next", at(3.), Icon::MusicQueue, tr("Queue"), self.v.pane == Pane::Queue) {
+                self.flip(Pane::Queue)
+            }
+        });
+        if self.v.stage.eq_open && self.v.expanded && t > 0.5 {
+            self.stage_eq_popup(ctx)
+        }
+    }
+
+    /// The seek line over the whole width, with the times below it.
+    fn phone_progress(&mut self, ui: &mut Ui, a: Rect) {
+        let duration = self.audio.duration_ms.max(1);
+        let now = self.seek_line(ui, sub(a, -4., 0., a.width() + 8., 32.));
+        let at = |ms: f32| format_ms(ms as u64);
+        let y = 25.;
+        text(ui, sub(a, 0., y, 80., 16.), &at(now * duration as f32), 11.5, Weight::Medium, Color::white(0.7));
+        right(ui, sub(a, a.width() - 80., y, 80., 16.), &at(duration as f32), 11.5, Weight::Medium, Color::white(0.7))
+    }
+
+    /// The pages that have no tab.
+    fn phone_more(&mut self, ctx: &mut Context) {
+        let id = Self::rail_menu_id();
+        let anchor = std::mem::take(&mut self.v.rail_more);
+        let mut to = None;
+        popup_at(ctx, id, anchor, Some(vec2(anchor.right() - 220., anchor.top() - 232.)), 208., |ui| {
+            for (glyph, label, route) in [
+                (Icon::Sparkles, "What's New", Route::Releases),
+                (Icon::Folder, "Local files", Route::Files),
+                (Icon::Layers, "Extensions", Route::extensions()),
+                (Icon::Sliders, "Settings", Route::Settings),
+            ] {
+                if ui.add(MenuItem::new(tr(label)).icon(glyph).checked(self.route == route)).clicked() {
+                    to = Some(route)
+                }
+            }
+        });
+        if let Some(route) = to {
+            ctx.set_popup(id, false);
+            if route == Route::Settings { self.go(route) } else { self.visit(route) }
+        }
+    }
+}

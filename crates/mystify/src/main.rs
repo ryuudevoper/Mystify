@@ -1,4 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod adapted;
+#[cfg(target_os = "android")]
+mod android;
 mod artist_modal;
 #[cfg(windows)]
 mod autostart;
@@ -53,6 +56,7 @@ mod native;
 mod offline;
 mod own_sections;
 mod pages;
+mod phone;
 mod playback;
 mod proxy;
 mod save_menu;
@@ -142,7 +146,10 @@ struct Mystify {
     idle_trimmed: bool,
 }
 /// The smallest window the layout is made for, in points.
+#[cfg(not(target_os = "android"))]
 const MIN_SIZE: (f32, f32) = (760., 540.);
+#[cfg(target_os = "android")]
+const MIN_SIZE: (f32, f32) = (320., 320.);
 /// The interface at 100 %, compared to the points its layout is counted in.
 const USUAL: f32 = 1.07;
 /// How much larger that is on a monitor with `points` along its short side. Monitors grow with
@@ -702,6 +709,10 @@ pub fn add_fonts(ctx: &mut Context) {
 impl App for Mystify {
     fn zoom(&self) -> f32 {
         if self.mini.active() { return 1.; }
+        if cfg!(target_os = "android") {
+            // A little more room than the points of Android give, at the zoom that is set at first.
+            return 0.92 * self.desk.as_ref().map_or(self.stored_zoom, |d| d.extra.percent()) as f32 / DEFAULT_ZOOM as f32;
+        }
         // Spotify's 100 % is about a step smaller than the glass layout's usual size.
         let usual = if self.skin() == Some(Skin::Spotify) { USUAL * 0.9 } else { USUAL };
         usual
@@ -716,7 +727,7 @@ impl App for Mystify {
     }
     fn corner_radius(&self) -> f32 {
         // DWM rounds the window on Windows.
-        if cfg!(any(windows, target_os = "macos")) {
+        if cfg!(any(windows, target_os = "macos", target_os = "android")) {
             0.
         } else {
             14.
@@ -1097,6 +1108,9 @@ fn run_app() -> Result<(), String> {
     let stored_graphics = stored.as_ref().map_or(Graphics::default(), |e| e.graphics);
     let stored_reduce = stored.as_ref().is_some_and(|e| e.reduce);
     let stored_skin = stored.as_ref().and_then(|e| e.skin);
+    // The flat layout is the one that looks at home on a telephone. The other is in Settings.
+    #[cfg(target_os = "android")]
+    let stored_skin = stored_skin.or(Some(Skin::Spotify));
     let stored_theme = stored
         .as_ref()
         .map(|e| themes::Library::default().base(&e.theme, e.custom_colors))
@@ -1229,6 +1243,7 @@ fn larger_monitors_get_a_larger_interface() {
     assert_eq!(at(8640.), 1.5);
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn main() {
     crash::install();
     rust_glass::hide_unused_nvidia_vulkan();

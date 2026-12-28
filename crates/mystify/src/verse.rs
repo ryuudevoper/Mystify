@@ -569,7 +569,7 @@ impl Desk {
         let size = if flat {
             (width * 0.034).clamp(18., 48.)
         } else if live {
-            (width * 0.043).clamp(20., 60.)
+            (width * 0.043).clamp(if phone::narrow(ui.ctx) { 25. } else { 20. }, 60.)
         } else if big {
             (width * 0.045).clamp(20., 64.)
         } else {

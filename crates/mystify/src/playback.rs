@@ -325,9 +325,14 @@ impl TempoBlock {
 impl Desk {
     pub fn progress(&mut self, ui: &mut Ui, a: Rect) {
         let duration = self.audio.duration_ms.max(1);
-        let mut pos = displayed_progress(self.audio.position_ms, duration, self.v.seek);
         let pad = if duration >= 3600000 { 62. } else { 46. };
-        let b = sub(a, pad, 0., a.width() - 2. * pad, 32.);
+        let pos = self.seek_line(ui, sub(a, pad, 0., a.width() - 2. * pad, 32.));
+        self.seek_times(ui, a, pad, duration, pos)
+    }
+    /// The slider alone. Returns how far the song is, from 0 to 1.
+    pub fn seek_line(&mut self, ui: &mut Ui, b: Rect) -> f32 {
+        let duration = self.audio.duration_ms.max(1);
+        let mut pos = displayed_progress(self.audio.position_ms, duration, self.v.seek);
         let r = ui.in_rect("seek", b, |ui| {
             ui.add(
                 Slider::new(&mut pos, 0.0..=1.0)
@@ -355,6 +360,9 @@ impl Desk {
                 self.seek_active((duration as f32 * pos) as u64)
             }
         }
+        pos
+    }
+    fn seek_times(&mut self, ui: &mut Ui, a: Rect, pad: f32, duration: u64, pos: f32) {
         center(
             ui,
             sub(a, 0., 0., pad, 32.),

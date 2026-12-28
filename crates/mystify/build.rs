@@ -9,7 +9,7 @@ fn build_id() {
     println!("cargo:rerun-if-env-changed=MYSTIFY_COMMIT");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_TYPE");
     // An unpacked source archive can lie inside someone else's repository.
-    let ours = git(&["rev-parse", "--show-prefix"]).as_deref() == Some("crates/mystify/");
+    let ours = git(&["rev-parse", "--show-prefix"]).is_some_and(|p| p.starts_with("crates/mystify"));
     let git = |args: &[&str]| ours.then(|| git(args)).flatten();
     // HEAD moves with a checkout, its log with every commit. In a worktree git knows where they are.
     for file in ["HEAD", "logs/HEAD"] {
@@ -29,11 +29,13 @@ fn build_id() {
 
 fn main() {
     build_id();
-    println!("cargo:rerun-if-changed=src/connect/wire.proto");
+    // The Android library is built from here as well.
+    let connect = if std::path::Path::new("src/connect").is_dir() { "src/connect" } else { "../mystify/src/connect" };
+    println!("cargo:rerun-if-changed={connect}/wire.proto");
     protobuf_codegen::Codegen::new()
         .pure()
-        .include("src/connect")
-        .input("src/connect/wire.proto")
+        .include(connect)
+        .input(format!("{connect}/wire.proto"))
         .cargo_out_dir("connect")
         .run_from_script();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

@@ -66,7 +66,9 @@ pub fn pick_folder() -> Option<String> {
         r#"choose folder with prompt "{}""#,
         crate::i18n::tr("Choose a music folder")
     ));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    return crate::android::music_folder();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
     run_dialog(&["--file-selection", "--directory"], &["--getexistingdirectory", "."])
 }
 

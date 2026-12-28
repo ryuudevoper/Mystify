@@ -192,7 +192,7 @@ impl Desk {
         let mut lines: Vec<Vec<(SettingsTab, f32)>> = Vec::new();
         let mut line = Vec::new();
         let mut used = 0.;
-        for tab in SettingsTab::ALL {
+        for tab in SettingsTab::ALL.into_iter().filter(|t| *t != SettingsTab::Controls || !phone::handheld()) {
             let w = ui.ctx.measure(tr(tab.label()), 13., Weight::Semibold).x + 26.;
             if !line.is_empty() && used + w > full {
                 lines.push(std::mem::take(&mut line));
@@ -254,7 +254,7 @@ impl Desk {
         if show(SettingsTab::Performance) {
             self.performance_settings(ui);
         }
-        if show(SettingsTab::Controls) {
+        if show(SettingsTab::Controls) && !phone::handheld() {
             self.control_settings(ui);
         }
         if show(SettingsTab::System) {
@@ -374,7 +374,7 @@ impl Desk {
             ui,
             "general",
             tr("General"),
-            tr("Language, startup, and window behavior"),
+            tr(if phone::handheld() { "Language" } else { "Language, startup, and window behavior" }),
             |this, ui| {
                 let b = this.setting(ui, tr("Language"));
                 let current = this.extra.language.unwrap_or_else(i18n::current);
@@ -406,6 +406,9 @@ impl Desk {
                 }
                 #[cfg(windows)]
                 this.startup_setting(ui);
+                if phone::handheld() {
+                    return;
+                }
                 if !this.v.monitors.is_empty() {
                     let b = this.setting(ui, tr("Startup display"));
                     let mut choices: Vec<(Option<String>, String)> =
@@ -655,24 +658,24 @@ impl Desk {
                     this.extra.wide_bar ^= true;
                     this.save()
                 }
-                if this.setting_switch(ui, tr("Library as covers only"), this.extra.compact) {
+                if !phone::handheld() && this.setting_switch(ui, tr("Library as covers only"), this.extra.compact) {
                     let next = !this.extra.compact;
                     this.fold_library(next)
                 }
-                if this.setting_switch(ui, tr("Auto-hide sidebar (show on hover)"), this.extra.auto_hide_sidebar) {
+                if !phone::handheld() && this.setting_switch(ui, tr("Auto-hide sidebar (show on hover)"), this.extra.auto_hide_sidebar) {
                     this.extra.auto_hide_sidebar ^= true;
                     this.v.sidebar_hover_open = false;
                     this.v.sidebar_leave_at = None;
                     this.save();
                 }
-                if this.extra.auto_hide_sidebar {
+                if this.extra.auto_hide_sidebar && !phone::handheld() {
                     setting_hint(ui, tr("Hides the left sidebar until you move the pointer to the left edge of the window."));
                 }
                 if this.setting_switch(ui, tr("Canvas in Now Playing"), this.extra.canvas) {
                     this.extra.canvas ^= true;
                     this.save()
                 }
-                if this.setting_switch(ui, tr("Custom CSS (hot-reload)"), this.extra.custom_css) {
+                if !phone::handheld() && this.setting_switch(ui, tr("Custom CSS (hot-reload)"), this.extra.custom_css) {
                     this.extra.custom_css ^= true;
                     this.save();
                 }
@@ -968,6 +971,7 @@ impl Desk {
                     this.save();
                 }
                 setting_hint(ui, tr(this.extra.download_quality.detail()));
+                if !phone::handheld() {
                 let a = this.setting(ui, tr("Download folder"));
                 if pill(ui, "download-folder", a, tr("Change…"), Some(Icon::Folder), false) {
                     this.pick_download_folder(ui.ctx, None);
@@ -976,6 +980,7 @@ impl Desk {
                 let a = row(ui, 22.);
                 let l = clamp(ui, &folder, 12.5, Weight::Regular, (a.width() - 12.).max(40.), 1);
                 ui.painter().text(vec2(a.left() + 12., a.center().y - l.size.y * 0.5), &l, faint_color());
+                }
                 this.download_list(ui);
                 if let Some(exp) = this.v.export.as_ref() {
                     let (done, total, current, canceling) =
@@ -1091,6 +1096,7 @@ impl Desk {
                     &[("version", updater::CURRENT_VERSION)],
                 );
                 setting_hint(ui, &about);
+                setting_hint(ui, &tf("With living lyrics {version}, which its authors did not make.", &[("version", adapted::VERSION)]));
                 if this.fold(ui, "legal", tr("Legal notices and licenses"), "") {
                     this.fold_body(ui, |this, ui| {
                         para(ui, tr("Spotify and the Spotify logo are trademarks of Spotify or its licensors. Music, artwork, lyrics and other content belong to their respective rights holders."));
@@ -1120,11 +1126,11 @@ impl Desk {
                 if pill(ui, "copy-debug-info", sub(u, u.width() - debug_w, 2., debug_w, 38.), tr("Copy debug info"), Some(Icon::Copy), false) {
                     this.v.copy_debug_info = true
                 }
-                ui.horizontal(|ui| {
+                if !phone::handheld() { ui.horizontal(|ui| {
                     if action(ui, tr("Open logs folder"), Icon::Folder, false) {
                         crate::crash::open_logs_folder();
                     }
-                });
+                }); }
                 setting_hint(ui, tr("For bug reports: this build, your system, recent errors and any crash summary. No account, file or song names."));
                 setting_hint(ui, tr("PlayPlay resources by SpotiRip-Lossless, CC BY-NC-SA 4.0."));
                 ui.hyperlink(
@@ -1141,17 +1147,14 @@ impl Desk {
             tr("Updates"),
             tr("Check for newer Mystify releases"),
             |this, ui| {
-                if this.setting_switch(ui, tr("Offer official updates"), this.extra.official_updates) {
-                    this.extra.official_updates ^= true;
-                    if !this.extra.official_updates {
+                if this.setting_switch(ui, tr("Tell me about updates"), !this.extra.no_updates) {
+                    this.extra.no_updates ^= true;
+                    if this.extra.no_updates {
                         this.updater.forget()
                     }
                     this.save()
                 }
-                setting_hint(ui, tr("An official version replaces this one, and living lyrics are gone until they are added again."));
-                if !this.extra.official_updates {
-                    return;
-                }
+                setting_hint(ui, tr("New versions of Mystify are offered once living lyrics work with them. Nothing is installed without asking."));
                 let checking = this.updater.checking();
                 let a = row(ui, 36.);
                 let offset = if checking && !this.extra.reduce {

@@ -120,9 +120,9 @@ pub fn background_bleed(ctx: &mut Context, g: ImageId, color: u32, bleed: f32) {
 pub fn welcome_panel(id: impl Hash, screen: Rect, t: f32, offset: f32) -> Panel {
     let area = Rect::from_center_size(
         screen.center() + vec2(0., offset + 15. * (1. - t)),
-        vec2(534., 422.),
+        vec2(534f32.min(screen.width() - 16.), 422.),
     );
-    Panel::new(id, area).corner(36.).padding(29.).presence(t)
+    Panel::new(id, area).corner(36.).padding(if area.width() < 500. { 20. } else { 29. }).presence(t)
 }
 
 /// The picture of the app, kept for the next frames.
