@@ -30,7 +30,6 @@ const LINE: u32 = 5u;
 const HALF: u32 = 6u;
 const NV12: u32 = 7u;
 const WAVES: u32 = 8u;
-const LIQUID: u32 = 9u;
 
 // Same palette and resting curves as the software wallpaper. Only the
 // wave geometry and the position of the highlights change over time.
@@ -108,8 +107,17 @@ fn liquid(p: vec2f, s: Shape) -> vec4f {
         let crest = smoothstep(0.05, 0.35, front) * (1. - smoothstep(0.35, 0.80, front));
         c = mix(c, s.color.rgb, crest * 0.60 * (1. - s.power * s.power));
     }
-    let noise = fract(52.982 * fract(dot(p, vec2f(0.06711056, 0.00583715)))) - 0.5;
-    return vec4f(clamp(c + noise / 255., vec3f(0.), vec3f(1.)), 1.) * cover;
+    return vec4f(clamp(c, vec3f(0.), vec3f(1.)), 1.) * cover;
+}
+
+// The lights are soft, so they are worked out at the corners of a mesh and run evenly in between.
+// For every pixel it would be the most expensive thing on the screen. Rows of one strip, as in
+// `LIQUID_VERTICES`.
+const MESH: vec2u = vec2u(20u, 36u);
+fn mesh_corner(vi: u32) -> vec2f {
+    let row = 2u * MESH.x + 4u;
+    let k = clamp(vi % row, 1u, row - 2u) - 1u;
+    return vec2f(f32(k >> 1u), f32(vi / row + (k & 1u))) / vec2f(MESH);
 }
 
 struct VOut {
@@ -142,21 +150,198 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     return o;
 }
 
+// Color of a picture that shows `span` of itself on an area of twice `half`.
+fn picture(at: vec2f, span: vec2f, half: vec2f) -> vec4f {
+    let texels = abs(span) * vec2f(textureDimensions(image));
+    let ratio = texels / max(half * 2.0, vec2f(1.0));
+    let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
+    var t = textureSampleLevel(image, samp, at, 0.0);
+    if (lod > 0.0) {
+        // The mipmap closest in size is a blurred one. Four samples of a finer one, spread
+        // over the pixel, keep more detail and flicker less while the image moves.
+        let fine = max(lod - 1.25, 0.0);
+        let q = span / max(half * 2.0, vec2f(1.0)) * 0.2 * min(lod, 1.0);
+        let r = vec2f(q.x, -q.y);
+        t = (textureSampleLevel(image, samp, at + q, fine) + textureSampleLevel(image, samp, at - q, fine)
+            + textureSampleLevel(image, samp, at + r, fine) + textureSampleLevel(image, samp, at - r, fine)) * 0.25;
+    }
+    return t;
+}
+
+fn finish(i: u32, p: vec2f, color: vec4f, cov: f32) -> vec4f {
+    let a = color.a * cov * clip_coverage(shapes[i].clip, p) * mask_coverage(shapes[i].mask, p);
+    return vec4f(color.rgb * a, a);
+}
+
+// Rounded rectangles, text and pictures: nearly all there is.
+fn usual(i: u32, in: VOut, p: vec2f) -> vec4f {
+    var cov = 1.0;
+    var color = shapes[i].color;
+    let center = (shapes[i].rect.xy + shapes[i].rect.zw) * 0.5;
+    let half = (shapes[i].rect.zw - shapes[i].rect.xy) * 0.5;
+
+    if (shapes[i].kind == GLYPH) {
+        cov = textureSampleLevel(glyphs, samp, in.t, 0.0).r;
+        if (shapes[i].radius.y > 0.0) {
+            let edge = shapes[i].radius.x;
+            let amount = smoothstep(edge - shapes[i].radius.y, edge + shapes[i].radius.y, p.x);
+            color = mix(shapes[i].color2, shapes[i].color, amount);
+        }
+    } else if (shapes[i].kind == SPRITE) {
+        let t = textureSampleLevel(sprites, samp, in.t, 0.0);
+        color = vec4f(t.rgb / max(t.a, 1e-4), t.a * shapes[i].color.a);
+    } else {
+        let d = sd_squircle(p - center, half, shapes[i].radius, shapes[i].power).x;
+        if (shapes[i].stroke > 0.0) {
+            cov = edge_aa(abs(d + shapes[i].stroke * 0.5) - shapes[i].stroke * 0.5);
+        } else if (shapes[i].soft > 0.0) {
+            cov = 1.0 / (1.0 + exp(d / (shapes[i].soft * 0.42)));
+        } else {
+            cov = edge_aa(d);
+        }
+        if (shapes[i].kind == IMAGE) {
+            let t = picture(in.t, shapes[i].uv.zw - shapes[i].uv.xy, half);
+            color = vec4f(t.rgb * shapes[i].color.rgb, t.a * shapes[i].color.a);
+        } else {
+            let t = clamp(dot((p - shapes[i].rect.xy) / max(half * 2.0, vec2f(1.0)), shapes[i].uv.xy), 0.0, 1.0);
+            color = mix(shapes[i].color, shapes[i].color2, t);
+        }
+    }
+
+    return finish(i, p, color, cov);
+}
+
+// A program is as slow as the most demanding thing it can do, whether it does it or not, on the
+// graphics chips of telephones above all. So there is one for each of these, chosen by `Look` in
+// the renderer.
+@fragment
+fn fs_light(in: VOut) -> @location(0) vec4f {
+    return usual(in.i, in, in.p);
+}
+
+// Rectangles and their shadows. They cover more than all the rest, so nothing is read for a pixel:
+// what is the same all over comes from the corners.
+struct BoxOut {
+    @builtin(position) pos: vec4f,
+    // From the middle, and how far along the gradient.
+    @location(0) q: vec3f,
+    // Half the size, and the radius of the corners.
+    @location(1) @interpolate(flat) size: vec4f,
+    // Power of the corners, stroke, softness.
+    @location(2) @interpolate(flat) edge: vec3f,
+    @location(3) @interpolate(flat) color: vec4f,
+    @location(4) @interpolate(flat) color2: vec4f,
+};
+@vertex
+fn vs_box(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> BoxOut {
+    let s = shapes[ii];
+    let e = s.soft * 2.5 + 1.;
+    let p = clamp(mix(s.rect.xy - e, s.rect.zw + e, quad_corner(vi)), s.clip.xy, max(s.clip.zw, s.clip.xy));
+    let half = (s.rect.zw - s.rect.xy) * 0.5;
+    var o: BoxOut;
+    o.pos = to_ndc(p);
+    o.q = vec3f(p - (s.rect.xy + s.rect.zw) * 0.5, dot((p - s.rect.xy) / max(half * 2., vec2f(1.)), s.uv.xy));
+    o.size = vec4f(half, s.radius);
+    o.edge = vec3f(s.power, s.stroke, s.soft);
+    o.color = s.color;
+    o.color2 = s.color2;
+    return o;
+}
+@fragment
+fn fs_box(in: BoxOut) -> @location(0) vec4f {
+    let d = sd_squircle(in.q.xy, in.size.xy, in.size.zw, in.edge.x).x;
+    var cov: f32;
+    if (in.edge.y > 0.) {
+        cov = edge_aa(abs(d + in.edge.y * 0.5) - in.edge.y * 0.5);
+    } else if (in.edge.z > 0.) {
+        cov = 1. / (1. + exp(d / (in.edge.z * 0.42)));
+    } else {
+        cov = edge_aa(d);
+    }
+    let color = mix(in.color, in.color2, clamp(in.q.z, 0., 1.));
+    let a = color.a * cov;
+    return vec4f(color.rgb * a, a);
+}
+
+// Covers.
+struct PictureOut {
+    @builtin(position) pos: vec4f,
+    @location(0) q: vec4f,
+    @location(1) @interpolate(flat) size: vec4f,
+    // Power of the corners, and how much of the picture is shown.
+    @location(2) @interpolate(flat) edge: vec3f,
+    @location(3) @interpolate(flat) color: vec4f,
+};
+@vertex
+fn vs_picture(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PictureOut {
+    let s = shapes[ii];
+    let p = clamp(mix(s.rect.xy, s.rect.zw, quad_corner(vi)), s.clip.xy, max(s.clip.zw, s.clip.xy));
+    let size = max(s.rect.zw - s.rect.xy, vec2f(1e-3));
+    let span = s.uv.zw - s.uv.xy;
+    var o: PictureOut;
+    o.pos = to_ndc(p);
+    o.q = vec4f(p - (s.rect.xy + s.rect.zw) * 0.5, s.uv.xy + span * (p - s.rect.xy) / size);
+    o.size = vec4f(size * 0.5, s.radius);
+    o.edge = vec3f(s.power, span);
+    o.color = s.color;
+    return o;
+}
+@fragment
+fn fs_picture(in: PictureOut) -> @location(0) vec4f {
+    let t = picture(in.q.zw, in.edge.yz, in.size.xy);
+    let a = t.a * in.color.a * edge_aa(sd_squircle(in.q.xy, in.size.xy, in.size.zw, in.edge.x).x);
+    return vec4f(t.rgb * in.color.rgb * a, a);
+}
+
+// Large plain areas and even gradients. Everything about them is settled at the corners.
+struct FlatOut {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+};
+@vertex
+fn vs_even(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlatOut {
+    let s = shapes[ii];
+    let p = mix(max(s.rect.xy, s.clip.xy), min(s.rect.zw, s.clip.zw), quad_corner(vi));
+    let t = clamp(dot((p - s.rect.xy) / max(s.rect.zw - s.rect.xy, vec2f(1.)), s.uv.xy), 0., 1.);
+    let c = mix(s.color, s.color2, t);
+    return FlatOut(to_ndc(p), vec4f(c.rgb * c.a, c.a));
+}
+@fragment
+fn fs_even(in: FlatOut) -> @location(0) vec4f {
+    return in.color;
+}
+
+struct LiquidOut {
+    @builtin(position) pos: vec4f,
+    @location(0) lit: vec4f,
+    @location(1) p: vec2f,
+    @location(2) @interpolate(flat) i: u32,
+};
+@vertex
+fn vs_liquid(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> LiquidOut {
+    let s = shapes[ii];
+    let p = mix(s.rect.xy, s.rect.zw, mesh_corner(vi));
+    return LiquidOut(to_ndc(p), liquid(p, s) * s.color.a, p, ii);
+}
+@fragment
+fn fs_liquid(in: LiquidOut) -> @location(0) vec4f {
+    let noise = fract(52.982 * fract(dot(in.p, vec2f(0.06711056, 0.00583715)))) - 0.5;
+    let lit = vec4f(max(in.lit.rgb + noise / 255. * in.lit.a, vec3f(0.)), in.lit.a);
+    return lit * clip_coverage(shapes[in.i].clip, in.p) * mask_coverage(shapes[in.i].mask, in.p);
+}
+
+// What is seldom there: arcs, lines, video, insides of glass and the drawn wallpaper.
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
     let s = shapes[in.i];
     let p = in.p;
-    var cov = 1.0;
-    var color = s.color;
     let center = (s.rect.xy + s.rect.zw) * 0.5;
     let half = (s.rect.zw - s.rect.xy) * 0.5;
-
+    var cov = 1.0;
+    var color = s.color;
     if (s.kind == WAVES) {
         let rgb = waves(in.t, s.color.r, s.color2, p);
         return vec4f(rgb, 1.) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
-    }
-    if (s.kind == LIQUID) {
-        return liquid(p, s) * s.color.a * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
     }
     if (s.kind == NV12) {
         // The aligned Y plane is followed by interleaved CbCr at half resolution.
@@ -175,17 +360,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
         let t = textureSampleLevel(image, samp, in.t, 0.0);
         return t * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
     }
-    if (s.kind == GLYPH) {
-        cov = textureSampleLevel(glyphs, samp, in.t, 0.0).r;
-        if (s.radius.y > 0.0) {
-            let edge = s.radius.x;
-            let amount = smoothstep(edge - s.radius.y, edge + s.radius.y, p.x);
-            color = mix(s.color2, s.color, amount);
-        }
-    } else if (s.kind == SPRITE) {
-        let t = textureSampleLevel(sprites, samp, in.t, 0.0);
-        color = vec4f(t.rgb / max(t.a, 1e-4), t.a * s.color.a);
-    } else if (s.kind == LINE) {
+    if (s.kind == LINE) {
         let a = s.rect.xy;
         let ab = s.rect.zw - a;
         let h = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
@@ -214,35 +389,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
         }
         color = mix(s.color, s.color2, at);
     } else {
-        let d = sd_squircle(p - center, half, s.radius, s.power).x;
-        if (s.stroke > 0.0) {
-            cov = edge_aa(abs(d + s.stroke * 0.5) - s.stroke * 0.5);
-        } else if (s.soft > 0.0) {
-            cov = 1.0 / (1.0 + exp(d / (s.soft * 0.42)));
-        } else {
-            cov = edge_aa(d);
-        }
-        if (s.kind == IMAGE) {
-            let texels = abs(s.uv.zw - s.uv.xy) * vec2f(textureDimensions(image));
-            let ratio = texels / max(half * 2.0, vec2f(1.0));
-            let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
-            var t = textureSampleLevel(image, samp, in.t, 0.0);
-            if (lod > 0.0) {
-                // The mipmap closest in size is a blurred one. Four samples of a finer one, spread
-                // over the pixel, keep more detail and flicker less while the image moves.
-                let fine = max(lod - 1.25, 0.0);
-                let q = (s.uv.zw - s.uv.xy) / max(half * 2.0, vec2f(1.0)) * 0.2 * min(lod, 1.0);
-                let r = vec2f(q.x, -q.y);
-                t = (textureSampleLevel(image, samp, in.t + q, fine) + textureSampleLevel(image, samp, in.t - q, fine)
-                    + textureSampleLevel(image, samp, in.t + r, fine) + textureSampleLevel(image, samp, in.t - r, fine)) * 0.25;
-            }
-            color = vec4f(t.rgb * s.color.rgb, t.a * s.color.a);
-        } else {
-            let t = clamp(dot((p - s.rect.xy) / max(half * 2.0, vec2f(1.0)), s.uv.xy), 0.0, 1.0);
-            color = mix(s.color, s.color2, t);
-        }
+        return usual(in.i, in, p);
     }
-
-    let a = color.a * cov * clip_coverage(s.clip, p) * mask_coverage(s.mask, p);
-    return vec4f(color.rgb * a, a);
+    return finish(in.i, p, color, cov);
 }

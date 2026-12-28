@@ -290,7 +290,8 @@ pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: 
     let opacity = if behind { shown } else { shown * ui.opacity };
     let mut p = if behind { ui.ctx.background() } else { ui.painter() };
     p.opacity = opacity;
-    let mask = p.add_mask(a, corner, false, Default::default());
+    // Square corners need none, and it would be looked at for every pixel.
+    let mask = if corner > 0. { p.add_mask(a, corner, false, Default::default()) } else { 0 };
     p.with_mask(mask, |p| {
         let look = Liquid { colors: flow.tones, time: flow.time, beat: wash.beat, open: flow.open, spread: 1., corner: 0 };
         if flow.spread < 1. {

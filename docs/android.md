@@ -27,6 +27,17 @@ The APK is signed with the key named in `%USERPROFILE%\.android\mystify\key.prop
 MYSTIFY_FIXTURE=<folder with art/*.jpg> LAB_OUT=<folder> cargo test -p mystify --features lab everything_fits_a_phone -- --ignored
 ```
 
+## Frame times
+
+Put an empty file where the app looks for it, start the app anew, and read what it wrote:
+
+```bash
+adb shell touch /sdcard/Android/data/vip.nyxz.mystify/files/trace.txt
+adb shell cat /sdcard/Android/data/vip.nyxz.mystify/files/trace.txt
+```
+
+`vendor/rust-glass/examples/weigh.rs` measures each kind of shape without the app. Build it with `cargo build --release --target aarch64-linux-android -p rust-glass --example weigh`, push it to `/data/local/tmp` and start it with `adb shell`. What covers much of the screen has to stay cheap there: see `Look` in `gpu/mod.rs`.
+
 ## Limits
 
 - arm64 with Android 10 or newer and Vulkan.

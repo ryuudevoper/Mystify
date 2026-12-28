@@ -573,7 +573,7 @@ impl Damage {
             let mut k = 0;
             for item in &pass.items {
                 match *item {
-                    Item::Shapes { start, end, image } => {
+                    Item::Shapes { start, end, image, .. } => {
                         for s in &plan.shapes[start as usize..end as usize] {
                             let r = shape_extent(s).intersect(&Px::new(s.clip)).intersect(&screen);
                             if !r.empty() {
@@ -630,8 +630,76 @@ impl Damage {
 
 #[derive(Clone, Copy, Debug)]
 enum Item {
-    Shapes { start: u32, end: u32, image: ImageId },
+    Shapes { start: u32, end: u32, image: ImageId, look: Look },
     Glass(u32),
+}
+
+/// Which program draws a shape. Each does only what its shapes need, see the end of `shape.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// A plain or evenly shaded area without edges to smooth.
+    Even,
+    /// Any other rectangle without a mask.
+    Box,
+    /// A picture without a mask.
+    Picture,
+    Light,
+    Liquid,
+    Any,
+}
+
+/// Leaves out the masks that do nothing to what lies in `seen`, which is most of them: a page is
+/// masked where it fades out at its ends, and all that is between them is not touched.
+fn mask_for(masks: &[crate::paint::MaskInst], mut mask: u32, seen: &Px) -> u32 {
+    while let Some(m) = (mask as usize).checked_sub(1).and_then(|n| masks.get(n)) {
+        let f = m.feather;
+        let inner = Px { x0: m.rect[0] + f[0].max(1.0), y0: m.rect[1] + f[1].max(1.0), x1: m.rect[2] - f[2].max(1.0), y1: m.rect[3] - f[3].max(1.0) };
+        let within = |dx: f32, dy: f32| {
+            seen.x0 >= inner.x0.max(m.rect[0] + dx) && seen.x1 <= inner.x1.min(m.rect[2] - dx)
+                && seen.y0 >= inner.y0.max(m.rect[1] + dy) && seen.y1 <= inner.y1.min(m.rect[3] - dy)
+        };
+        if m.invert > 0.5 || !(within(m.radius[0], 0.0) || within(0.0, m.radius[1])) {
+            break;
+        }
+        mask = m.parent;
+    }
+    mask
+}
+
+/// Areas smaller than this are not worth a program of their own, in square pixels.
+const EVEN_FROM: f32 = 40_000.0;
+
+fn look_of(s: &ShapeInst, seen: &Px) -> Look {
+    use crate::paint::{ARC, IMAGE, LINE, LIQUID, NV12, RRECT, WAVES};
+    match s.kind {
+        LIQUID => return Look::Liquid,
+        ARC | LINE | NV12 | WAVES | HALF_SHAPE => return Look::Any,
+        RRECT => (),
+        IMAGE if s.mask == 0 => return Look::Picture,
+        _ => return Look::Light,
+    }
+    // An edge between two pixels has to be smoothed, unless nobody sees it.
+    let [x0, y0, x1, y1] = s.rect;
+    let sharp = |edge: f32, hidden: bool| hidden || (edge - edge.round()).abs() < 0.02;
+    let square = s.stroke == 0.0 && s.soft == 0.0 && s.radius[0].max(s.radius[1]) < 0.3;
+    // Between corners colors run evenly, but not with an alpha that runs as well.
+    let along = matches!([s.uv[0], s.uv[1]], [0.0, 0.0] | [1.0, 0.0] | [0.0, 1.0]);
+    let one = s.color[3] == s.color2[3] || s.color[..3] == s.color2[..3];
+    let even = square
+        && s.mask == 0
+        && (s.color == s.color2 || along && one)
+        && (seen.x1 - seen.x0) * (seen.y1 - seen.y0) >= EVEN_FROM
+        && sharp(x0, x0 <= seen.x0 - 1.0)
+        && sharp(y0, y0 <= seen.y0 - 1.0)
+        && sharp(x1, x1 >= seen.x1 + 1.0)
+        && sharp(y1, y1 >= seen.y1 + 1.0);
+    if even {
+        Look::Even
+    } else if s.mask == 0 {
+        Look::Box
+    } else {
+        Look::Light
+    }
 }
 
 /// A glass element in a pass.
@@ -850,6 +918,11 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     shape_pipe: wgpu::RenderPipeline,
+    light_pipe: wgpu::RenderPipeline,
+    even_pipe: wgpu::RenderPipeline,
+    liquid_pipe: wgpu::RenderPipeline,
+    box_pipe: wgpu::RenderPipeline,
+    picture_pipe: wgpu::RenderPipeline,
     glass_pipe: wgpu::RenderPipeline,
     half_pipe: wgpu::RenderPipeline,
     see_through: Option<SeeThrough>,
@@ -1090,19 +1163,11 @@ impl Renderer {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let (shape_pipe, glass_pipe, half_pipe, blur_pipe, present_pipe, stats_pipe, see_through) =
+        let ([shape_pipe, light_pipe, even_pipe, liquid_pipe, box_pipe, picture_pipe], glass_pipe, half_pipe, blur_pipe, present_pipe, stats_pipe, see_through) =
             std::thread::scope(|s| {
-                let h_shape = s.spawn(|| {
-                    pipe(
-                        "shape",
-                        &shape_pl,
-                        &shape_mod,
-                        ("vs", "fs"),
-                        TriangleStrip,
-                        SCENE_FORMAT,
-                        Some(premultiplied),
-                        &[],
-                    )
+                let h_shape = [("vs", "fs"), ("vs", "fs_light"), ("vs_even", "fs_even"), ("vs_liquid", "fs_liquid"), ("vs_box", "fs_box"), ("vs_picture", "fs_picture")].map(|entries| {
+                    let (pipe, shape_pl, shape_mod) = (&pipe, &shape_pl, &shape_mod);
+                    s.spawn(move || pipe("shape", shape_pl, shape_mod, entries, TriangleStrip, SCENE_FORMAT, Some(premultiplied), &[]))
                 });
                 let h_glass = s.spawn(|| {
                     pipe(
@@ -1189,7 +1254,7 @@ impl Renderer {
                     cache: None,
                 });
                 (
-                    h_shape.join().expect("shape pipeline"),
+                    h_shape.map(|h| h.join().expect("shape pipeline")),
                     h_glass.join().expect("glass pipeline"),
                     h_half.join().expect("half pipeline"),
                     h_blur.join().expect("blur pipeline"),
@@ -1273,6 +1338,11 @@ impl Renderer {
             device,
             queue,
             shape_pipe,
+            light_pipe,
+            even_pipe,
+            liquid_pipe,
+            box_pipe,
+            picture_pipe,
             glass_pipe,
             half_pipe,
             see_through,
@@ -1780,13 +1850,28 @@ impl Renderer {
                         let level = drawn.saturating_sub(1).max(shade);
                         grid.mark(&r, level + 1);
                         grow(level as usize, passes, spare, pass_shapes);
+                        let mut s = *s;
+                        s.mask = mask_for(&data.masks, s.mask, &r);
+                        let look = look_of(&s, &r);
+                        // Nothing is seen of what an opaque area over the whole screen covers.
+                        let covers = look == Look::Even
+                            && s.color[3].min(s.color2[3]) >= 1.0
+                            && [r.x0, r.y0, r.x1, r.y1] == [screen.x0, screen.y0, screen.x1, screen.y1]
+                            && s.rect[0] <= screen.x0
+                            && s.rect[1] <= screen.y0
+                            && s.rect[2] >= screen.x1
+                            && s.rect[3] >= screen.y1;
+                        if covers && passes.len() == 1 {
+                            passes[0].items.clear();
+                            pass_shapes[0].clear();
+                        }
                         let list = &mut pass_shapes[level as usize];
                         let at = list.len() as u32;
-                        list.push(*s);
+                        list.push(s);
                         let pass = &mut passes[level as usize];
                         match pass.items.last_mut() {
-                            Some(Item::Shapes { end, image: im, .. }) if *im == image => *end = at + 1,
-                            _ => pass.items.push(Item::Shapes { start: at, end: at + 1, image }),
+                            Some(Item::Shapes { end, image: im, look: l, .. }) if *im == image && *l == look => *end = at + 1,
+                            _ => pass.items.push(Item::Shapes { start: at, end: at + 1, image, look }),
                         }
                     }
                 }
@@ -2278,17 +2363,29 @@ impl Renderer {
             }
             for item in &p.items {
                 match *item {
-                    Item::Shapes { start, end, image } => {
-                        if mode != 1 {
-                            mode = 1;
-                            rp.set_pipeline(&self.shape_pipe);
-                            rp.set_bind_group(0, &self.shape_group, &[]);
-                            rp.set_bind_group(1, &self.atlas_group, &[]);
+                    Item::Shapes { start, end, image, look } => {
+                        // 1 is the program that can do all of them. The others share its groups.
+                        let (own, pipe) = match look {
+                            Look::Any => (1, &self.shape_pipe),
+                            Look::Light => (3, &self.light_pipe),
+                            Look::Even => (4, &self.even_pipe),
+                            Look::Liquid => (5, &self.liquid_pipe),
+                            Look::Box => (6, &self.box_pipe),
+                            Look::Picture => (7, &self.picture_pipe),
+                        };
+                        if mode != own {
+                            rp.set_pipeline(pipe);
+                            if matches!(mode, 0 | 2) {
+                                rp.set_bind_group(0, &self.shape_group, &[]);
+                                rp.set_bind_group(1, &self.atlas_group, &[]);
+                            }
+                            mode = own;
                         }
                         let img = self.images.get(&image.0).or_else(|| self.images.get(&0));
                         if let Some((_, g)) = img {
                             rp.set_bind_group(2, g, &[]);
-                            rp.draw(0..4, start..end);
+                            let corners = if look == Look::Liquid { crate::paint::LIQUID_VERTICES } else { 4 };
+                            rp.draw(0..corners, start..end);
                         }
                     }
                     Item::Glass(index) => {

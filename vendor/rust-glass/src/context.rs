@@ -662,6 +662,9 @@ impl Context {
                             self.touch_vel = self.touch_vel * 0.6 + inst * 0.4;
                         }
                         self.repaint = true;
+                    } else {
+                        // A finger that rests before it lifts does not throw the page.
+                        self.touch_vel = self.touch_vel * (-self.dt * 18.0).exp();
                     }
                 } else if travel.length() < TOUCH_SLOP
                     && let Some(held) = self.input.touch_held_for(time)
@@ -716,7 +719,7 @@ impl Context {
             if self.dt > 0.0 {
                 let step = self.touch_coast * self.dt;
                 self.input.scroll += step;
-                self.touch_coast = self.touch_coast * (-self.dt * 5.2).exp();
+                self.touch_coast = self.touch_coast * (-self.dt * 2.6).exp();
             }
             if self.touch_coast.length() <= 12.0 {
                 self.touch_coast = Vec2::ZERO;
@@ -1647,6 +1650,11 @@ impl Context {
     /// Puts `text` on the clipboard.
     pub fn copy_text(&mut self, text: impl Into<String>) {
         self.host_commands.push(HostCommand::Copy(text.into()));
+    }
+
+    /// Whether a finger moves scroll area `id` along `axis`, or has thrown it.
+    pub(crate) fn touch_moves(&self, id: Id, axis: usize) -> bool {
+        (self.touch_scrolling || self.touch_coast != Vec2::ZERO) && self.touch_scroll_target[axis] == Some(id)
     }
 
     /// Returns the size of `text` in one line at `size` points.

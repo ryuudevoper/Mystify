@@ -68,6 +68,13 @@ fn android_main(app: AndroidApp) {
         std::env::set_var("TMPDIR", dir.join("tmp"));
         let _ = std::fs::create_dir_all(dir.join("tmp"));
     }
+    // Frame times are written to this file if someone put it there, see `docs/android.md`.
+    if let Some(trace) = app.external_data_path().map(|dir| dir.join("trace.txt")).filter(|file| file.is_file()) {
+        std::env::set_var("RUST_GLASS_TRACE", trace);
+    }
+    // Drawing goes before the work in the background, as in any other app.
+    // SAFETY: only changes the priority of this thread.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -8) };
     let config = app.config();
     if let (Some(language), country) = (config.language(), config.country().unwrap_or_default()) {
         std::env::set_var("LANG", format!("{language}_{country}.UTF-8"));

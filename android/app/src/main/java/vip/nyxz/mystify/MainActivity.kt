@@ -39,6 +39,7 @@ class MainActivity : NativeActivity() {
         Bridge.activity = this
         super.onCreate(state)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
+        fastest()
         keys = Keys(this)
         addContentView(keys, ViewGroup.LayoutParams(1, 1))
         window.decorView.setOnApplyWindowInsetsListener { _, insets ->
@@ -49,6 +50,15 @@ class MainActivity : NativeActivity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+    }
+
+    /** Without asking, Android shows an app like this at 60 pictures a second on a faster screen. */
+    @Suppress("DEPRECATION")
+    private fun fastest() {
+        val display = windowManager.defaultDisplay ?: return
+        val now = display.mode
+        val best = display.supportedModes.filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }.maxByOrNull { it.refreshRate } ?: return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
     }
 
     override fun onStart() {

@@ -293,6 +293,12 @@ pub(crate) fn autoscroll_velocity(delta: f32) -> f32 {
                 ax.target = ax.target.clamp(0.0, max[a]) + if o.abs() < 0.4 { 0.0 } else { o * back };
                 ui.ctx.request_repaint();
             }
+            // Under a finger, and while it glides on from one, the page is where it was moved to. The
+            // spring that softens the steps of a wheel would make it trail behind.
+            if ui.ctx.touch_moves(id, a) {
+                ax.offset.set(ax.target);
+                s.last_move = ui.ctx.time;
+            }
             if ax.offset.step_within(ax.target, Tuning::new(0.17, 1.0), dt, POINTS) {
                 s.last_move = ui.ctx.time;
                 ui.ctx.request_repaint();
@@ -595,6 +601,63 @@ mod tests {
         assert_eq!(ScrollArea::autoscroll_velocity(-60.0), -ScrollArea::autoscroll_velocity(60.0));
         assert_eq!(ScrollArea::autoscroll_velocity(5000.0), 16000.0);
         assert_eq!(ScrollArea::autoscroll_velocity(-5000.0), -16000.0);
+    }
+
+    #[test]
+    fn a_page_stays_under_the_finger_and_glides_on() {
+        use crate::input::Event;
+        let mut ctx = Context::new();
+        let draw = |ctx: &mut Context, t: f64, events: &[Event]| -> f32 {
+            let mut off = 0.0;
+            ctx.begin_frame(vec2(400.0, 800.0), 1.0, t, events);
+            region(ctx, "page", rect(0.0, 0.0, 400.0, 800.0), |ui| {
+                ScrollArea::new().show(ui, |ui| {
+                    ui.space(9000.0);
+                });
+                off = scroll_offset(ui, "scroll").y;
+            });
+            ctx.end_frame();
+            off
+        };
+        let frame = 1.0 / 60.0;
+        let at = |y: f32| vec2(200.0, y);
+        draw(&mut ctx, 0.0, &[]);
+        draw(&mut ctx, frame, &[]);
+        draw(&mut ctx, 2.0 * frame, &[Event::TouchStart(1, at(700.0))]);
+        let (mut t, mut y, mut off) = (2.0 * frame, 700.0, 0.0);
+        for _ in 0..12 {
+            (t, y) = (t + frame, y - 20.0);
+            off = draw(&mut ctx, t, &[Event::TouchMove(1, at(y))]);
+            assert!((off - (700.0 - y)).abs() < 1.0, "the page trails behind the finger: {off} for {}", 700.0 - y);
+        }
+        t += frame;
+        draw(&mut ctx, t, &[Event::TouchEnd(1, at(y))]);
+        for _ in 0..30 {
+            t += frame;
+            draw(&mut ctx, t, &[]);
+        }
+        t += frame;
+        let thrown = draw(&mut ctx, t, &[]);
+        assert!(thrown > off + 250.0, "{thrown} after {off}");
+        // A finger that rests first leaves the page where it is.
+        t += 5.0;
+        draw(&mut ctx, t, &[Event::TouchStart(2, at(700.0))]);
+        for n in 1..=5 {
+            t += frame;
+            draw(&mut ctx, t, &[Event::TouchMove(2, at(700.0 - 20.0 * n as f32))]);
+        }
+        let mut rested = 0.0;
+        for _ in 0..30 {
+            t += frame;
+            rested = draw(&mut ctx, t, &[]);
+        }
+        t += frame;
+        draw(&mut ctx, t, &[Event::TouchEnd(2, at(600.0))]);
+        for _ in 0..20 {
+            t += frame;
+            off = draw(&mut ctx, t, &[]);
+        }
+        assert!((off - rested).abs() < 3.0, "{off} after {rested}");
     }
 
     #[test]

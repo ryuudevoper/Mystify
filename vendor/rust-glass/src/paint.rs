@@ -97,15 +97,15 @@ pub(crate) struct GlassInst {
     pub interior: [f32; 4],
 }
 
-const RRECT: u32 = 0;
+pub(crate) const RRECT: u32 = 0;
 const GLYPH: u32 = 1;
 const SPRITE: u32 = 2;
-const IMAGE: u32 = 3;
-const NV12: u32 = 7;
-const WAVES: u32 = 8;
-const LIQUID: u32 = 9;
-const ARC: u32 = 4;
-const LINE: u32 = 5;
+pub(crate) const IMAGE: u32 = 3;
+pub(crate) const NV12: u32 = 7;
+pub(crate) const WAVES: u32 = 8;
+pub(crate) const LIQUID: u32 = 9;
+pub(crate) const ARC: u32 = 4;
+pub(crate) const LINE: u32 = 5;
 
 /// Handle to an uploaded image. Index 0 is a white pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -246,7 +246,7 @@ impl Paint {
                     d.shapes.push(l.shapes[idx as usize]);
                     if let Some(Cmd::Shapes { end, image: im, .. }) = d.cmds.last_mut()
                         && *end == at
-                        && (*im == image || image.0 == u32::MAX || im.0 == u32::MAX)
+                        && (*im == image || (image.0 == u32::MAX || im.0 == u32::MAX) && ![*im, image].contains(&LIQUID_IMAGE))
                     {
                         *end += 1;
                         if im.0 == u32::MAX {
@@ -270,6 +270,10 @@ impl Paint {
 
 /// Marks a shape that does not care which image is bound.
 const ANY_IMAGE: ImageId = ImageId(u32::MAX);
+/// Keeps [`Painter::liquid`] in a draw call of its own, as it has more corners than the rest.
+pub(crate) const LIQUID_IMAGE: ImageId = ImageId(u32::MAX - 1);
+/// 36 rows of 20 fields in one strip, see `mesh_corner` in the shader.
+pub(crate) const LIQUID_VERTICES: u32 = 36 * (2 * 20 + 4);
 
 /// Lights that [`Painter::liquid`] draws.
 #[derive(Clone, Copy, Debug)]
@@ -533,7 +537,7 @@ impl Painter<'_> {
         s.soft = look.time;
         s.power = look.spread;
         s.pad = look.corner as f32;
-        self.push(s, ANY_IMAGE);
+        self.push(s, LIQUID_IMAGE);
     }
 
     /// Display only the visible luma rectangle of a streamed NV12 surface.

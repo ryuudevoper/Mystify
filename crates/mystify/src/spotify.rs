@@ -385,7 +385,7 @@ impl Desk {
         let scrolled = self.v.page_scroll;
         let panel_alpha = shown * if self.has_background() { 0.68 } else { 1. };
         // In the background, which is below the page whichever of the two was drawn first.
-        let radius = self.look.radius;
+        let radius = if phone::narrow(ctx) { 0. } else { self.look.radius };
         let mut p = ctx.background();
         if self.extra.theme == "custom" {
             let theme = css::active();
@@ -395,7 +395,7 @@ impl Desk {
             return;
         }
         p.fill(a, radius, panel_color().fade(panel_alpha));
-        let inside = p.add_mask(a, radius, false, Feather::default());
+        let inside = if radius > 0. { p.add_mask(a, radius, false, Feather::default()) } else { 0 };
         p.with_mask(inside, |p| {
             let mut shade = |y: f32, h: f32, from: Color, to: Color| {
                 let b = sub(a, 0., y - scrolled, a.width(), h);

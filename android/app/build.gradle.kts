@@ -25,7 +25,7 @@ android {
         minSdk = 29
         targetSdk = 36
         // Both versions count, so that either can be new.
-        versionCode = number(mystify) * 1000 + number(living) / 100 % 1000
+        versionCode = number(mystify) * 100_000 + number(living)
         versionName = "$mystify+$living"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
