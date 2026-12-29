@@ -2135,6 +2135,8 @@ impl Desk {
         self.sync_canvas(ctx);
         self.resolve(ctx);
         self.begin_tick();
+        #[cfg(windows)]
+        self.duck_tick();
         self.resolve_queue(ctx);
         self.report_playback_error(ctx);
         if self.local.finished_serial != self.v.finished {

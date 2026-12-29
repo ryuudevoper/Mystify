@@ -293,6 +293,8 @@ pub enum PlayerCommand {
     SetKeepQueue(bool),
     /// Temporary multiplier, independent of the user's saved volume.
     SetSleepGain(f32),
+    /// The same for a voice call, independent of the other one.
+    SetDuckGain(f32),
     /// Let the current song play to its natural end without a handover.
     SleepAtEnd(bool),
     /// Track URI to expiration in Unix seconds.

@@ -20,12 +20,17 @@ impl Engine {
         match command {
             PlayerCommand::SetVolume(v) => {
                 if let Some(out) = self.preview.as_ref().and_then(|p| p.output.as_ref()) {
-                    out.set_volume(v.clamp(0., 1.5) * self.sleep_gain);
+                    out.set_volume(v.clamp(0., 1.5) * self.sleep_gain * self.duck_gain);
                 }
             }
             PlayerCommand::SetSleepGain(gain) => {
                 if let Some(out) = self.preview.as_ref().and_then(|p| p.output.as_ref()) {
-                    out.set_volume(self.state.volume * gain.clamp(0., 1.));
+                    out.set_volume(self.state.volume * gain.clamp(0., 1.) * self.duck_gain);
+                }
+            }
+            PlayerCommand::SetDuckGain(gain) => {
+                if let Some(out) = self.preview.as_ref().and_then(|p| p.output.as_ref()) {
+                    out.set_volume(self.state.volume * self.sleep_gain * gain.clamp(0., 1.));
                 }
             }
             PlayerCommand::Prefetch(_)
@@ -164,6 +169,7 @@ impl Engine {
     /// Also driven by the idle loop, so minimizing or closing the editor cannot leave
     /// a timer running against a different song. Progress comes from the audio clock.
     pub(super) fn preview_tick(&mut self) -> bool {
+        let volume = self.output_volume();
         let Some(preview) = &mut self.preview else {
             return false;
         };
@@ -172,7 +178,7 @@ impl Engine {
             &self.loader,
             self.output.as_deref(),
             self.eq.clone(),
-            self.state.volume * self.sleep_gain,
+            volume,
             self.player.as_ref(),
         );
         if self.preview.as_ref().is_some_and(|p| p.running) {

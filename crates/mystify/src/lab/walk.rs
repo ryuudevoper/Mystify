@@ -8,6 +8,8 @@ use fixture::{BAD_EMPTY, BAD_ENDLESS, BAD_FIELDS, BAD_HUGE, BAD_OFFLINE};
 use rust_glass::{accessibility::Node, headless::Headless, input::{Event as E, Modifiers}};
 
 mod begin;
+#[cfg(windows)]
+mod calls;
 mod casting;
 mod discover;
 mod living;

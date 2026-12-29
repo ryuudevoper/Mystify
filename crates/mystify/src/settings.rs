@@ -244,6 +244,8 @@ impl Desk {
             self.sound_settings(ui);
             self.playback_settings(ui);
             self.everyday_settings(ui);
+            #[cfg(windows)]
+            self.call_settings(ui);
             self.lyrics_settings(ui);
             self.living_settings(ui);
         }

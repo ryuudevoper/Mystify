@@ -34,6 +34,7 @@ pub(crate) struct Engine {
     pub(crate) reopening_output: bool,
     casting: bool,
     pub(crate) sleep_gain: f32,
+    pub(crate) duck_gain: f32,
     pub(crate) sleep_at_end: bool,
     pub(crate) output: Option<String>,
     pub(crate) shared: Arc<Mutex<Arc<PlayerState>>>,
@@ -85,6 +86,7 @@ impl Engine {
             reopening_output: false,
             casting: false,
             sleep_gain: 1.,
+            duck_gain: 1.,
             sleep_at_end: false,
             shared,
             rx,
@@ -901,7 +903,7 @@ impl Engine {
     pub(crate) fn play_stream(&mut self, track: Track, format: u32, audio: StreamDecoder) {
         let sample_rate = audio.sample_rate();
         let output = AudioOutput::play_decoder(
-            audio, track.duration_ms, self.output.as_deref(), self.eq.clone(), self.state.volume * self.sleep_gain, &stream_title(&track),
+            audio, track.duration_ms, self.output.as_deref(), self.eq.clone(), self.output_volume(), &stream_title(&track),
         );
         self.start_output(output, track.duration_ms, format, sample_rate);
     }
@@ -1104,6 +1106,11 @@ impl Engine {
 
     /// Applies commands that don't need an active audio stream. Returns true if
     /// the command changed playback context / requested a new track.
+    /// The volume of the listener, as much of it as the sleep timer and a call leave.
+    pub(crate) fn output_volume(&self) -> f32 {
+        self.state.volume * self.sleep_gain * self.duck_gain
+    }
+
     pub(crate) fn apply_meta_command(&mut self, cmd: PlayerCommand) -> bool {
         if matches!(&cmd, PlayerCommand::PlayContext { .. } | PlayerCommand::PlayTrack(_)
             | PlayerCommand::PlayOnce(_) | PlayerCommand::PlayClip { .. } | PlayerCommand::Transfer { .. } | PlayerCommand::Restore { .. }
@@ -1111,7 +1118,7 @@ impl Engine {
             | PlayerCommand::ResumeSession(_) | PlayerCommand::Stop) {
             self.reopening_output = false;
         }
-        if !matches!(&cmd, PlayerCommand::Transfer { .. } | PlayerCommand::SetSleepGain(_)) {
+        if !matches!(&cmd, PlayerCommand::Transfer { .. } | PlayerCommand::SetSleepGain(_) | PlayerCommand::SetDuckGain(_)) {
             self.transfer_sync = None;
         }
         match cmd {
@@ -1140,7 +1147,13 @@ impl Engine {
             PlayerCommand::SetSleepGain(gain) => {
                 self.sleep_gain = gain.clamp(0., 1.);
                 if let Some(player) = &self.player {
-                    player.set_volume(self.state.volume * self.sleep_gain);
+                    player.set_volume(self.output_volume());
+                }
+            }
+            PlayerCommand::SetDuckGain(gain) => {
+                self.duck_gain = gain.clamp(0., 1.);
+                if let Some(player) = &self.player {
+                    player.set_volume(self.output_volume());
                 }
             }
             PlayerCommand::SleepAtEnd(on) => {
@@ -1462,7 +1475,7 @@ impl Engine {
         // Level DJ narration before master volume, outside music EQ/effects.
         level_narration(&mut audio.samples);
         let output = AudioOutput::play_owned(audio.samples, audio.sample_rate, audio.channels,
-            self.output.as_deref(), Arc::new(EqShared::new()), self.state.volume * self.sleep_gain, &stream_title(&track));
+            self.output.as_deref(), Arc::new(EqShared::new()), self.output_volume(), &stream_title(&track));
         self.start_output(output, track.duration_ms, format, audio.sample_rate);
     }
 
@@ -1513,7 +1526,7 @@ impl Engine {
                     PlayerCommand::SetVolume(v) => {
                         self.state.volume = v.clamp(0.0, 1.5);
                         if let Some(player) = self.player.as_ref() {
-                            player.set_volume(self.state.volume * self.sleep_gain);
+                            player.set_volume(self.output_volume());
                         }
                         self.publish();
                     }

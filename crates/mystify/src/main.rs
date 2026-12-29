@@ -23,6 +23,7 @@ mod desktop;
 mod discover;
 mod display;
 mod dj;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod duck;
 mod equalizer;
 mod extensions;
@@ -768,6 +769,8 @@ impl App for Mystify {
         self.sync_tray_visibility();
         if let Some(d) = &mut self.desk {
             d.begin_hidden();
+            #[cfg(windows)]
+            d.duck_tick();
             // Started minimized, there was no frame yet to set up the media keys.
             if let Some(w) = self.window.as_ref().filter(|_| !d.extra.no_keys && !d.v.media_tried) {
                 d.v.media_tried = true;

@@ -993,6 +993,7 @@ impl TrackColumns {
 #[serde(default)]
 pub struct Extras {
     pub everyday: everyday::Preferences,
+    pub duck: duck::Preferences,
     pub device_profiles: device_profiles::Profiles,
     pub collection_tools: collection_tools::Preferences,
     pub no_local_history: bool,
@@ -1472,6 +1473,8 @@ impl PlaylistRecs {
 pub struct View {
     pub last_tray: Option<(String, bool)>,
     pub everyday: everyday::View,
+    #[cfg(windows)]
+    pub call: Option<duck::call::Call>,
     pub device_profiles: device_profiles::Monitor,
     pub collection_tools: collection_tools::View,
     pub listening: listening::Listening,

@@ -4,6 +4,12 @@
 //! together lower the music, so an open microphone with a fan next to it does nothing.
 use std::{collections::HashMap, time::{Duration, Instant}};
 
+#[cfg(windows)]
+pub mod call;
+#[cfg(windows)]
+mod hearing;
+#[cfg(windows)]
+mod settings;
 pub mod voice;
 
 /// How long the music stays down after the last word, so it does not pump between sentences.
@@ -12,7 +18,7 @@ const HOLD: Duration = Duration::from_millis(900);
 const DOWN: f32 = 0.12;
 const UP: f32 = 0.7;
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Person {
     pub name: String,
@@ -22,13 +28,7 @@ pub struct Person {
     pub keep: Option<u8>,
 }
 
-impl Default for Person {
-    fn default() -> Self {
-        Self { name: String::new(), off: false, keep: None }
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub on: bool,
