@@ -852,9 +852,28 @@ impl Desk {
                     *pick(&mut this.extra) = !off;
                     this.save()
                 }
+                !off
             };
-            switch(ui, tr("Words move with the voice"), |e| &mut e.no_lyric_voice);
+            let voiced = switch(ui, tr("Words move with the voice"), |e| &mut e.no_lyric_voice);
             setting_hint(ui, tr("Held notes move more than quick words, and lines arrive just before they are sung."));
+            if voiced {
+                let b = this.setting(ui, tr("Movement of the words"));
+                // Lively is what one begins with, but it belongs between the others.
+                let order = [1u8, 0, 2];
+                let mut at = order.iter().position(|f| *f == this.extra.lyric_force).unwrap_or(1);
+                let labels = [tr("Calm"), tr("Lively"), tr("Intense")];
+                if ui.in_rect("lyric-force", b, |ui| ui.add(Segmented::new(&mut at, &labels).width(b.width()))).changed() {
+                    this.extra.lyric_force = order[at];
+                    this.save()
+                }
+            }
+            let mut switch = |ui: &mut Ui, label: &str, pick: Pick| {
+                let off = *pick(&mut this.extra);
+                if this.setting_switch(ui, label, !off) {
+                    *pick(&mut this.extra) = !off;
+                    this.save()
+                }
+            };
             switch(ui, tr("Song next to the lyrics"), |e| &mut e.lyrics_alone);
             switch(ui, tr("Video fills the side panel"), |e| &mut e.no_side_video);
             switch(ui, tr("Translation below each line"), |e| &mut e.no_lyric_translation);

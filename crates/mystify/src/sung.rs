@@ -180,7 +180,7 @@ pub fn looks(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, wh
         if !held {
             // Words that fly by would only tremble.
             let up = (since / time * std::f32::consts::PI).sin().max(0.) * (time / 260.).min(1.);
-            out.push((w.start, Sung { lit, lift: 0.1 * up, grow: 0.018 * up, center: (left + right) * 0.5, glow: glow.fade(0.5 * up), reach: 0.26 }));
+            out.push((w.start, Sung { lit, lift: 0.1 * up, grow: 0.018 * up, center: (left + right) * 0.5, glow: glow.fade(0.5 * up), reach: 0.26, ..Default::default() }));
             continue;
         }
         for (at, c) in text[w.start..w.end].char_indices() {
@@ -191,7 +191,7 @@ pub fn looks(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, wh
             let t = moment(w, x, place);
             let rise = smooth((now as f32 - (t - 180.).max(w.from as f32)) / 260.);
             let up = rise * (1. - smooth((now as f32 - t - 120.) / (SETTLE as f32 - 120.)));
-            out.push((at, Sung { lit, lift: 0.12 * up, grow: 0.03 * up, center, glow: glow.fade(0.8 * up), reach: 0.36 }))
+            out.push((at, Sung { lit, lift: 0.12 * up, grow: 0.03 * up, center, glow: glow.fade(0.8 * up), reach: 0.36, ..Default::default() }))
         }
     }
     out
@@ -200,8 +200,25 @@ pub fn looks(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, wh
 const AHEAD: u64 = 90;
 /// Lines without word timings light up within this.
 const SWEEP: u64 = 1100;
-/// How far sung words stay up until their line is over, in em.
-const UP: f32 = 0.045;
+/// How far sung words stay up until their line is over, and how far below the others wait, in em.
+const UP: f32 = 0.03;
+const LOW: f32 = 0.035;
+
+/// What drives the words besides their timing.
+#[derive(Clone, Copy)]
+pub struct Voice {
+    /// How strong the voice is, from 0 to 1.
+    pub loud: f32,
+    /// How much of everything there is. 1 is lively.
+    pub force: f32,
+    /// The color of the song. Words flash up in it and cool down to white.
+    pub hue: Color,
+}
+
+/// From 0 to 1 without a corner at either end, most of it within a third of a second.
+fn arrive(t: f32) -> f32 {
+    if t <= 0. { 0. } else { 1. - (1. + 13. * t) * (-13. * t).exp() }
+}
 
 /// How much the singer makes of a word: 0 for one that flies by, 1 for a long note.
 fn weight(w: &Word) -> f32 {
@@ -230,19 +247,23 @@ pub fn rest_voiced(words: &[Word], now: u64) -> Option<u64> {
     }
     words.iter().find(|w| w.from > now).map(|w| w.from - AHEAD - now)
 }
-/// Like [`looks`], but every word moves as it is sung. It rises just before the voice, swells with
-/// the length of the note and with `loud`, how strong the voice is, and stays up until the line is
-/// over. In long notes the letters follow one another.
+/// Like [`looks`], but every word comes forward as it is sung. The words that wait lie a little
+/// behind, so they are smaller. With the voice they come to the front, with a touch of the color of
+/// the song, and stay there until the line is over. The longer a note and the stronger the voice,
+/// the closer the word, and the letters of a held one follow one another.
 #[allow(clippy::too_many_arguments)]
-pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, whole: bool, glow: Color, loud: f32) -> Vec<(usize, Sung)> {
+pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, whole: bool, glow: Color, v: Voice) -> Vec<(usize, Sung)> {
     let mut out = Vec::with_capacity(words.len() + 8);
     let em = l.font_size;
-    let force = 0.70 + 0.60 * loud.clamp(0., 1.);
+    let power = v.force * (0.65 + 0.70 * v.loud.clamp(0., 1.));
+    let (low, small) = (LOW * v.force.min(1.2), 0.045 * v.force);
     let now = now as f32;
     for w in words {
         let (from, until) = (w.from as f32, w.until as f32);
+        let Some((left, right)) = l.span(w.start, w.end) else { continue };
+        let middle = (left + right) * 0.5;
         if now < from - AHEAD as f32 {
-            out.push((w.start, Sung::default()));
+            out.push((w.start, Sung { lift: -low, grow: -small, center: middle, ..Default::default() }));
             continue;
         }
         let time = until - from;
@@ -251,7 +272,6 @@ pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, w
             out.push((w.start, Sung { lit: Lit::Part(1.), lift: UP, ..Default::default() }));
             continue;
         }
-        let Some((left, right)) = l.span(w.start, w.end) else { continue };
         let width = (right - left).max(1.);
         let place = |at: usize| {
             let part = if at <= w.start { None } else { l.span(w.start, at) };
@@ -270,21 +290,24 @@ pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, w
             if rtl { Lit::Edge { at: right - on, soft: -soft } } else { Lit::Edge { at: left + on, soft } }
         };
         // Up fast, down slowly, and both without a corner.
-        let swell = |at: f32, up: f32, end: f32, down: f32| smooth((now - at + AHEAD as f32) / up) * (1. - smooth((now - end) / down));
         let down = settles(w) as f32;
-        let stay = |at: f32| UP * smooth((now - at + AHEAD as f32) / (200. + time.min(500.) * 0.4));
-        if heavy < 0.35 || w.letters < 3 || whole {
-            // Words that fly by would only tremble.
-            let calm = (time / 240.).min(1.);
-            let up = swell(from, 170., until - 60., down) * calm * (0.45 + 0.55 * heavy);
-            out.push((w.start, Sung {
+        let swell = |at: f32, up: f32, end: f32| smooth((now - at + AHEAD as f32) / up) * (1. - smooth((now - end) / down));
+        let look = |at: f32, up: f32, center: f32| {
+            let land = arrive((now - at + AHEAD as f32) / 1000.);
+            Sung {
                 lit,
-                lift: stay(from) + 0.030 * up * force,
-                grow: (0.016 + 0.045 * heavy) * up * force,
-                center: (left + right) * 0.5,
-                glow: glow.fade((0.42 * up * force).min(1.)),
-                reach: 0.28 + 0.10 * heavy,
-            }));
+                lift: -low + (UP + low) * land + up * 0.022 * heavy * power,
+                grow: -small * (1. - land) + up * (0.012 + 0.052 * heavy) * power,
+                center,
+                glow: glow.lerp(v.hue.alpha(glow.a), 0.35).fade((up * (0.10 + 0.34 * heavy) * power).min(0.7)),
+                reach: 0.34 + 0.12 * heavy,
+                hue: v.hue.fade((up * (0.10 + 0.20 * heavy) * v.force).min(0.5)),
+            }
+        };
+        if heavy < 0.35 || w.letters < 3 || whole {
+            // Words that fly by have no time for all of it.
+            let calm = (time / 200.).clamp(0.45, 1.);
+            out.push((w.start, look(from, swell(from, 130., until - 60.) * calm, middle)));
             continue;
         }
         for (at, c) in text[w.start..w.end].char_indices() {
@@ -292,40 +315,50 @@ pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, w
             let Some((a, b)) = l.span(at, at + c.len_utf8()) else { continue };
             let center = (a + b) * 0.5;
             let x = if rtl { right - center } else { center - left } / width;
-            let t = moment(w, x, place);
             // Each letter comes up with the light and holds on while the note does.
-            let up = swell(t - 60., 260., t.max(until - time * 0.35), down);
-            out.push((at, Sung {
-                lit,
-                lift: stay(t) + 0.060 * up * heavy * force,
-                grow: 0.070 * up * heavy * force,
-                center,
-                glow: glow.fade((0.85 * up * heavy * force).min(1.)),
-                reach: 0.40,
-            }))
+            // They land close together, however long the note is.
+            let t = moment(w, x, place).min(from + 50. + 230. * x);
+            let up = swell(t - 40., 220., t.max(until - time * 0.30));
+            let mut s = look(t - 40., up, middle * 0.35 + center * 0.65);
+            s.lift += (now * 0.0300 - x * 4.5).sin() * 0.006 * up * heavy * power;
+            out.push((at, s))
         }
     }
     out
+}
+
+/// Where the voice is within a line at `now`: from the left of its layout, the top and height of
+/// that row, how much there is of it, and the word with what the singer makes of it.
+pub fn spot(words: &[Word], l: &TextLayout, now: u64, rtl: bool) -> Option<(f32, (f32, f32), f32, usize, f32)> {
+    let w = &words[words.partition_point(|w| w.from <= now).checked_sub(1)?];
+    let (left, right) = l.span(w.start, w.end)?;
+    let width = (right - left).max(1.);
+    let on = progress(w, now, |at| if at <= w.start { 0. } else { l.span(w.start, at).map_or(0., |(a, b)| (b - a) / width) });
+    let there = 1. - smooth(now.saturating_sub(w.until) as f32 / 420.);
+    Some((if rtl { right - on * width } else { left + on * width }, l.row_of(w.start)?, there, w.start, weight(w)))
 }
 
 /// How the lines go on to the next one: the sung line leads, and those behind it follow a little
 /// later, the further away the later. Each keeps its own spring, so nothing ever jumps.
 #[derive(Clone, Default)]
 pub struct Cascade {
-    shifts: Vec<Spring>,
+    /// Each line follows a first spring with a second one, so that it sets off as softly as it arrives.
+    shifts: Vec<[Spring; 2]>,
     focus: usize,
     at: f64,
     down: bool,
 }
 impl Cascade {
     /// Seconds between one line and the next.
-    const STEP: f64 = 0.040;
-    const MOST: usize = 7;
+    const STEP: f64 = 0.028;
+    const MOST: usize = 6;
+
+    const PACE: Tuning = Tuning::new(0.52, 1.);
 
     /// The page has moved by `by` points and now shows line `focus`. The lines stay where they were seen.
     pub fn go(&mut self, lines: usize, focus: usize, by: f32, now: f64) {
-        self.shifts.resize(lines, Spring::new(0.));
-        for s in &mut self.shifts {
+        self.shifts.resize(lines, [Spring::new(0.); 2]);
+        for s in self.shifts.iter_mut().flatten() {
             s.value += by
         }
         (self.focus, self.at, self.down) = (focus, now, by < 0.)
@@ -335,20 +368,24 @@ impl Cascade {
         let (focus, since, down) = (self.focus, now - self.at, self.down);
         let mut moving = false;
         for (n, s) in self.shifts.iter_mut().enumerate() {
-            if s.value == 0. && s.velocity == 0. {
+            if s.iter().all(|s| s.value == 0. && s.velocity == 0.) {
                 continue;
             }
             // Those in the way go first.
             let behind = if down { focus.saturating_sub(n) } else { n.saturating_sub(focus) };
             moving = true;
-            if since >= behind.min(Self::MOST) as f64 * Self::STEP && !s.step_within(0., Tuning::new(0.60, 0.94), dt, 0.05) {
-                *s = Spring::new(0.)
+            if since >= behind.min(Self::MOST) as f64 * Self::STEP {
+                let ahead = s[0].step_within(0., Self::PACE, dt, 0.02);
+                let goal = s[0].value;
+                if !s[1].step_within(goal, Self::PACE, dt, 0.05) && !ahead {
+                    *s = [Spring::new(0.); 2]
+                }
             }
         }
         moving
     }
     pub fn shift(&self, n: usize) -> f32 {
-        self.shifts.get(n).map_or(0., |s| s.value)
+        self.shifts.get(n).map_or(0., |s| s[1].value)
     }
 }
 
@@ -570,20 +607,25 @@ mod tests {
         // A word that flies by, then a long note.
         let line = line("go hooold", 1000, vec![cue(0, 1000, Some(1160)), cue(3, 1200, Some(3200))]);
         let words = words(&line, 3000);
-        let look = |now: u64, byte: usize| look_of(&voiced(&words, "go hooold", &l, now, false, false, WHITE, 0.5), byte);
-        assert_eq!(look(800, 0), Sung::default());
-        // It is on its way up when the voice comes.
-        assert!(look(1000, 0).lift > 0. && matches!(look(1000, 0).lit, Lit::Edge { .. }));
+        let look = |now: u64, byte: usize| look_of(&voiced(&words, "go hooold", &l, now, false, false, WHITE, Voice { loud: 0.5, force: 1., hue: Color::hex(0xff8040) }), byte);
+        // It waits below, and is on its way up when the voice comes.
+        assert!(look(800, 0).lift < -0.02 && look(800, 0).grow < -0.03 && look(800, 0).lit == Lit::Part(0.));
+        assert!(look(1000, 0).lift > look(800, 0).lift && matches!(look(1000, 0).lit, Lit::Edge { .. }));
         let most = |byte: usize| (900..4400).step_by(10).map(|t| look(t, byte).grow).fold(0f32, f32::max);
-        assert!(most(4) > most(0) * 3., "{} {}", most(4), most(0));
+        assert!(most(4) > most(0) * 1.5, "{} {}", most(4), most(0));
         // Sung words stay up, and nothing jumps on the way.
         assert!(look(2000, 0).lift == UP && look(6000, 5).lift == UP);
         for byte in [0, 3, 6, 8] {
             for t in 850..4400 {
                 let (a, b) = (look(t, byte), look(t + 1, byte));
-                assert!((a.lift - b.lift).abs() < 0.004 && (a.grow - b.grow).abs() < 0.004, "{t} {byte} {a:?} {b:?}");
+                assert!((a.lift - b.lift).abs() < 0.005 && (a.grow - b.grow).abs() < 0.005, "{t} {byte} {a:?} {b:?}");
             }
         }
+        // It flashes in the color of the song and is white in the end.
+        assert!(look(1080, 0).hue.a > 0.05 && look(6000, 0).hue.a == 0.);
+        let (x, _, there, word, heavy) = spot(&words, &l, 2200, false).unwrap();
+        assert!(word == 3 && heavy > 0.8 && there == 1. && x > look(2200, 3).center * 0.5);
+        assert!(spot(&words, &l, 900, false).is_none());
         assert_eq!(rest_voiced(&words, 1500), Some(0));
         assert_eq!(rest_voiced(&words, 6000), None);
     }
@@ -609,10 +651,10 @@ mod tests {
             frames += 1;
             // The one that is sung is ahead of those below it, which never run into it.
             assert!(c.shift(3) <= c.shift(4) + 0.6 && c.shift(4) <= c.shift(9) + 0.6, "{} {} {}", c.shift(3), c.shift(4), c.shift(9));
-            assert!((c.shift(3) - before).abs() < 8.);
+            assert!((c.shift(3) - before).abs() < 4.);
             before = c.shift(3);
         }
-        assert!((40..220).contains(&frames), "{frames}");
+        assert!((60..300).contains(&frames), "{frames}");
         assert!((0..12).all(|n| c.shift(n) == 0.));
     }
 

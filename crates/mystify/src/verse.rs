@@ -7,7 +7,7 @@ use rust_glass::{
 };
 use mystify_core::readings::{self, LineReading};
 use std::rc::Rc;
-use sung::{alone, attached_supporting_words, focused_row, is_row_active, look_of, looks, next_lyric_transition, next_supporting_transition, rest, rest_voiced, rows, swept, voiced, Cascade, Row};
+use sung::{alone, attached_supporting_words, focused_row, is_row_active, look_of, looks, next_lyric_transition, next_supporting_transition, rest, rest_voiced, rows, spot, swept, voiced, Cascade, Row, Voice};
 
 /// Computes the repaint delay for synced lyrics so unfocused visible windows stay
 /// in sync with lyric transitions instead of stalling for 1000 ms, while capping
@@ -39,7 +39,7 @@ const RUBY_LEADING: f32 = 1.5;
 /// The player tells its position 40 times a second, which light that moves over a letter shows.
 /// This goes on evenly in between.
 /// A line comes into place this long before it is sung.
-const ARRIVES: u64 = 260;
+const ARRIVES: u64 = 420;
 
 fn clock(ui: &mut Ui, pos: u64, playing: bool) -> u64 {
     let (id, time) = (ui.make_id("clock"), ui.ctx.time);
@@ -643,7 +643,7 @@ impl Desk {
             if laid.0.is_empty() {
                 return false;
             }
-            let voice = live && self.extra.lively(self.extra.no_lyric_voice) && !self.extra.reduce;
+            let voice = live && self.voiced_lyrics();
             let mut active = if synced { focused_row(&laid.0, l, now) } else { None };
             if let Some(next) = active.filter(|_| voice).and_then(|_| focused_row(&laid.0, l, now + ARRIVES)) {
                 // The next line comes into place just before it is sung, unless the last word still sounds.
@@ -651,7 +651,8 @@ impl Desk {
                     active = Some(next)
                 }
             }
-            let loud = self.v.pulse.voice(ui.ctx.time);
+            let sound = Voice { loud: self.v.pulse.voice(ui.ctx.time), force: self.extra.lyric_force(), hue: living::vivid(ui.ctx) };
+            let throb = if voice { self.v.pulse.beat(ui.ctx.time) * 0.006 * sound.force } else { 0. };
             // Ends a little early, so that the page is itself again when the voice comes back.
             let solo = live && active.is_some_and(|n| alone(&laid.0, n, now, song.duration_ms));
             self.v.solo = (solo, ui.ctx.time);
@@ -686,6 +687,9 @@ impl Desk {
                 ui.ctx.request_repaint();
                 ui.ctx.set(cascade, fall.clone())
             }
+            if voice {
+                self.v.lyric_drift = (fall.shift(n) / b.height().max(1.), ui.ctx.time)
+            }
             let blur = !self.extra.eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
             let reading_ahead = ui.ctx.time < resume;
             if live && reading_ahead {
@@ -694,6 +698,14 @@ impl Desk {
             let fade = (b.height() * 0.22).min(size * 2.7);
             let solo = solo && !reading_ahead && !self.extra.no_lyric_solo;
             let faint = 1. - 0.55 * ui.ctx.animate_bool(id.with("solo"), solo, Tuning::new(0.9, 1.)).clamp(0., 1.);
+            // The light that runs along with the voice. It lies under the list, whose edges would cut it.
+            if let Some((hx, hy, hs, wide)) = ui.ctx.try_get::<(Spring, Spring, Spring, f32)>(id.with("halo")).filter(|h| voice && h.2.value > 0.004) {
+                let side = if a.width() < 652. { 24. } else { 64. };
+                let list = std::mem::replace(&mut ui.clip, a.shrink2(vec2(-side, -16.)));
+                let body = Rect::from_center_size(vec2(hx.value, hy.value), vec2(wide, size * 0.5));
+                ui.painter().shadow(body, Corner::Capsule, size * 1.5, sound.hue.fade((0.17 * hs.value * sound.force).min(0.4)));
+                ui.clip = list
+            }
             // It moves by itself there, and the bar would lie over the buttons of the page.
             let bars = ui.ctx.theme.scroll_bars;
             ui.ctx.theme.scroll_bars = bars && !(big && synced);
@@ -705,18 +717,30 @@ impl Desk {
                     ui.opacity = opacity * if line.line.is_some() { faint } else { 1. };
                     let standalone_bg = line.line.is_some_and(|i| l.lines[i].is_background);
                     let on = synced && is_row_active(&laid.0, l, n, active, now);
-                    let lit = ui.ctx.animate_bool(id.with(("focus", n)), on, Tuning::new(0.42, 0.86)).clamp(0., 1.);
+                    let lit = ui.ctx.animate_bool(id.with(("focus", n)), on, if voice { Tuning::new(0.62, 1.) } else { Tuning::new(0.42, 0.86) }).clamp(0., 1.);
+                    // How many lines behind the sung one it lies, from there to there without a step.
+                    let depth = if voice {
+                        ui.ctx.animate(id.with(("depth", n)), if on { 0. } else { n.abs_diff(active.unwrap_or(0)).clamp(1, 6) as f32 }, Tuning::new(0.85, 1.)).max(0.)
+                    } else {
+                        0.
+                    };
                     let r = row(ui, if line.line.is_some() { *full } else { full * lit }).translate(vec2(0., if voice { fall.shift(n) } else { 0. }));
+                    // What lies further back is seen closer together.
+                    let r = if voice && !reading_ahead { r.translate(vec2(0., (b.center().y - r.center().y) * 0.13 * sound.force.min(1.2))) } else { r };
                     if !ui.clip.intersects(&r) {
                         continue;
                     }
                     let distance = ((r.center().y - b.center().y) / b.height()).abs();
                     // Blurred while others are sung, and sharp for whoever reads ahead.
-                    let soft = if live && synced && blur { ui.ctx.animate_bool(id.with(("soft", n)), !reading_ahead && !on, Tuning::new(0.42, 1.)).clamp(0., 1.) } else { 0. };
+                    let soft = if live && synced && blur { ui.ctx.animate_bool(id.with(("soft", n)), !reading_ahead && !on, if voice { Tuning::new(0.70, 1.) } else { Tuning::new(0.42, 1.) }).clamp(0., 1.) } else { 0. };
                     let reach = living::softness(n.abs_diff(active.unwrap_or(0)));
                     let shade = |sung: bool, h: f32| {
                         if !synced {
                             WHITE
+                        } else if voice {
+                            // The air between makes them fainter.
+                            let seen = if reading_ahead { 0.62 } else { 0.66 * 0.70f32.powf((depth - 0.35).max(0.)) };
+                            Color::white(seen.clamp(0.09, 0.62)).lerp(WHITE, h * 0.5)
                         } else if live {
                             Color::white((0.60 - distance * 0.55).clamp(0.24, 0.60)).lerp(WHITE, h * 0.5)
                         } else if flat {
@@ -770,7 +794,13 @@ impl Desk {
                     let left = |x: &TextLayout| origin.x - x.size.x * if centered { 0.5 } else if l.is_rtl { 1. } else { 0. };
                     let at = vec2(left(&main), r.center().y - total_h * 0.5);
                     let grow_factor = if standalone_bg { 0.04 } else if live { 0.045 } else if flat { 0.07 } else if big { 0.12 } else { 0.065 };
-                    let scale = 1. + if self.extra.reduce { 0. } else { lit * grow_factor };
+                    let scale = if voice {
+                        // Smaller by the same part with every line further back.
+                        let far = if reading_ahead { depth.min(1.) } else { depth };
+                        (1. + 0.055 * sound.force.min(1.3)) * (1. - 0.105 * sound.force.min(1.3)).powf(far) + throb * lit
+                    } else {
+                        1. + if self.extra.reduce { 0. } else { lit * grow_factor }
+                    };
                     let sung = !on && (active.is_some_and(|x| n < x) || (synced && now >= line.until));
                     let base_dim = shade(sung, h);
                     let dim = if standalone_bg { base_dim.fade(0.78) } else { base_dim };
@@ -788,13 +818,31 @@ impl Desk {
                             &line.words
                         };
                         let mut looks = if voice {
-                            voiced(timed, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow, loud)
+                            voiced(timed, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow, sound)
                         } else {
                             looks(timed, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow)
                         };
-                        if !on {
+                        if !on || voice {
                             for l in &mut looks {
-                                (l.1.lift, l.1.grow) = (l.1.lift * lit, l.1.grow * lit)
+                                (l.1.lift, l.1.grow, l.1.hue) = (l.1.lift * lit, l.1.grow * lit, l.1.hue.fade(lit))
+                            }
+                        }
+                        if voice && on && n == active.unwrap_or(0) {
+                            if let Some((x, (top, height), there, word, heavy)) = spot(timed, &main, now, l.is_rtl) {
+                                // A light runs along with the voice, under the words and into the colors behind them.
+                                let place = origin + (at + vec2(x, top + height * 0.52) - origin) * scale;
+                                let halo = id.with("halo");
+                                let (mut hx, mut hy, mut hs, _): (Spring, Spring, Spring, f32) = ui.ctx.get(halo);
+                                if hs.value < 0.02 || (hy.value - place.y).abs() > height * 0.6 {
+                                    (hx, hy) = (Spring::new(place.x), Spring::new(place.y))
+                                }
+                                let dt = ui.ctx.dt;
+                                hx.step(place.x, Tuning::new(0.20, 1.), dt);
+                                hy.step(place.y, Tuning::new(0.30, 1.), dt);
+                                let strong = there * (0.30 + 0.70 * heavy) * (0.55 + 0.75 * sound.loud);
+                                if hs.step(strong, Tuning::new(0.26, 1.), dt) { wake(0) }
+                                ui.ctx.set(halo, (hx, hy, hs, size * scale * (1.5 + 1.5 * heavy)));
+                                self.v.sung_word = (place, heavy, id.with(("word", n, word)).0, ui.ctx.time)
                             }
                         }
                         if live && !voice {
@@ -803,6 +851,11 @@ impl Desk {
                             }
                         }
                         let (dim, bright) = (dim.fade(1. - soft), bright.fade(1. - soft));
+                        if voice && lit > 0.02 {
+                            // It stands in front of the others and of the colors, so it throws a soft shadow.
+                            let below = vec2(0., size * (0.05 + 0.09 * lit));
+                            soften(ui, at + below, &main, Color::black(0.62 * lit), scale, origin + below, 1., living::softness(3))
+                        }
                         ui.painter().text_sung(at, &main, [dim, bright], scale, origin, |byte| look_of(&looks, byte));
                         soften(ui, at, &main, base_bright, scale, origin, soft, reach);
                         for (start, end, to, kana) in &ruby {
@@ -844,7 +897,7 @@ impl Desk {
                         if synced && mode != LyricMode::Line && !bg_words.is_empty() && (on || lit > 0.01 || bg_sounding) {
                             let bg_glow = bg_peak.fade(if bg_sounding || on { 0.85 } else { lit * 0.7 });
                             let mut bg_looks = if voice {
-                                voiced(&bg_words, bg_text, &bg_layout, now, l.is_rtl, mode == LyricMode::Word, bg_glow, loud * 0.6)
+                                voiced(&bg_words, bg_text, &bg_layout, now, l.is_rtl, mode == LyricMode::Word, bg_glow, Voice { force: sound.force * 0.6, ..sound })
                             } else {
                                 looks(&bg_words, bg_text, &bg_layout, now, l.is_rtl, mode == LyricMode::Word, bg_glow)
                             };

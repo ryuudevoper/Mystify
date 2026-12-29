@@ -563,6 +563,9 @@ impl Graphics {
 }
 
 impl Extras {
+    pub fn lyric_force(&self) -> f32 {
+        [1., 0.5, 1.5][usize::from(self.lyric_force.min(2))]
+    }
     pub fn lyric_turn(&self) -> u8 {
         self.lyric_turn.unwrap_or(living::TURN).clamp(1, living::LONGEST_TURN)
     }
@@ -1127,6 +1130,8 @@ pub struct Extras {
     pub no_player_live: bool,
     /// Words move as in the official app.
     pub no_lyric_voice: bool,
+    /// How much they do so: 0 lively, 1 calm, 2 intense.
+    pub lyric_force: u8,
     /// Seconds for the colors behind lyrics to turn into those of the next song.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyric_turn: Option<u8>,
@@ -1534,6 +1539,10 @@ pub struct View {
     pub lyrics_open: bool,
     /// The song next to the lyrics opened with them, and closes with them.
     pub lyrics_side: bool,
+    /// Where the last word was sung, how much the singer made of it, its key, and when it was seen.
+    pub sung_word: (Vec2, f32, u64, f64),
+    /// How far the lines still have to go, in parts of the page, and when that was seen.
+    pub lyric_drift: (f32, f64),
     /// Available displays (`(id, label)`) populated from the host window for Settings → General.
     pub monitors: Vec<(String, String)>,
     /// What the sidebar showed last, and what fades out of it since `pane_at`.

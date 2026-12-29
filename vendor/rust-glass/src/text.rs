@@ -172,6 +172,11 @@ impl TextLayout {
         })
     }
 
+    /// Top and height of the row a byte lies in.
+    pub fn row_of(&self, byte: usize) -> Option<(f32, f32)> {
+        self.lines.iter().find(|l| l.start <= byte && byte < l.end).map(|l| (l.top, l.height))
+    }
+
     /// Returns the byte index closest to `point`.
     pub fn hit(&self, point: Vec2) -> usize {
         let p = point;

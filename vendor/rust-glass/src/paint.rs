@@ -354,10 +354,12 @@ pub struct Sung {
     pub glow: Color,
     /// How far that reaches, in em.
     pub reach: f32,
+    /// Mixed into what is sung of it, by its opacity.
+    pub hue: Color,
 }
 impl Default for Sung {
     fn default() -> Self {
-        Self { lit: Lit::Part(0.0), lift: 0.0, grow: 0.0, center: 0.0, glow: Color::TRANSPARENT, reach: 0.0 }
+        Self { lit: Lit::Part(0.0), lift: 0.0, grow: 0.0, center: 0.0, glow: Color::TRANSPARENT, reach: 0.0, hue: Color::TRANSPARENT }
     }
 }
 impl Sung {
@@ -668,6 +670,7 @@ impl Painter<'_> {
             }
             min.y -= sung.lift * want;
             max.y -= sung.lift * want;
+            let colors = [colors[0], colors[1].lerp(sung.hue.alpha(colors[1].a), sung.hue.a)];
             let mut s = self.base(Rect::default(), c);
             s.rect = [min.x, min.y, max.x, max.y];
             s.uv = e.uv;

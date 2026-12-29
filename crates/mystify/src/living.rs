@@ -12,7 +12,7 @@ const SAMPLES: usize = 4096;
 pub const TURN: u8 = 5;
 pub const LONGEST_TURN: u8 = 10;
 /// Lines blur by one of these, in em, so that the atlas holds few versions of a letter.
-const SOFT: [f32; 3] = [0.07, 0.11, 0.15];
+const SOFT: [f32; 3] = [0.08, 0.14, 0.22];
 
 /// Dark enough for white words, and never paler than the cover is.
 fn tame(c: Color) -> Color {
@@ -122,6 +122,15 @@ pub struct Pulse {
     voice: f32,
 }
 impl Pulse {
+    /// As if this had been heard, for films of the interface without sound.
+    #[cfg(feature = "lab")]
+    #[allow(dead_code)]
+    pub fn feign(&mut self, voice: f32, beat: f32, now: f64) {
+        (self.voice, self.loudest, self.at, self.follow.beat) = (voice, 1., now, beat)
+    }
+    pub fn beat(&self, now: f64) -> f32 {
+        if now - self.at < 0.5 { self.follow.beat } else { 0. }
+    }
     /// How loud someone sings right now, from 0 to 1. One half where that is not known.
     pub fn voice(&self, now: f64) -> f32 {
         if self.loudest > 0. && now - self.at < 0.5 { self.voice } else { 0.5 }
@@ -180,6 +189,8 @@ pub struct Reach {
     pub pointer: Option<Vec2>,
     pub pressed: bool,
     pub tilt: Vec2,
+    /// Where a word is sung, how much the singer makes of it, and what tells it from the others.
+    pub word: Option<(Vec2, f32, u64)>,
 }
 
 /// What of the moving colors is kept from frame to frame. All places that show them share it.
@@ -203,10 +214,13 @@ struct Flow {
     ripple: Vec2,
     rippled: f32,
     tilt: [Spring; 2],
+    /// The last word that sent a wave, and the light it left.
+    word: u64,
+    flare: f32,
 }
 impl Flow {
     fn new(w: &Wash, now: f64) -> Self {
-        Self { song: w.song, before: w.goal, tones: w.goal, spread: 1., open: 0., time: 0., at: now, waited: 0., push: Default::default(), pushed: Spring::new(0.), pointer: Vec2::ZERO, moved: f64::NEG_INFINITY, ripple: Vec2::ZERO, rippled: 1., tilt: Default::default() }
+        Self { song: w.song, before: w.goal, tones: w.goal, spread: 1., open: 0., time: 0., at: now, waited: 0., push: Default::default(), pushed: Spring::new(0.), pointer: Vec2::ZERO, moved: f64::NEG_INFINITY, ripple: Vec2::ZERO, rippled: 1., tilt: Default::default(), word: 0, flare: 0. }
     }
 
     /// Moves on to `now` and tells whether anything is still on its way.
@@ -268,6 +282,15 @@ impl Flow {
                 (self.ripple, self.rippled) = (p, 0.)
             }
         }
+        self.flare *= (-passed / 0.45).exp();
+        if let Some((at, heavy, key)) = w.reach.word.filter(|x| x.2 != self.word) {
+            self.word = key;
+            self.flare = self.flare.max(0.08 + 0.42 * heavy);
+            // Long notes go through the colors like a stone through water.
+            if heavy > 0.7 {
+                (self.ripple, self.rippled) = (at, 0.)
+            }
+        }
         let there = w.reach.pointer.is_some() && now - self.moved < Self::RESTS;
         let mut moving = self.pushed.step(there as u32 as f32, Tuning::new(if there { 0.5 } else { 1.4 }, 1.), passed);
         for (s, to) in self.push.iter_mut().zip([self.pointer.x, self.pointer.y]) {
@@ -280,7 +303,7 @@ impl Flow {
             self.rippled = (self.rippled + passed / Self::RIPPLE).min(1.);
             moving = true
         }
-        moving || there
+        moving || there || self.flare > 0.004
     }
 }
 
@@ -355,16 +378,43 @@ impl Desk {
                     pointer: pointer.map(|p| vec2((p.x - a.left()) / a.width().max(1.), (p.y - a.top()) / a.height().max(1.))),
                     pressed: input.pressed,
                     tilt: phone::tilt(),
+                    word: None,
                 }
+            }
+            if self.voiced_lyrics() && !wash.still {
+                // The colors lie far behind the lines, so they go along with them, but less.
+                let (by, when) = self.v.lyric_drift;
+                if ui.ctx.time - when < 0.2 {
+                    wash.reach.tilt += vec2(0., (by * 2.6).clamp(-0.8, 0.8))
+                }
+                let (at, heavy, key, when) = self.v.sung_word;
+                wash.reach.word = (ui.ctx.time - when < 0.2 && !wash.still).then(|| (vec2((at.x - a.left()) / a.width().max(1.), (at.y - a.top()) / a.height().max(1.)), heavy, key))
             }
             paint(ui, a, corner, behind, shown, &wash)
         }
+    }
+
+    /// Whether the words of large lyrics move with the voice.
+    pub fn voiced_lyrics(&self) -> bool {
+        self.living() && self.extra.lively(self.extra.no_lyric_voice) && !self.extra.reduce
     }
 
     /// Whether the colors move behind the big player as well when it shows no lyrics.
     pub fn living_player(&self) -> bool {
         self.living() && self.extra.lively(self.extra.no_player_live)
     }
+}
+
+/// The strongest color that is seen behind the lyrics, bright enough for words.
+pub fn vivid(ctx: &mut Context) -> Color {
+    let tones = ctx.try_get::<Flow>(Id::new("living-wash")).map_or([Color::WHITE; 4], |f| f.tones);
+    let strength = |c: &Color| { let (_, s, v) = c.to_hsv(); s * (0.3 + v) };
+    let best = tones.into_iter().max_by(|a, b| strength(a).total_cmp(&strength(b))).unwrap_or(Color::WHITE);
+    let (hue, sat, _) = best.to_hsv();
+    // Greys stay white.
+    let c = Color::from_hsv(hue, if sat < 0.12 { 0. } else { sat.clamp(0.45, 0.78) }, 1.);
+    let luma = c.luma();
+    if luma < 0.55 { c.lerp(Color::WHITE, (0.55 - luma) / (1. - luma)) } else { c }
 }
 
 pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: &Wash) {
@@ -380,7 +430,7 @@ pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: 
     let mask = if corner > 0. { p.add_mask(a, corner, false, Default::default()) } else { 0 };
     p.with_mask(mask, |p| {
         let look = Liquid {
-            colors: flow.tones, time: flow.time, beat: wash.beat, open: flow.open, spread: 1., corner: 0,
+            colors: flow.tones, time: flow.time, beat: wash.beat.max(flow.flare * 0.85), open: flow.open, spread: 1., corner: 0,
             push: vec2(flow.push[0].value, flow.push[1].value), pushed: flow.pushed.value,
             ripple: flow.ripple, rippled: flow.rippled,
             tilt: vec2(flow.tilt[0].value, flow.tilt[1].value),
