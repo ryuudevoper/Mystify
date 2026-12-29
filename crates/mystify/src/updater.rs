@@ -930,7 +930,18 @@ impl Updater {
         let p = progress.clone();
         let r = release.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(download_update(&r, &p));
+            let result = download_update(&r, &p).or_else(|e| {
+                // Another version may have come out since the list was read, and taken its place.
+                let newest = http_client(18).and_then(|c| adapted::latest(&c)).ok().flatten();
+                match newest.filter(|n| !p.cancel.load(Ordering::Relaxed) && n.named() != r.named()) {
+                    Some(newest) => {
+                        p.bytes.store(0, Ordering::Relaxed);
+                        download_update(&newest, &p)
+                    }
+                    None => Err(e),
+                }
+            });
+            let _ = tx.send(result);
         });
         self.transfer = Some(Transfer { progress, rx });
     }
