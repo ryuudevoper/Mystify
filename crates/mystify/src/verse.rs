@@ -653,7 +653,7 @@ impl Desk {
                     active = Some(next)
                 }
             }
-            let sound = Voice { loud: self.v.pulse.voice(ui.ctx.time), force: self.extra.lyric_force(), hue: living::vivid(ui.ctx) };
+            let sound = Voice { loud: self.v.pulse.voice(ui.ctx.time), force: self.extra.lyric_force(), hue: living::vivid(ui.ctx), long: self.extra.lyric_long };
             let throb = if voice { self.v.pulse.beat(ui.ctx.time) * 0.006 * sound.force } else { 0. };
             // Ends a little early, so that the page is itself again when the voice comes back.
             let solo = live && active.is_some_and(|n| alone(&laid.0, n, now, song.duration_ms));

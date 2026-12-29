@@ -99,6 +99,8 @@ pub(crate) struct GlassInst {
 
 pub(crate) const RRECT: u32 = 0;
 const GLYPH: u32 = 1;
+const JELLY: u32 = 20;
+const GOO: u32 = 21;
 const SPRITE: u32 = 2;
 pub(crate) const IMAGE: u32 = 3;
 pub(crate) const NV12: u32 = 7;
@@ -339,6 +341,8 @@ pub enum Lit {
         soft: f32,
     },
 }
+/// How far the color behind a letter reaches, in em, see [`Sung::goo`].
+const GOO_REACH: f32 = 0.20;
 /// How a cluster looks while it is sung, see [`Painter::text_sung`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sung {
@@ -356,10 +360,18 @@ pub struct Sung {
     pub reach: f32,
     /// Mixed into what is sung of it, by its opacity.
     pub hue: Color,
+    /// How far it sways like jelly, in em.
+    pub sway: f32,
+    /// Where in the wave it is.
+    pub phase: f32,
+    /// What runs out from behind it.
+    pub goo: Color,
+    /// How far that drips, in em.
+    pub drip: f32,
 }
 impl Default for Sung {
     fn default() -> Self {
-        Self { lit: Lit::Part(0.0), lift: 0.0, grow: 0.0, center: 0.0, glow: Color::TRANSPARENT, reach: 0.0, hue: Color::TRANSPARENT }
+        Self { lit: Lit::Part(0.0), lift: 0.0, grow: 0.0, center: 0.0, glow: Color::TRANSPARENT, reach: 0.0, hue: Color::TRANSPARENT, sway: 0.0, phase: 0.0, goo: Color::TRANSPARENT, drip: 0.0 }
     }
 }
 impl Sung {
@@ -413,7 +425,7 @@ impl Painter<'_> {
         if self.hidden || (s.color[3] <= 0.0 && s.color2[3] <= 0.0) {
             return;
         }
-        let e = if s.kind == RRECT { s.soft * 2.5 } else { 0.0 } + s.stroke;
+        let e = if s.kind == RRECT { s.soft * 2.5 } else if s.kind >= JELLY { s.soft } else { 0.0 } + s.stroke;
         let c = s.clip;
         let (x0, x1) = (s.rect[0].min(s.rect[2]) - e, s.rect[0].max(s.rect[2]) + e);
         let (y0, y1) = (s.rect[1].min(s.rect[3]) - e, s.rect[1].max(s.rect[3]) + e);
@@ -647,6 +659,24 @@ impl Painter<'_> {
             self.push(s, ANY_IMAGE);
         }
         for g in &l.glyphs {
+            let sung = look(g.start);
+            if sung.goo.a * self.opacity <= 0.004 {
+                continue;
+            }
+            let base = l.font_size * ppp;
+            let Some(e) = self.text.glow(g, base, GOO_REACH * base) else { continue };
+            let at = (about + (pos + g.pos - about) * scale) * ppp;
+            let k = scale * (1.0 + sung.grow);
+            let x = across(sung.center) + (at.x - across(sung.center)) * (1.0 + sung.grow);
+            let min = vec2(x, at.y - sung.lift * want) + e.offset * 2.0 * k;
+            let mut s = self.base(Rect::default(), sung.goo);
+            s.rect = [min.x, min.y, min.x + e.size.x * 2.0 * k, min.y + e.size.y * 2.0 * k];
+            s.uv = e.uv;
+            s.kind = GOO;
+            (s.soft, s.power, s.pad, s.stroke) = (sung.sway * want, sung.phase, want, sung.drip * want);
+            self.push(s, ANY_IMAGE);
+        }
+        for g in &l.glyphs {
             let at_pt = about + (pos + g.pos - about) * scale;
             if !near.contains(at_pt) {
                 continue;
@@ -675,6 +705,10 @@ impl Painter<'_> {
             s.rect = [min.x, min.y, max.x, max.y];
             s.uv = e.uv;
             s.kind = if e.color { SPRITE } else { GLYPH };
+            if sung.sway > 1e-4 && !e.color {
+                s.kind = JELLY;
+                (s.soft, s.power, s.pad) = (sung.sway * want, sung.phase, want);
+            }
             match sung.lit {
                 Lit::Part(part) if part > 0.0 => {
                     s.color = colors[0].lerp(colors[1], part.min(1.0)).fade(self.opacity).to_array();

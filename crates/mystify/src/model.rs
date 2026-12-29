@@ -1145,6 +1145,7 @@ pub struct Extras {
     /// Those colors don't follow the beat.
     #[serde(default)]
     pub no_lyric_pulse: bool,
+    pub lyric_bubbles: bool,
     /// They take no more room while nobody sings.
     #[serde(default)]
     pub no_lyric_solo: bool,
@@ -1159,6 +1160,8 @@ pub struct Extras {
     pub no_lyric_voice: bool,
     /// How much they do so: 0 lively, 1 calm, 2 intense.
     pub lyric_force: u8,
+    /// What the notes do that a singer holds.
+    pub lyric_long: sung::Long,
     /// Seconds for the colors behind lyrics to turn into those of the next song.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyric_turn: Option<u8>,

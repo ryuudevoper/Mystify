@@ -213,6 +213,19 @@ pub struct Voice {
     pub force: f32,
     /// The color of the song. Words flash up in it and cool down to white.
     pub hue: Color,
+    pub long: Long,
+}
+
+/// What a note does that the singer holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Long {
+    /// Its letters bend and stretch like rubber.
+    #[default]
+    Elastic,
+    /// They sway, and the color of the song runs out from behind them.
+    Liquid,
+    /// It only comes closer.
+    Still,
 }
 
 /// From 0 to 1 without a corner at either end, most of it within a third of a second.
@@ -302,9 +315,10 @@ pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, w
                 glow: glow.lerp(v.hue.alpha(glow.a), 0.35).fade((up * (0.10 + 0.34 * heavy) * power).min(0.7)),
                 reach: 0.24 + 0.08 * heavy,
                 hue: v.hue.fade((up * (0.10 + 0.20 * heavy) * v.force).min(0.5)),
+                ..Default::default()
             }
         };
-        if heavy < 0.35 || w.letters < 3 || whole {
+        if heavy < 0.35 || w.letters < 2 || whole {
             // Words that fly by have no time for all of it.
             let calm = (time / 200.).clamp(0.45, 1.);
             out.push((w.start, look(from, swell(from, 130., until - 60.) * calm, middle)));
@@ -320,7 +334,25 @@ pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, w
             let t = moment(w, x, place).min(from + 50. + 230. * x);
             let up = swell(t - 40., 220., t.max(until - time * 0.30));
             let mut s = look(t - 40., up, middle * 0.35 + center * 0.65);
-            s.lift += (now * 0.0300 - x * 4.5).sin() * 0.006 * up * heavy * power;
+            // It takes a moment until the note is held rather than sung, and it lets go like a spring.
+            let after = (now - until).max(0.) / 1000.;
+            let hold = smooth((now - t - 140.) / 620.) * heavy * power * (-7. * after).exp() * (1. - smooth(after * 1000. / down));
+            let wave = (now - from) / 1000.;
+            match v.long {
+                Long::Elastic => {
+                    s.lift += (wave * 4.4 - x * 3.0).sin() * 0.010 * hold;
+                    s.grow += (wave * 3.7 - x * 3.4).sin() * 0.012 * hold;
+                    (s.sway, s.phase) = (0.018 * hold, wave * 4.6);
+                }
+                Long::Liquid => {
+                    s.lift += (wave * 2.6 - x * 2.6).sin() * 0.008 * hold;
+                    (s.sway, s.phase) = (0.022 * hold, wave * 2.9);
+                    // Mostly the light of the letter itself, a skin around it that breathes.
+                    s.goo = glow.lerp(v.hue.alpha(glow.a), 0.55).fade((hold * 0.45).min(0.30));
+                    s.drip = 0.05 * hold * (0.6 + 0.4 * (wave * 1.9).sin());
+                }
+                Long::Still => s.lift += (now * 0.0300 - x * 4.5).sin() * 0.006 * up * heavy * power,
+            }
             out.push((at, s))
         }
     }
@@ -607,7 +639,7 @@ mod tests {
         // A word that flies by, then a long note.
         let line = line("go hooold", 1000, vec![cue(0, 1000, Some(1160)), cue(3, 1200, Some(3200))]);
         let words = words(&line, 3000);
-        let look = |now: u64, byte: usize| look_of(&voiced(&words, "go hooold", &l, now, false, false, WHITE, Voice { loud: 0.5, force: 1., hue: Color::hex(0xff8040) }), byte);
+        let look = |now: u64, byte: usize| look_of(&voiced(&words, "go hooold", &l, now, false, false, WHITE, Voice { loud: 0.5, force: 1., hue: Color::hex(0xff8040), long: Long::Still }), byte);
         // It waits below, and is on its way up when the voice comes.
         assert!(look(800, 0).lift < -0.02 && look(800, 0).grow < -0.03 && look(800, 0).lit == Lit::Part(0.));
         assert!(look(1000, 0).lift > look(800, 0).lift && matches!(look(1000, 0).lit, Lit::Edge { .. }));

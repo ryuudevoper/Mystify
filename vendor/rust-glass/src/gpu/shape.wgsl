@@ -30,6 +30,9 @@ const LINE: u32 = 5u;
 const HALF: u32 = 6u;
 const NV12: u32 = 7u;
 const WAVES: u32 = 8u;
+// Letters that sway like jelly, and the color that runs out from behind them.
+const JELLY: u32 = 20u;
+const GOO: u32 = 21u;
 
 // Same palette and resting curves as the software wallpaper. Only the
 // wave geometry and the position of the highlights change over time.
@@ -169,6 +172,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         lo -= e;
         hi += e;
     }
+    if (s.kind >= JELLY) {
+        let e = s.soft + s.stroke + 1.0;
+        lo -= e;
+        hi += e;
+    }
     var o: VOut;
     o.p = mix(lo, hi, c);
     o.t = mix(s.uv.xy, s.uv.zw, c);
@@ -200,6 +208,35 @@ fn finish(i: u32, p: vec2f, color: vec4f, cov: f32) -> vec4f {
     return vec4f(color.rgb * a, a);
 }
 
+// Coverage of the letter of a shape at a place that may lie beside it.
+fn letter(i: u32, p: vec2f) -> f32 {
+    let r = shapes[i].rect;
+    let at = (p - r.xy) / (r.zw - r.xy);
+    let inside = all(at >= vec2f(0.0)) && all(at <= vec2f(1.0));
+    let t = shapes[i].uv;
+    return select(0.0, textureSampleLevel(glyphs, samp, mix(t.xy, t.zw, at), 0.0).r, inside);
+}
+// One wave runs through all letters of a word, as it is told by the place on the screen.
+fn sway(i: u32, p: vec2f) -> vec2f {
+    let q = p / shapes[i].pad;
+    let t = shapes[i].power;
+    return p + shapes[i].soft * vec2f(0.55 * sin(q.y * 5.2 + t), 0.85 * sin(q.x * 4.2 - t * 1.15));
+}
+// The blurred letter with a hard edge again, so what comes close flows together. It is pulled down
+// in a few places, which makes drops.
+fn goo(i: u32, p: vec2f) -> f32 {
+    let q = p.x / shapes[i].pad;
+    let t = shapes[i].power;
+    let at = sway(i, p);
+    let tongue = smoothstep(0.35, 1.0, 0.5 + 0.5 * sin(q * 4.1 + t * 0.22 + 1.9 * sin(q * 1.7 - t * 0.13)));
+    let far = shapes[i].stroke * tongue;
+    var v = letter(i, at);
+    for (var k = 1; k <= 5; k++) {
+        v = max(v, letter(i, at - vec2f(0.0, far * f32(k) * 0.2)) * (1.0 - 0.035 * f32(k)));
+    }
+    return smoothstep(0.36, 0.50, v);
+}
+
 // Rounded rectangles, text and pictures: nearly all there is.
 fn usual(i: u32, in: VOut, p: vec2f) -> vec4f {
     var cov = 1.0;
@@ -207,8 +244,14 @@ fn usual(i: u32, in: VOut, p: vec2f) -> vec4f {
     let center = (shapes[i].rect.xy + shapes[i].rect.zw) * 0.5;
     let half = (shapes[i].rect.zw - shapes[i].rect.xy) * 0.5;
 
-    if (shapes[i].kind == GLYPH) {
-        cov = textureSampleLevel(glyphs, samp, in.t, 0.0).r;
+    if (shapes[i].kind == GOO) {
+        cov = goo(i, p);
+    } else if (shapes[i].kind == GLYPH || shapes[i].kind == JELLY) {
+        if (shapes[i].kind == GLYPH) {
+            cov = textureSampleLevel(glyphs, samp, in.t, 0.0).r;
+        } else {
+            cov = letter(i, sway(i, p));
+        }
         if (shapes[i].radius.y > 0.0) {
             let edge = shapes[i].radius.x;
             let amount = smoothstep(edge - shapes[i].radius.y, edge + shapes[i].radius.y, p.x);

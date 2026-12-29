@@ -97,12 +97,19 @@ pub struct Bass {
     last: usize,
     low: [f32; 2],
     mid: [f32; 2],
+    high: [f32; 2],
     voice: f32,
+    treble: f32,
 }
 impl Bass {
     /// How strong the tones were in which people sing, at the last [`Self::read`] that heard something.
     pub fn voice(&self) -> f32 {
         self.voice
+    }
+
+    /// The same for what is far above that: cymbals, hats and clicks.
+    pub fn treble(&self) -> f32 {
+        self.treble
     }
 
     /// `None` while no new samples have come.
@@ -118,8 +125,8 @@ impl Bass {
             return None;
         }
         let below = |hz: f32| 1. - (-std::f32::consts::TAU * hz / eq.sample_rate().max(8000) as f32).exp();
-        let (part, floor, ceiling) = (below(CUTOFF), below(300.), below(3000.));
-        let (mut power, mut voice) = (0., 0.);
+        let (part, floor, ceiling, bright) = (below(CUTOFF), below(300.), below(3000.), below(6500.));
+        let (mut power, mut voice, mut treble) = (0., 0., 0.);
         for i in 0..count {
             let bits = tap.ring[h.wrapping_sub(count).wrapping_add(i) % CAP].load(Ordering::Relaxed);
             let x = (f32::from_bits(bits as u32) + f32::from_bits((bits >> 32) as u32)) * 0.5;
@@ -128,10 +135,16 @@ impl Bass {
             self.mid[0] += (x - self.mid[0]) * ceiling;
             self.mid[1] += (self.mid[0] - self.mid[1]) * floor;
             voice += (self.mid[0] - self.mid[1]).powi(2);
+            // Taken away twice, so that singing leaves little.
+            self.high[0] += (x - self.high[0]) * bright;
+            let left = x - self.high[0];
+            self.high[1] += (left - self.high[1]) * bright;
+            treble += (left - self.high[1]).powi(2);
             self.low[1] += (self.low[0] - self.low[1]) * part;
             power += self.low[1] * self.low[1];
         }
         self.voice = (voice / count as f32).sqrt();
+        self.treble = (treble / count as f32).sqrt();
         Some((power / count as f32).sqrt())
     }
 }
@@ -150,9 +163,10 @@ mod tests {
             }
             let level = bass.read(&eq).unwrap();
             assert_eq!(bass.read(&eq), None);
-            level
+            (level, bass.treble())
         };
-        assert!(level(60.) > 0.2 && level(2000.) < 0.01);
+        assert!(level(60.).0 > 0.2 && level(2000.).0 < 0.01);
+        assert!(level(11000.).1 > 0.15 && level(1000.).1 < 0.02 && level(60.).1 < 0.001);
     }
     #[test]
     fn locates_antiphase_tone_and_sleeps_when_hidden() {
