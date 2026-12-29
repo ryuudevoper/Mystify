@@ -656,6 +656,36 @@ mod tests {
         assert_eq!(Layout::new(100., 40.).unwrap().part(20., 20.), Part::Toggle);
     }
     #[test]
+    #[ignore = "shows itself on the taskbar for a few seconds"]
+    fn it_comes_and_goes_on_the_real_taskbar() {
+        let bar = Bar::new();
+        let song = Song { title: "Mystify".into(), artist: "Teste do player".into(), playing: true, position_ms: 40, duration_ms: 100, ..Default::default() };
+        let wait = |seconds: f32, done: &dyn Fn() -> bool| {
+            let from = Instant::now();
+            while !done() && from.elapsed().as_secs_f32() < seconds {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            done()
+        };
+        bar.show(Some(song));
+        let window = || HWND(bar.0.window.load(Relaxed) as _);
+        let seen = || unsafe { !window().is_invalid() && IsWindowVisible(window()).as_bool() };
+        assert!(wait(6., &seen), "free {:?}, or is something on the whole screen?", *lock(&bar.0.place));
+        std::thread::sleep(Duration::from_millis(900));
+        let (mut mine, mut all) = (RECT::default(), RECT::default());
+        unsafe {
+            GetWindowRect(window(), &mut mine).unwrap();
+            GetWindowRect(taskbar().unwrap(), &mut all).unwrap();
+        }
+        println!("{mine:?} on {all:?}, free {:?}", *lock(&bar.0.place));
+        assert!(mine.top >= all.top && mine.bottom <= all.bottom && mine.left >= all.left);
+        bar.show(None);
+        assert!(wait(3., &|| !seen()));
+        let gone = window();
+        drop(bar);
+        assert!(wait(3., &|| unsafe { !IsWindow(Some(gone)).as_bool() }));
+    }
+    #[test]
     #[ignore = "writes pictures to LAB_OUT"]
     fn pictures() {
         let out = std::path::PathBuf::from(std::env::var_os("LAB_OUT").unwrap());
