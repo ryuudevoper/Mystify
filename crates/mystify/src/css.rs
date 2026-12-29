@@ -413,10 +413,18 @@ pub fn ensure_template(path: &Path) {
     }
 }
 
+fn is_css_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+}
+
 pub fn open_folder(path: &Path) {
     use std::process::Command;
 
-    ensure_template(path);
+    if is_css_file(path) {
+        ensure_template(path);
+    }
     let Some(parent) = path.parent() else { return };
     #[cfg(windows)]
     {
@@ -1830,5 +1838,13 @@ mod tests {
         let (_, _, v_light) = light_from_white.to_hsv();
         assert!(v_dark >= 0.69 && v_dark <= 0.97, "v_dark={v_dark}");
         assert!(v_light >= 0.31 && v_light <= 0.57, "v_light={v_light}");
+    }
+
+    #[test]
+    fn open_folder_only_seeds_css_templates() {
+        assert!(is_css_file(Path::new("custom.css")));
+        assert!(is_css_file(Path::new("theme.CSS")));
+        assert!(!is_css_file(Path::new("last-crash.log")));
+        assert!(!is_css_file(Path::new("folder")));
     }
 }

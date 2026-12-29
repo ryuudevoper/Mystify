@@ -764,12 +764,15 @@ impl App for Mystify {
             let a = d.player.snapshot();
             d.poll_remote_ab_minimized(&a);
             d.local = a.clone();
+            d.sync_upnp_playback();
             d.mix_tick();
+            let shown = d.minimized_state(&a);
+            d.share_away(&shown);
+            d.audio = d.apply_upnp_display(&shown);
+            #[cfg(target_os = "android")]
+            d.tell_media();
             if let Some(media) = &mut d.media {
-                d.v.media_error = media.sync(&a).is_err();
-            }
-            if d.v.connect_remote.is_empty() {
-                d.audio = a;
+                d.v.media_error = media.sync(&shown).is_err();
             }
             d.tick_listening();
             d.tick_output_profile();
@@ -786,7 +789,7 @@ impl App for Mystify {
             if d.extra.eco {
                 Some(Duration::from_micros(33333))
             } else {
-                d.extra.fps_limit.interval()
+                d.extra.frame_limit().interval()
             }
         })
     }
@@ -823,9 +826,16 @@ impl App for Mystify {
     }
     fn woken(&mut self, ctx: &mut Context) {
         self.pump_tray(ctx);
+        #[cfg(target_os = "android")]
+        if let Some(d) = self.desk.as_mut().filter(|_| android::like_pressed()) {
+            if let Some(song) = d.audio.now_playing.clone() {
+                d.like(ctx, &song)
+            }
+        }
         // A covered window gets no frames, and the next song still needs its transition.
         if let Some(d) = self.desk.as_mut() {
             d.local = d.player.snapshot();
+            d.sync_upnp_playback();
             d.mix_tick();
             d.extensions_step(Some(ctx))
         }

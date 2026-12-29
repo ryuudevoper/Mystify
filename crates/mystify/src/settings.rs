@@ -488,6 +488,25 @@ impl Desk {
                     ui,
                     tr("Auto picks the best quality available. Lossless prefers FLAC and falls back to 320 kbps; requires Spotify Premium."),
                 );
+                if phone::handheld() {
+                    let b = this.setting(ui, tr("On mobile data"));
+                    let now = this.extra.mobile_quality.unwrap_or(AudioQuality::High);
+                    let mut quality = now.index();
+                    let picked = ui.in_rect("mobile-quality", b, |ui| {
+                        ComboBox::new(&mut quality, &labels).width(b.width()).show(ui)
+                    });
+                    if picked {
+                        let chosen = AudioQuality::from_index(quality);
+                        this.extra.mobile_quality = Some(chosen);
+                        mystify_core::spclient::set_metered_quality(chosen);
+                        this.save();
+                    }
+                    setting_hint(ui, tr(now.detail()));
+                    if this.setting_switch(ui, tr("Keep playing when the app is closed"), !this.extra.stop_when_closed) {
+                        this.extra.stop_when_closed ^= true;
+                        this.save();
+                    }
+                }
                 // Always reserve the status row height so skipping songs never shifts the page layout.
                 let a = row(ui, 26.);
                 let format = &this.audio.format_label;
@@ -536,6 +555,16 @@ impl Desk {
                 }
                 if this.fold(ui, "equalizer", tr("Equalizer"), if this.extra.eq_enabled { tr("On") } else { tr("Off") }) {
                     this.fold_body(ui, |this, ui| this.equalizer(ui));
+                }
+                let pitch_st = this.extra.pitch_semitones_sanitized();
+                let pitch_status = if pitch_st.abs() >= 0.05 {
+                    let s = format!("{pitch_st:+.1}").replace('-', "−");
+                    format!("{} st", s.trim_end_matches(".0"))
+                } else {
+                    tr("Off").into()
+                };
+                if this.fold(ui, "pitch-shifter", tr("Pitch & Key Shifter"), &pitch_status) {
+                    this.fold_body(ui, |this, ui| this.pitch_shifter(ui));
                 }
             },
         );
@@ -749,7 +778,7 @@ impl Desk {
                     },
                 );
                 let b = this.setting(ui, tr("Frame rate limit"));
-                let mut limit = match this.extra.fps_limit {
+                let mut limit = match this.extra.frame_limit() {
                     FpsLimit::Fps60 => 0,
                     FpsLimit::Fps90 => 1,
                     FpsLimit::Adaptive => 2,
@@ -761,11 +790,11 @@ impl Desk {
                     })
                     .changed()
                 {
-                    this.extra.fps_limit = match limit {
+                    this.extra.fps_limit = Some(match limit {
                         0 => FpsLimit::Fps60,
                         1 => FpsLimit::Fps90,
                         _ => FpsLimit::Adaptive,
-                    };
+                    });
                     this.save();
                 }
                 setting_hint(ui, tr("Adaptive follows the display refresh rate."));
@@ -1128,7 +1157,7 @@ impl Desk {
                 }
                 if !phone::handheld() { ui.horizontal(|ui| {
                     if action(ui, tr("Open logs folder"), Icon::Folder, false) {
-                        crate::crash::open_logs_folder();
+                        this.v.open_logs_folder = true;
                     }
                 }); }
                 setting_hint(ui, tr("For bug reports: this build, your system, recent errors and any crash summary. No account, file or song names."));

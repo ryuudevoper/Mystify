@@ -1,6 +1,6 @@
 //! Local audio files: folder scanning, `spotify:local:` URI registry and
 //! conversion to playable [`Track`] values. Decoding itself lives in
-//! `mystify-audio::decode_file` (Symphonia: MP3/AAC/FLAC/Ogg/WAV).
+//! `mystify-audio::decode_file` (Symphonia: MP3/AAC/ALAC/FLAC/Ogg/WAV).
 
 use crate::catalog::{AlbumRef, ArtistRef, ImageSet, ImageSource, Track};
 use crate::error::SpotifyError;

@@ -78,9 +78,7 @@ pub enum Event {
     /// Spotify runs on the Cast device with this id, or it does not.
     CastStarted(String, Result<(), cast::Problem>),
     UpnpDevices(Vec<cast::upnp::soap::UpnpDevice>),
-    UpnpUpdate(upnp_cast::UpnpSnapshot),
-    UpnpError(String, String),
-    UpnpStopped(String),
+    UpnpStopped(u64, Option<String>),
     PictureShared(listening::picture::Shared),
     /// Songs played before a restart, the latest first.
     Earlier(Vec<Track>),
@@ -340,6 +338,15 @@ impl Jobs {
             j.send(Event::SearchMore(r, group, offset, data));
         });
     }
+    pub(crate) async fn cached_page(&self, r: &Route) -> Option<Page> {
+        let user = self.user.clone();
+        let route = r.clone();
+        tokio::task::spawn_blocking(move || page_cache::load(&user, &route))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(crate) async fn fetch(&self, r: &Route) -> Result<Page, SpotifyError> {
         #[cfg(feature = "lab")]
         if let Some(page) = lab::fixture::page(r).await {
@@ -696,13 +703,16 @@ impl Jobs {
     }
     pub fn start_upnp_session(
         &self,
+        session_id: u64,
         device: cast::upnp::soap::UpnpDevice,
-        cache: mystify_core::AudioCache,
         rx: tokio::sync::mpsc::UnboundedReceiver<upnp_cast::UpnpCmd>,
+        updates: mpsc::Sender<upnp_cast::UpnpSnapshot>,
     ) {
         let j = self.clone();
         tokio::spawn(async move {
-            upnp_cast::run_upnp_worker(j, device, cache, rx).await;
+            let result = upnp_cast::run_upnp_worker(&j, &device, rx, updates).await;
+            let error = result.err().map(|e| format!("{}: {e}", device.name));
+            j.send(Event::UpnpStopped(session_id, error));
         });
     }
     pub fn start_cast(&self, speaker: cast::Speaker) {
@@ -794,7 +804,38 @@ impl Jobs {
     pub fn radio(&self, label: String, context: String, seed: String, request: u64) {
         let j = self.clone();
         tokio::spawn(async move {
-            let result = j.similar(&context, seed).await.map_err(|_| tr("Couldn't start radio. Try again."));
+            let result = async {
+                let mut tracks = j.similar(&context, seed.clone()).await?;
+                if context.starts_with("spotify:track:") {
+                    let seed_uri = if seed.is_empty() {
+                        context.as_str()
+                    } else {
+                        seed.as_str()
+                    };
+                    if let Some(pos) = tracks.iter().position(|t| t.uri == seed_uri) {
+                        if pos > 0 {
+                            let first = tracks.remove(pos);
+                            tracks.insert(0, first);
+                        }
+                    } else if let Some(first) = j.tracks_of(&[seed_uri.to_owned()]).await.into_iter().next() {
+                        tracks.insert(0, first);
+                    }
+                    // Keep only the leading copy of the seed track.
+                    let mut seen_seed = false;
+                    tracks.retain(|t| {
+                        if t.uri == seed_uri {
+                            let keep = !seen_seed;
+                            seen_seed = true;
+                            keep
+                        } else {
+                            true
+                        }
+                    });
+                }
+                Ok::<_, SpotifyError>(tracks)
+            }
+            .await
+            .map_err(|_| tr("Couldn't start radio. Try again."));
             j.send(Event::Radio(label, context, request, result));
         });
     }

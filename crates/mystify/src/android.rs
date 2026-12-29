@@ -8,7 +8,7 @@ use rust_glass::{
 };
 use mystify_player::{Player, PlayerCommand, PlayerState};
 use serde_json::{json, Value};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{atomic::Ordering::Relaxed, mpsc, Mutex, OnceLock};
 
 static OUT: Mutex<Option<mpsc::Sender<String>>> = Mutex::new(None);
 static NEXT: OnceLock<Mutex<mpsc::Receiver<String>>> = OnceLock::new();
@@ -59,6 +59,10 @@ pub fn leave() {
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
+    if ALONE.load(Relaxed) {
+        // Only the music is left here. The activity starts the app anew.
+        return;
+    }
     // Everything that is kept lies in the folder of the app, which others cannot read.
     if let Some(dir) = app.internal_data_path() {
         std::env::set_var("HOME", &dir);
@@ -91,6 +95,93 @@ fn android_main(app: AndroidApp) {
     main()
 }
 
+/// The music goes on without an interface.
+static ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SLEEP: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Paused for this long, nothing is left to go on for.
+const LEFT_PAUSED: Duration = Duration::from_secs(10 * 60);
+/// What plays, for the app that takes over from this one.
+const HANDOFF: &str = "handoff.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Handoff {
+    at: u64,
+    label: String,
+    uri: String,
+    tracks: Vec<Track>,
+    position_ms: u64,
+}
+
+/// Remembers when to stop, should the interface be gone by then.
+pub fn sleep_at(at: Option<std::time::Instant>) {
+    *SLEEP.lock().unwrap() = at
+}
+
+/// Keeps the notification right while there is no interface that does.
+fn go_on() {
+    let Some(player) = PLAYER.lock().unwrap().clone() else { return };
+    if ALONE.swap(true, Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut media = Media { direction: Default::default(), shown: None, liked: false, stops: false };
+        let mut played = std::time::Instant::now();
+        while played.elapsed() < LEFT_PAUSED {
+            let a = player.snapshot();
+            if a.is_playing() || a.audio_loading {
+                played = std::time::Instant::now()
+            }
+            if SLEEP.lock().unwrap().take_if(|at| *at <= std::time::Instant::now()).is_some() {
+                player.send(PlayerCommand::SetPaused(true))
+            }
+            let _ = media.sync(&a);
+            std::thread::sleep(Duration::from_millis(500))
+        }
+        ask(json!({ "quit": true }))
+    });
+}
+
+/// Writes down what plays, before the app starts anew.
+fn hand_over() -> Option<()> {
+    let player = PLAYER.lock().unwrap().clone()?;
+    let a = player.snapshot();
+    let playing = a.is_playing() || a.audio_loading;
+    player.send(PlayerCommand::SetPaused(true));
+    let song = a.now_playing.clone().filter(|t| playing && t.narration.is_none())?;
+    let next = a.upcoming.iter().map(|u| u.track.clone()).filter(|t| t.narration.is_none()).take(300);
+    let handoff = Handoff { at: session::now_ms(), label: a.context_label.clone(), uri: a.context_uri.clone(), tracks: std::iter::once(song).chain(next).collect(), position_ms: a.position_ms };
+    std::fs::write(mystify_core::user_data::data_dir().join(HANDOFF), serde_json::to_vec(&handoff).ok()?).ok()
+}
+
+/// What played when this app was started in place of one without an interface.
+pub fn taken_over() -> Option<PlayerCommand> {
+    let file = mystify_core::user_data::data_dir().join(HANDOFF);
+    let handoff: Handoff = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+    let _ = std::fs::remove_file(file);
+    (session::now_ms().saturating_sub(handoff.at) < 60_000).then_some(PlayerCommand::Transfer {
+        label: handoff.label,
+        uri: handoff.uri,
+        tracks: handoff.tracks,
+        index: 0,
+        position_ms: handoff.position_ms,
+        paused: false,
+    })
+}
+
+/// Sends it to the device that plays.
+fn control(cmd: PlayerCommand) -> Option<()> {
+    if !connect::control_away(&cmd) {
+        PLAYER.lock().unwrap().as_ref()?.send(cmd)
+    }
+    Some(())
+}
+
+/// Whether the heart in the notification was pressed since the last call.
+pub fn like_pressed() -> bool {
+    LIKED.swap(false, Relaxed)
+}
+static LIKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What the activity says.
 fn told(message: &Value) -> Option<()> {
     let send = rust_glass::android::send;
@@ -115,17 +206,31 @@ fn told(message: &Value) -> Option<()> {
             "right" => Key::Right,
             _ => return None,
         })),
-        "control" => {
-            let player = PLAYER.lock().unwrap();
-            player.as_ref()?.send(match value.as_str()? {
-                "play" => PlayerCommand::SetPaused(false),
-                "pause" => PlayerCommand::SetPaused(true),
-                "next" => PlayerCommand::Next,
-                "previous" => PlayerCommand::Previous,
-                _ => return None,
-            })
+        "control" => match value.as_str()? {
+            "play" => control(PlayerCommand::SetPaused(false))?,
+            "pause" => control(PlayerCommand::SetPaused(true))?,
+            "next" => control(PlayerCommand::Next)?,
+            "previous" => control(PlayerCommand::Previous)?,
+            "like" => {
+                LIKED.store(true, Relaxed);
+                tray::wake()
+            }
+            // Something else on this phone wants to be heard. That is no reason to stop another device.
+            "hush" if connect::away_plays().is_none() => control(PlayerCommand::SetPaused(true))?,
+            _ => return None,
+        },
+        "seek" => control(PlayerCommand::SeekMs(value.as_u64()?))?,
+        // The keys on the side of the phone, while another device plays.
+        "volume" => control(PlayerCommand::SetVolume(value.as_u64()? as f32 / 100.))?,
+        "network" => mystify_core::spclient::set_metered(value.as_str()? == "metered"),
+        "end" => {
+            let goes_on = value.as_bool()?;
+            if goes_on {
+                go_on()
+            }
+            rust_glass::android::end(goes_on)
         }
-        "seek" => PLAYER.lock().unwrap().as_ref()?.send(PlayerCommand::SeekMs(value.as_u64()?)),
+        "hand_over" => hand_over()?,
         "music" => drop(MUSIC.lock().unwrap().take()?.send(value.as_bool()?)),
         "install_failed" => {
             *REFUSED.lock().unwrap() = Some(value.as_str()?.into());
@@ -140,6 +245,9 @@ fn told(message: &Value) -> Option<()> {
 pub struct Media {
     pub direction: Arc<std::sync::atomic::AtomicI8>,
     shown: Option<Shown>,
+    /// Whether the song is in the Liked Songs, and whether closing the app ends the music.
+    pub liked: bool,
+    pub stops: bool,
 }
 
 #[derive(PartialEq)]
@@ -148,21 +256,29 @@ struct Shown {
     playing: bool,
     /// When the song would have begun, had it played without a pause.
     began: i64,
+    liked: bool,
+    stops: bool,
+    /// The volume of the other device that plays, in percent.
+    away: Option<u32>,
 }
 
 impl Media {
     pub fn start(_: &Window, player: &Player) -> Option<Self> {
         *PLAYER.lock().unwrap() = Some(player.clone());
-        Some(Self { direction: Default::default(), shown: None })
+        Some(Self { direction: Default::default(), shown: None, liked: false, stops: false })
     }
 
     pub fn sync(&mut self, a: &PlayerState) -> Result<(), ()> {
         let Some(song) = &a.now_playing else { return Ok(()) };
         let playing = a.is_playing() || a.audio_loading;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        let next = Shown { song: song.uri.clone(), playing, began: if playing { now - a.position_ms as i64 } else { a.position_ms as i64 } };
+        let next = Shown { song: song.uri.clone(), playing, began: if playing { now - a.position_ms as i64 } else { a.position_ms as i64 },
+            liked: self.liked,
+            stops: self.stops,
+            away: connect::away_plays().map(|_| (a.volume * 100.).round() as u32),
+        };
         // Android counts on by itself, so only a jump is news.
-        if self.shown.as_ref().is_some_and(|s| s.song == next.song && s.playing == next.playing && (s.began - next.began).abs() < 1500) {
+        if self.shown.as_ref().is_some_and(|s| s.song == next.song && s.playing == next.playing && s.liked == next.liked && s.stops == next.stops && s.away == next.away && (s.began - next.began).abs() < 1500) {
             return Ok(());
         }
         let art = song.art.sources.iter().max_by_key(|s| s.width.unwrap_or(0)).map_or("", |s| s.url.as_str());
@@ -174,6 +290,10 @@ impl Media {
             "duration": a.duration_ms,
             "position": a.position_ms,
             "playing": playing,
+            "liked": self.liked,
+            "stops": self.stops,
+            "away": next.away,
+            "like": tr(if self.liked { "Remove from Liked Songs" } else { "Add to Liked Songs" }),
         }}));
         self.shown = Some(next);
         Ok(())

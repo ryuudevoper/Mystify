@@ -125,11 +125,16 @@ impl Desktop {
             max: vec2(uv(all.max.x, left, x, w), uv(all.max.y, top, y, h)),
         };
         let s = ctx.screen;
-        let dim = want.dim.min(MAX_DIM) as f32 / 100.;
-        // White pages get a second veil, unless the listener wants it clear.
-        let light = ctx.animate(Id::new("desktop-light"), live.light, Tuning::SMOOTH);
-        let veil = (1. - most / (light * (1. - dim)).max(1.)).clamp(0., 1.) * (want.dim as f32 / DIM as f32).min(1.);
-        let dim = 1. - (1. - dim) * (1. - veil);
+        let base_dim = want.dim.min(MAX_DIM) as f32 / 100.;
+        let target_dim = desktop_effective_dim(live.light, want.dim, most);
+        // Only animate desktop dimming while focused; unfocused desktop motion must not spin 60 fps redraws.
+        let dim = if ctx.input.focused && !ctx.theme.reduce_motion {
+            ctx.animate(Id::new("desktop-dim"), target_dim, Tuning::SMOOTH)
+        } else {
+            ctx.set(Id::new("desktop-dim"), rust_glass::animation::Spring::new(target_dim));
+            target_dim
+        };
+        let _ = base_dim;
         let mut p = ctx.background();
         p.image(all, 0., image, uv, WHITE);
         if sheet {
@@ -153,6 +158,15 @@ impl Desktop {
     }
 }
 
+/// Effective desktop dim opacity after clamping bright windows behind text.
+#[cfg(any(windows, test))]
+fn desktop_effective_dim(light: f32, want_dim: u8, most: f32) -> f32 {
+    let base = want_dim.min(MAX_DIM) as f32 / 100.;
+    let veil = (1. - most / (light * (1. - base)).max(1.)).clamp(0., 1.)
+        * (want_dim as f32 / DIM as f32).min(1.);
+    1. - (1. - base) * (1. - veil)
+}
+
 /// The brightness that a sixth of a BGRA picture is above, from every 61st pixel.
 #[cfg(any(windows, test))]
 fn brightness(pixels: &[u8]) -> f32 {
@@ -166,15 +180,27 @@ fn brightness(pixels: &[u8]) -> f32 {
     (0..256).rev().find(|n| { above += count[*n]; above * 6 > all }).unwrap_or(0) as f32
 }
 
-impl Desk {
+impl Extras {
     /// Least time between two pictures of the desktop.
-    fn desktop_pause(&self) -> Duration {
-        let usual = Duration::from_micros(if self.extra.eco { 33_333 } else { 16_666 });
-        self.extra.fps_limit.interval().unwrap_or(usual).max(usual)
+    fn desktop_pause(&self, focused: bool) -> Duration {
+        if !focused {
+            return Duration::from_millis(500);
+        }
+        // A new desktop texture invalidates the whole window, independent of UI refresh.
+        if self.eco {
+            Duration::from_millis(100)
+        } else if self.lighter_animations() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_micros(33_333)
+        }
     }
+}
+
+impl Desk {
     /// Paints the desktop as the background if that is wanted and possible.
     pub fn desktop_background(&mut self, ctx: &mut Context, sheet: bool) -> bool {
-        let pause = self.desktop_pause();
+        let pause = self.extra.desktop_pause(ctx.input.focused);
         if !self.desktop.sync(ctx, self.extra.desktop, pause) {
             self.extra.desktop.on = false;
             self.save();
@@ -238,6 +264,34 @@ mod tests {
         let part = |white: usize| [vec![255; white], vec![20; 400_000 - white]].concat();
         assert_eq!(brightness(&part(80_000)), 255.);
         assert_eq!(brightness(&part(8_000)), 20.);
+    }
+
+    #[test]
+    fn preset_timing_and_energy_saver_override() {
+        let mut prefs = Extras::default();
+        for (graphics, eco, lighter, micros, limit) in [
+            (Graphics::Maximum, false, false, 33_333, FpsLimit::Adaptive),
+            (Graphics::Medium, false, true, 50_000, FpsLimit::Fps60),
+            (Graphics::Off, false, false, 33_333, FpsLimit::Fps60),
+            (Graphics::Maximum, true, true, 100_000, FpsLimit::Adaptive),
+            (Graphics::Medium, true, true, 100_000, FpsLimit::Fps60),
+        ] {
+            prefs.graphics = graphics;
+            prefs.eco = eco;
+            assert_eq!(prefs.lighter_animations(), lighter);
+            assert_eq!(prefs.frame_limit(), limit);
+            assert_eq!(prefs.desktop_pause(true), Duration::from_micros(micros));
+            assert_eq!(prefs.desktop_pause(false), Duration::from_millis(500));
+        }
+    }
+
+    #[test]
+    fn desktop_dim_stays_flat_on_dark_desktop_brightness_changes() {
+        let a = desktop_effective_dim(20., DIM, 54.);
+        let b = desktop_effective_dim(95., DIM, 54.);
+        assert_eq!(a, 0.5);
+        assert_eq!(b, 0.5);
+        assert!(desktop_effective_dim(240., DIM, 54.) > 0.7);
     }
 
     #[test]

@@ -332,9 +332,6 @@ impl Desk {
         if t <= 0.001 {
             return;
         }
-        if t < 1. {
-            ctx.request_repaint();
-        }
         let t = t * t * (3. - 2. * t);
         let height = 58.;
         let bar = Rect { min: vec2(main.left(), main.top()), max: vec2(main.right(), main.top() + height) };

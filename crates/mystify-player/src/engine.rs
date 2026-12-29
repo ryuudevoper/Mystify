@@ -32,6 +32,7 @@ pub(crate) struct Engine {
     pub(crate) sessions: listening::Sessions,
     pub(crate) pause_on_disconnect: bool,
     pub(crate) reopening_output: bool,
+    casting: bool,
     pub(crate) sleep_gain: f32,
     pub(crate) sleep_at_end: bool,
     pub(crate) output: Option<String>,
@@ -82,6 +83,7 @@ impl Engine {
             sessions: Default::default(),
             pause_on_disconnect: false,
             reopening_output: false,
+            casting: false,
             sleep_gain: 1.,
             sleep_at_end: false,
             shared,
@@ -285,7 +287,7 @@ impl Engine {
         self.publish();
     }
 
-    /// Manual Next at the end of a context: fetch/attach autoplay and start it.
+    /// Fetch a continuation for a manual skip or a receiver that finished its queue.
     pub(crate) fn next_from_autoplay(&mut self) -> bool {
         if !self.can_autoplay() || self.autoplay_seed().is_none() {
             self.empty_next();
@@ -749,6 +751,10 @@ impl Engine {
                 self.fail("This song is not available.".into());
                 return;
             }
+            if self.casting {
+                self.select_for_cast(track);
+                return;
+            }
             track = self.begin_track(track);
             self.release_load(Some(&track.uri));
             if let Some(clip) = &track.narration {
@@ -958,7 +964,7 @@ impl Engine {
         self.end_blend();
     }
 
-    pub(crate) fn begin_track(&mut self, track: Track) -> Track {
+    fn reset_track(&mut self, track: &Track) {
         let reopening = std::mem::take(&mut self.reopening_output)
             && self.state.now_playing.as_ref().is_some_and(|t| t.uri == track.uri);
         if !reopening {
@@ -976,14 +982,59 @@ impl Engine {
         self.state.playing = false;
         self.state.paused = false;
         self.state.position_ms = self.pending_seek.unwrap_or_default().min(track.duration_ms);
-        self.state.duration_ms = self.display_duration(&track, track.duration_ms);
+        self.state.duration_ms = self.display_duration(track, track.duration_ms);
         self.state.error = None;
         self.state.format_label.clear();
         self.state.stream_format = None;
         self.state.sample_rate = 0;
         self.stop_requested = false;
+    }
+
+    pub(crate) fn begin_track(&mut self, track: Track) -> Track {
+        self.reset_track(&track);
         self.publish();
         track
+    }
+
+    /// Select the next item without opening the laptop speakers. The cast worker
+    /// owns decoding and playback. Returning to the PC resumes this parked item.
+    fn select_for_cast(&mut self, track: Track) {
+        self.release_load(None);
+        self.pending_seek = None;
+        self.reopening_output = false;
+        self.reset_track(&track);
+        self.state.from_context = self.queue.started(&track, self.sessions.once.is_some());
+        self.sync_queue_state();
+        self.park_paused(0);
+    }
+
+    fn cast_finished(&mut self, generation: u64) -> bool {
+        // A manual skip may have reached the engine before the last TV poll.
+        if !self.casting || generation != self.state.playback_generation || self.pending.is_some()
+            || self.stop_requested || self.state.now_playing.is_none()
+        {
+            return false;
+        }
+        self.state.finished_serial = self.state.finished_serial.wrapping_add(1);
+        if self.finish_once() {
+            self.sleep_at_end = false;
+            return true;
+        }
+        if self.queue.auto_advance && !self.sleep_at_end {
+            let repeat = self.queue.repeat == RepeatMode::Track && self.state.now_playing.as_ref()
+                .is_some_and(|t| !self.queue.listening.is_snoozed(&t.uri));
+            let next = if repeat { self.state.now_playing.clone() } else { self.queue.next_track(true) };
+            if let Some(track) = next {
+                self.select_for_cast(track);
+                return true;
+            }
+            if self.can_autoplay() && self.autoplay_seed().is_some() {
+                return self.next_from_autoplay();
+            }
+        }
+        self.sleep_at_end = false;
+        self.park_paused(self.state.duration_ms);
+        true
     }
 
     /// Drains commands while a track is loading. Returns `true` if the current
@@ -1269,6 +1320,15 @@ impl Engine {
                 self.pending_seek = None;
                 return true;
             }
+            PlayerCommand::SetCastOutput(on) => {
+                self.casting = on;
+                if on && self.pending.is_none() && self.state.now_playing.is_some() {
+                    self.release_load(None);
+                    self.park_paused(self.state.position_ms);
+                    return true;
+                }
+            }
+            PlayerCommand::CastFinished { generation } => return self.cast_finished(generation),
             PlayerCommand::Next => {
                 self.state.skip_serial = self.state.skip_serial.wrapping_add(1);
                 self.state.skipped_generation = self.state.playback_generation;

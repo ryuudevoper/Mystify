@@ -41,9 +41,79 @@ pub static HANDHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// The part of the screen that is only ours.
 pub fn safe(ctx: &Context) -> Rect {
+    ctx.safe_area()
+}
+
+/// Tells the toolkit what the system covers. Call it before anything of a frame is laid out.
+pub fn cover_edges(ctx: &mut Context) {
     let px = |n: usize| INSETS[n].load(Ordering::Relaxed) as f32 / ctx.pixels_per_point.max(0.1);
-    let s = ctx.screen;
-    Rect { min: s.min + vec2(0., px(0)), max: s.max - vec2(0., px(1)) }
+    ctx.insets = [px(0), px(1)]
+}
+
+/// Where a menu of this size goes: at the bottom, as wide as the screen and in reach of the
+/// thumb. Dialogs go to the middle of what the keyboard leaves free.
+pub fn sheet(ctx: &Context, size: Vec2, dialog: bool) -> Rect {
+    let mut s = safe(ctx).shrink(8.);
+    if dialog {
+        s.max.y = s.max.y.min(ctx.screen.bottom() - keyboard(ctx) - 8.);
+        return Rect::from_center_size(s.center(), vec2(size.x.min(s.width()), size.y.min(s.height())));
+    }
+    let h = size.y.min(s.height() - 72.);
+    rect(s.left(), s.bottom() - h, s.width(), h)
+}
+
+/// How a finger moved something that can be thrown aside.
+#[derive(Default)]
+struct Throw {
+    /// How far it is drawn from its place.
+    by: f32,
+    /// 1 to the next, -1 to the one before.
+    step: i8,
+    /// 1 if it went up instead, -1 if down.
+    rise: i8,
+    tapped: bool,
+}
+
+/// Follows a finger that goes sideways over `a`, and says what it did once it lifts.
+fn throw(ui: &mut Ui, name: &str, a: Rect, label: &str) -> Throw {
+    let id = ui.make_id(name);
+    let r = ui.ctx.interact(id, a, ui.clip, ui.layer, Sense::Drag);
+    let layer = ui.layer;
+    if let Some(n) = ui.ctx.access_node(id, rust_glass::accessibility::Role::Button, a, layer) {
+        n.label(label);
+    }
+    let (mut moved, mut by): (Vec2, f32) = ui.ctx.get(id.with("throw"));
+    if r.pressed {
+        moved = Vec2::ZERO
+    }
+    let mut out = Throw::default();
+    if r.held {
+        moved += r.delta;
+        by = if moved.x.abs() > moved.y.abs() && moved.x.abs() > 8. { moved.x } else { 0. };
+    }
+    if r.released {
+        let far = (a.width() * 0.22).min(90.);
+        if by.abs() > far {
+            out.step = if by < 0. { 1 } else { -1 }
+        } else if moved.y.abs() > 48. && moved.y.abs() > moved.x.abs() {
+            out.rise = if moved.y < 0. { 1 } else { -1 }
+        } else {
+            out.tapped = moved.length() < 8.
+        }
+        moved = Vec2::ZERO
+    }
+    // A screen reader presses without a finger.
+    out.tapped |= r.clicked && !r.released;
+    if !r.held && by != 0. {
+        by *= (-ui.ctx.dt * 16.).exp();
+        if by.abs() < 0.5 || ui.ctx.theme.reduce_motion {
+            by = 0.
+        }
+        ui.ctx.request_repaint()
+    }
+    out.by = by;
+    ui.ctx.set(id.with("throw"), (moved, by));
+    out
 }
 
 /// Draws something that stays above the page, whichever of the two was pressed last.
@@ -194,13 +264,14 @@ impl Desk {
     fn phone_bar(&mut self, ui: &mut Ui, a: Rect) {
         let song = self.audio.now_playing.clone();
         let color = self.cover_color(song.as_ref().map(|t| (&t.art, t.color)));
-        let (r, _) = hit(ui, "expand", a, tr("Expand player"));
+        let r = throw(ui, "expand", a, tr("Expand player"));
         {
             let mut p = ui.painter();
             p.shadow(a, 8., 14., Color::black(0.5));
             p.fill(a, 8., color.lerp(Color::BLACK, 0.42))
         }
-        self.now_cover(ui, sub(a, 8., 8., 40., 40.));
+        let clip = std::mem::replace(&mut ui.clip, a.shrink2(vec2(4., 0.)));
+        self.now_cover(ui, sub(a, 8. + r.by, 8., 40., 40.));
         let play = sub(a, a.width() - 46., 9., 38., 38.);
         let heart = sub(a, a.width() - 86., 9., 38., 38.);
         let (name, by) = match &song {
@@ -208,8 +279,15 @@ impl Desk {
             None => (tr("Nothing playing").to_owned(), tr("Press play for Liked Songs").to_owned()),
         };
         let line = heart.left() - a.left() - 64.;
-        text(ui, sub(a, 58., 9., line, 20.), &name, 13.5, Weight::Semibold, WHITE);
-        text(ui, sub(a, 58., 28., line, 18.), i18n::label(&by), 12., Weight::Regular, Color::white(0.7));
+        text(ui, sub(a, 58. + r.by, 9., line, 20.), &name, 13.5, Weight::Semibold, WHITE);
+        if let Some(device) = self.away_name() {
+            // Presses go there, so it has to be seen.
+            ui.painter().icon(vec2(a.left() + 65. + r.by, a.top() + 37.), 13., Icon::Devices, accent_color());
+            text(ui, sub(a, 76. + r.by, 28., line - 18., 18.), &device, 12., Weight::Semibold, accent_color())
+        } else {
+            text(ui, sub(a, 58. + r.by, 28., line, 18.), i18n::label(&by), 12., Weight::Regular, Color::white(0.7))
+        }
+        ui.clip = clip;
         if let Some(t) = song.as_ref().filter(|t| t.narration.is_none()) {
             self.heart(ui, "phone-like", heart, t, 1.)
         }
@@ -217,13 +295,21 @@ impl Desk {
         ui.painter().icon(play.center(), 24., if self.audio.is_playing() { Icon::Pause } else { Icon::Play }, WHITE);
         if pr.clicked() {
             self.toggle()
-        } else if r.clicked() && song.is_some() && !self.v.expanded {
+        } else if r.step != 0 && song.is_some() {
+            self.skip(r.step)
+        } else if (r.tapped || r.rise > 0) && song.is_some() && !self.v.expanded {
             self.expand_player()
         }
         let part = self.audio.position_ms as f32 / self.audio.duration_ms.max(1) as f32;
         let track = rect(a.left() + 8., a.bottom() - 2., a.width() - 16., 2.);
         ui.painter().fill(track, 1., Color::white(0.22));
         ui.painter().fill(Rect { max: vec2(track.left() + track.width() * part.clamp(0., 1.), track.max.y), ..track }, 1., WHITE);
+    }
+
+    /// The other device that plays what is shown here.
+    fn away_name(&self) -> Option<String> {
+        let id = self.remote_target()?;
+        Some(self.v.connect.cluster.as_ref()?.device(id)?.name.clone())
     }
 
     fn phone_tabs(&mut self, ui: &mut Ui, a: Rect) {
@@ -309,12 +395,21 @@ impl Desk {
             let line = rect(a.left(), mid - 82., a.width(), 40.);
             let names = rect(a.left(), line.top() - 58., a.width(), 50.);
             let room = Rect { min: vec2(a.left(), a.top() + 60.), max: vec2(a.right(), names.top() - 20.) };
+            // The lyrics scroll there, and nothing else is in the way.
+            let aside = if words { Throw::default() } else { throw(ui, "stage-throw", room, tr("Cover")) };
+            if aside.step != 0 && song.is_some() {
+                self.skip(aside.step)
+            } else if aside.rise < 0 {
+                self.v.expanded = false;
+                self.v.stage.eq_open = false
+            }
+            let names = names.translate(vec2(aside.by, 0.));
             match &song {
                 Some(t) if words => self.verse(ui, room, t, self.audio.position_ms, true),
                 _ if film => (),
                 _ => {
                     let z = room.width().min(room.height());
-                    let art = Rect::from_center_size(room.center(), Vec2::splat(z));
+                    let art = Rect::from_center_size(room.center() + vec2(aside.by, 0.), Vec2::splat(z));
                     ui.painter().shadow(art, 8., 28., Color::black(0.45));
                     self.now_cover(ui, art)
                 }
@@ -342,7 +437,11 @@ impl Desk {
             let n = 4.;
             let step = (tools.width() - 40.) / (n - 1.);
             let at = |i: f32| rect(tools.left() - 8. + i * (step + 16. / (n - 1.)), tools.top(), 40., 40.);
-            if icon(ui, "stage-devices", at(0.), Icon::Devices, tr("Devices"), self.v.pane == Pane::Connect) {
+            let away = self.away_name();
+            if let Some(name) = &away {
+                center(ui, sub(tools, 0., 34., tools.width(), 18.), &tf("Playing on {device}", &[("device", name)]), 11.5, Weight::Semibold, accent_color())
+            }
+            if icon(ui, "stage-devices", at(0.), Icon::Devices, tr("Devices"), away.is_some() || self.v.pane == Pane::Connect) {
                 self.flip(Pane::Connect)
             }
             self.v.stage.eq_btn = at(1.);

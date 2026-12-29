@@ -60,11 +60,16 @@ pub(super) fn device_name() -> &'static str {
     })
 }
 
+/// What this device is called where the devices are listed. To be translated.
+pub fn this_device() -> &'static str {
+    if phone::handheld() { "This phone" } else { "This computer" }
+}
+
 fn device(id: &str, volume: f32) -> DeviceInfo {
     DeviceInfo {
         name: device_name().into(),
         device_id: id.into(),
-        device_type: DeviceType::COMPUTER.into(),
+        device_type: if cfg!(target_os = "android") { DeviceType::SMARTPHONE } else { DeviceType::COMPUTER }.into(),
         device_software_version: mystify_core::client::SPOTIFY_DESKTOP_VERSION.into(),
         spirc_version: "3.2.6".into(),
         volume: (volume.clamp(0., 1.) * 65535.).round() as u32,
@@ -72,7 +77,7 @@ fn device(id: &str, volume: f32) -> DeviceInfo {
         is_private_session: false,
         client_id: "65b708073fc0480ea92a077233ca87bd".into(),
         brand: "spotify".into(),
-        model: "PC desktop".into(),
+        model: if cfg!(target_os = "android") { "Android" } else { "PC desktop" }.into(),
         license: "premium".into(),
         capabilities: MessageField::some(Capabilities {
             can_be_player: true,
@@ -185,7 +190,7 @@ impl DeviceView {
     }
     pub fn subtitle(&self) -> String {
         if self.is_self {
-            return tr("This computer").into();
+            return tr(this_device()).into();
         }
         if self.is_offline {
             return tr("Offline").into();
@@ -290,6 +295,18 @@ pub struct ConnectState {
     pub revision: u64,
     pub error_seq: u64,
     pub error: Option<String>,
+    /// When the connection broke off, or was tried anew after a long time.
+    pub lost: Option<Instant>,
+}
+
+/// A connection that broke off comes back within this time, and what was asked for then still goes out.
+const COMES_BACK: Duration = Duration::from_secs(20);
+
+impl ConnectState {
+    /// Whether other devices can be controlled, now or in a moment.
+    pub fn reachable(&self) -> bool {
+        self.connected || self.lost.is_some_and(|at| at.elapsed() < COMES_BACK)
+    }
 }
 
 fn remote_track(t: &ProvidedTrack) -> RemoteTrackView {
@@ -609,7 +626,19 @@ impl Client {
         Cluster::parse_from_bytes(&data).map_err(|_| "Invalid cluster")
     }
 
-    async fn json_request(
+    /// Tries once more what surely had no effect: the session had to be renewed, or nothing was
+    /// sent. With `again`, also what does no harm when it happens twice.
+    async fn json_request(&self, method: reqwest::Method, path: &str, body: &Value, again: bool) -> Result<Vec<u8>> {
+        match self.json_once(method.clone(), path, body).await {
+            Err("Refreshing session" | "Not sent") => (),
+            Err("Connect unavailable") if again => (),
+            r => return r,
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.json_once(method, path, body).await.map_err(|e| if e == "Not sent" { "Connect unavailable" } else { e })
+    }
+
+    async fn json_once(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -627,7 +656,9 @@ impl Client {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                if e.is_connect() {
+                    "Not sent"
+                } else if e.is_timeout() {
                     "Connect request timed out"
                 } else {
                     "Connect unavailable"
@@ -678,6 +709,7 @@ impl Client {
             reqwest::Method::POST,
             &format!("player/command/from/{}/to/{}", self.id, target),
             &body,
+            !matches!(cmd["endpoint"].as_str(), Some("skip_next" | "skip_prev" | "add_to_queue" | "play_as_next_in_queue")),
         )
         .await
         .map(|_| ())
@@ -694,6 +726,7 @@ impl Client {
             reqwest::Method::POST,
             &format!("connect/transfer/from/{}/to/{}", from, to),
             &body,
+            true,
         )
         .await
         .map(|_| ())
@@ -708,6 +741,7 @@ impl Client {
             reqwest::Method::PUT,
             &format!("connect/volume/from/{}/to/{}", self.id, target),
             &body,
+            true,
         )
         .await
         .map(|_| ())
@@ -758,6 +792,7 @@ pub struct Receiver {
     commands: tokio::sync::mpsc::UnboundedSender<Request>,
     state: watch::Receiver<ConnectState>,
     seen: bool,
+    session: AuthSession,
 }
 
 fn set_status(tx: &watch::Sender<ConnectState>, status: &str) {
@@ -812,6 +847,14 @@ fn optimistic_command(tx: &watch::Sender<ConnectState>, target: &str, cmd: &Valu
                 let paused = endpoint == "pause";
                 p.is_paused = paused;
                 p.is_playing = !paused;
+            }
+            "play" => {
+                if let Some(uri) = cmd["options"]["skip_to"]["track_uri"].as_str() {
+                    p.track = RemoteTrackView { uri: uri.into(), ..Default::default() };
+                    p.position_ms = cmd["options"]["seek_to"].as_i64().unwrap_or(0);
+                    (p.duration_ms, p.timestamp_ms) = (0, now as i64);
+                    (p.is_playing, p.is_paused, p.is_buffering) = (true, false, true);
+                }
             }
             "seek_to" => {
                 if let Some(ms) = cmd["value"].as_u64().or_else(|| cmd["position"].as_u64()) {
@@ -869,6 +912,7 @@ impl Receiver {
         };
         let (tx, state) = watch::channel(initial);
         let (commands, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
+        let account = session.clone();
         tokio::spawn(async move {
             loop {
                 if !*flag.borrow() {
@@ -884,6 +928,8 @@ impl Receiver {
                     continue;
                 }
                 let mut delay = 1;
+                // What was asked for while there was no connection.
+                let mut held: Vec<(Instant, Request)> = Vec::new();
                 let mut publisher = state::Publisher::new(&id, player.snapshot());
                 while *flag.borrow() {
                     tx.send_modify(|s| {
@@ -900,11 +946,14 @@ impl Receiver {
                         Err(e) => e,
                         Ok(mut link) => {
                             let start = Instant::now();
-                            while cmd_rx.try_recv().is_ok() {}
+                            while let Ok(req) = cmd_rx.try_recv() {
+                                held.push((start, req))
+                            }
+                            let waiting = held.drain(..).filter(|(at, _)| at.elapsed() < COMES_BACK).map(|(_, r)| r).collect();
                             let result = tokio::select! {
                                 biased;
                                 _ = flag.changed() => None,
-                                r = link.listen(&jobs, &player, &tx, &mut publisher, &mut cmd_rx) => Some(r),
+                                r = link.listen(&jobs, &player, &tx, &mut publisher, &mut cmd_rx, waiting) => Some(r),
                             };
                             let Some(result) = result else {
                                 diagnostic("Disabled", 0);
@@ -920,6 +969,9 @@ impl Receiver {
                     if !*flag.borrow() {
                         break;
                     }
+                    if tx.borrow().connected {
+                        tx.send_modify(|s| s.lost = Some(Instant::now()))
+                    }
                     tx.send_modify(|s| {
                         s.connected = false;
                         s.status = err.into();
@@ -931,11 +983,19 @@ impl Receiver {
                     let wait = tokio::time::sleep(Duration::from_secs(delay));
                     tokio::pin!(wait);
                     let mut wake_retry = false;
+                    let refused = delay == 120;
                     loop {
                         tokio::select! {
                             _ = flag.changed() => break,
                             Some(req) = cmd_rx.recv() => {
-                                if matches!(req, Request::Refresh) {
+                                let refresh = matches!(req, Request::Refresh);
+                                if refresh {
+                                    // Someone is there again. What was known last holds until it is known better.
+                                    tx.send_modify(|s| s.lost = Some(Instant::now()));
+                                } else {
+                                    held.push((Instant::now(), req));
+                                }
+                                if refresh || !refused {
                                     wake_retry = true;
                                     break;
                                 }
@@ -958,6 +1018,7 @@ impl Receiver {
             commands,
             state,
             seen: false,
+            session: account,
         }
     }
 
@@ -1053,6 +1114,25 @@ impl Receiver {
             }),
         );
     }
+    /// Starts `tracks[index]` on another device, and the rest of the list after it.
+    pub fn play(&self, target: &str, label: &str, uri: &str, tracks: &[Track], index: usize, position_ms: u64, shuffle: Option<bool>) {
+        if let Some(command) = play_command(self.session.username(), label, uri, tracks, index, position_ms, shuffle) {
+            self.command(target, command)
+        }
+    }
+    /// Goes on with this song out of what comes next there.
+    pub fn skip_to(&self, target: &str, next: &RemoteTrackView) {
+        self.command(target, json!({"endpoint": "skip_next", "track": {"uri": next.uri, "uid": next.uid}}));
+    }
+    /// Lets the media keys and the notifications control the device that plays, if it is not this one.
+    pub fn share(&self, away: Option<(&str, bool)>) {
+        let mut now = AWAY.lock().unwrap_or_else(|e| e.into_inner());
+        match (now.as_mut(), away) {
+            (Some(a), Some((id, playing))) if a.id == id => a.playing = playing,
+            (None, None) => (),
+            (_, next) => *now = next.map(|(id, playing)| Away { id: id.into(), playing, commands: self.commands.clone() }),
+        }
+    }
     pub fn transfer(&self, from: &str, to: &str, paused: bool) {
         if from.is_empty() || to.is_empty() || from == to {
             return;
@@ -1073,6 +1153,87 @@ impl Receiver {
             raw,
         });
     }
+}
+
+struct Away {
+    id: String,
+    playing: bool,
+    commands: tokio::sync::mpsc::UnboundedSender<Request>,
+}
+static AWAY: std::sync::Mutex<Option<Away>> = std::sync::Mutex::new(None);
+
+/// Whether another device plays, if one is controlled from here.
+pub fn away_plays() -> Option<bool> {
+    AWAY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.playing)
+}
+
+/// Does on the other device what a media key asks for. `false` if this device plays itself.
+pub fn control_away(cmd: &mystify_player::PlayerCommand) -> bool {
+    use mystify_player::PlayerCommand::*;
+    let mut away = AWAY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = away.as_mut() else { return false };
+    let request = match cmd {
+        SetPaused(paused) => {
+            a.playing = !paused;
+            json!({"endpoint": if *paused { "pause" } else { "resume" }})
+        }
+        TogglePause => {
+            a.playing = !a.playing;
+            json!({"endpoint": if a.playing { "resume" } else { "pause" }})
+        }
+        Stop => json!({"endpoint": "pause"}),
+        Next => json!({"endpoint": "skip_next"}),
+        Previous => json!({"endpoint": "skip_prev"}),
+        SeekMs(ms) => json!({"endpoint": "seek_to", "value": ms, "position": ms}),
+        SetVolume(v) => {
+            let raw = (v.clamp(0., 1.) * 65535.).round() as u32;
+            let _ = a.commands.send(Request::Volume { target: a.id.clone(), raw });
+            return true;
+        }
+        _ => return false,
+    };
+    let _ = a.commands.send(Request::Command { target: a.id.clone(), command: request });
+    true
+}
+
+/// How many songs go along with a command, for lists that the other device cannot load by itself.
+const ALONG: usize = 120;
+/// Those songs in the metadata of a list that it can load, should that take too long.
+const ALONG_KEY: &str = "mystify.tracks";
+
+fn play_command(user: Option<String>, label: &str, uri: &str, tracks: &[Track], index: usize, position_ms: u64, shuffle: Option<bool>) -> Option<Value> {
+    let track = tracks.get(index).filter(|t| state::item(&t.uri))?;
+    let from = index.saturating_sub(20);
+    let along: Vec<&str> = tracks[from..].iter().map(|t| t.uri.as_str()).filter(|u| state::item(u)).take(ALONG).collect();
+    let mut metadata = json!({"context_description": label});
+    let known = commands::route(uri).is_some();
+    let context = if known {
+        let uri = match user.filter(|u| uri == LIKED && !u.is_empty()) {
+            Some(user) => format!("spotify:user:{user}:collection"),
+            None => uri.to_owned(),
+        };
+        metadata[ALONG_KEY] = along.iter().filter_map(|u| u.strip_prefix("spotify:")).collect::<Vec<_>>().join(" ").into();
+        json!({"uri": uri, "url": format!("context://{uri}"), "metadata": metadata})
+    } else if tracks.len() == 1 {
+        json!({"uri": track.uri, "url": format!("context://{}", track.uri), "metadata": metadata})
+    } else {
+        let list: Vec<Value> = along.iter().map(|u| json!({"uri": u})).collect();
+        json!({"uri": "", "url": "", "metadata": metadata, "pages": [{"tracks": list}]})
+    };
+    let mut skip_to = json!({"track_uri": track.uri});
+    if !known && tracks.len() > 1 {
+        skip_to["track_index"] = along.iter().position(|u| *u == track.uri).into();
+    }
+    let mut options = json!({"skip_to": skip_to, "seek_to": position_ms, "initially_paused": false, "license": "premium", "player_options_override": {}});
+    if let Some(on) = shuffle {
+        options["player_options_override"]["shuffling_context"] = on.into();
+    }
+    Some(json!({
+        "endpoint": "play",
+        "context": context,
+        "play_origin": {"feature_identifier": "playlist", "referrer_identifier": "your_library"},
+        "options": options,
+    }))
 }
 
 fn command(v: &Value) -> Option<Value> {
@@ -1101,6 +1262,7 @@ impl Link {
         view: &watch::Sender<ConnectState>,
         state: &mut state::Publisher,
         commands_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+        waiting: Vec<Request>,
     ) -> Result<()> {
         let id = self.client.id.clone();
         let cluster = self.put(&initial(&id, player.snapshot().volume)).await?;
@@ -1122,10 +1284,25 @@ impl Link {
         let worker = self.client.clone();
         let worker_view = view.clone();
         tokio::spawn(async move {
+            let mut moving: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(req) = wire_rx.recv().await {
-                handle_request(req, &worker, &worker_view).await;
+                // Only the last choice counts.
+                if matches!(&req, Request::Transfer { .. }) || matches!(&req, Request::Command { command, .. } if command["endpoint"] == "play") {
+                    if let Some(old) = moving.take() {
+                        old.abort()
+                    }
+                }
+                if let Request::Transfer { from, to, paused } = req {
+                    let (client, view) = (worker.clone(), worker_view.clone());
+                    moving = Some(tokio::spawn(async move { move_playback(&client, &view, &from, &to, paused).await }));
+                } else {
+                    handle_request(req, &worker, &worker_view).await;
+                }
             }
         });
+        for req in waiting {
+            let _ = wire_tx.send(req);
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
@@ -1133,22 +1310,29 @@ impl Link {
         let mut last_check = Instant::now();
         let mut last_refresh = Instant::now();
         let mut ping = None::<Instant>;
+        let mut patience = Duration::from_secs(10);
         let mut last_state = None;
         let mut last_key = String::new();
         loop {
             let v = tokio::select! {
                 _ = heartbeat.tick() => {
-                    if ping.is_some() { return Err("Dealer heartbeat timed out"); }
+                    if ping.is_some() { continue; }
                     self.send(json!({"type":"ping"})).await?;
                     ping = Some(Instant::now());
                     continue;
                 }
                 Some(req) = commands_rx.recv() => {
+                    if matches!(req, Request::Refresh) && ping.is_none() {
+                        // A phone that slept does not know that its connection is gone.
+                        self.send(json!({"type":"ping"})).await?;
+                        ping = Some(Instant::now());
+                        patience = Duration::from_secs(3);
+                    }
                     let _ = wire_tx.send(req);
                     continue;
                 }
                 _ = tick.tick() => {
-                    if ping.is_some_and(|p| p.elapsed() > Duration::from_secs(10)) {
+                    if ping.is_some_and(|p| p.elapsed() > patience) {
                         return Err("Dealer heartbeat timed out");
                     }
                     let snapshot = player.snapshot();
@@ -1218,7 +1402,7 @@ impl Link {
                 r = receive(&mut self.socket) => r?,
             };
             match v["type"].as_str() {
-                Some("pong") => ping = None,
+                Some("pong") => (ping, patience) = (None, Duration::from_secs(10)),
                 Some("ping") => self.send(json!({"type":"pong"})).await?,
                 Some("message") => {
                     let Some(uri) = v["uri"]
@@ -1260,6 +1444,7 @@ impl Link {
                             let start =
                                 matches!(cmd["endpoint"].as_str(), Some("transfer" | "play"));
                             let cluster = view.borrow().cluster.clone();
+                            let before = player.snapshot();
                             if (start || (state.request.is_active && !state.yielding))
                                 && timeout(
                                     Duration::from_secs(8),
@@ -1278,7 +1463,7 @@ impl Link {
                                     body["message_id"].as_u64().unwrap_or_default() as u32,
                                 );
                                 if start {
-                                    state.activate();
+                                    state.activate(before);
                                 }
                                 last_key = key.into();
                                 success = true;
@@ -1292,6 +1477,38 @@ impl Link {
             }
         }
     }
+}
+
+/// Moves what plays to another device, and asks again when that did not take it up: a phone or a
+/// computer that slept only comes back with the first request.
+async fn move_playback(client: &Client, view: &watch::Sender<ConnectState>, from: &str, to: &str, paused: bool) {
+    let mut seen = view.subscribe();
+    let mut problem = "Device did not answer";
+    for _ in 0..3 {
+        match client.transfer(from, to, paused).await {
+            Ok(()) => (),
+            Err(e @ ("Connect access denied" | "Rate limited")) => return set_error(view, e),
+            Err(e) => problem = e,
+        }
+        for _ in 0..4 {
+            if seen.borrow_and_update().cluster.as_ref().is_some_and(|c| c.active_device_id == to) {
+                return;
+            }
+            if timeout(Duration::from_millis(900), seen.changed()).await.is_err() {
+                if let Ok(cluster) = client.cluster().await {
+                    publish_cluster(view, &cluster, &client.id, None);
+                }
+            }
+            let state = view.borrow();
+            let Some(cluster) = &state.cluster else { continue };
+            let active = cluster.active_device_id.as_str();
+            // Someone chose yet another device meanwhile.
+            if !active.is_empty() && active != to && active != from {
+                return;
+            }
+        }
+    }
+    set_error(view, problem)
 }
 
 async fn handle_request(req: Request, client: &Client, view: &watch::Sender<ConnectState>) {
@@ -1328,14 +1545,8 @@ async fn handle_request(req: Request, client: &Client, view: &watch::Sender<Conn
             }
             let _ = completion.send(ack);
         }
-        Request::Transfer { from, to, paused } => match client.transfer(&from, &to, paused).await {
-            Ok(()) => {
-                if let Ok(cluster) = client.cluster().await {
-                    publish_cluster(view, &cluster, &client.id, None);
-                }
-            }
-            Err(e) => set_error(view, e),
-        },
+        // Goes on beside the others, see `move_playback`.
+        Request::Transfer { from, to, paused } => move_playback(client, view, &from, &to, paused).await,
         Request::Volume { target, raw } => match client.set_volume(&target, raw).await {
             Ok(()) => optimistic_volume(view, &target, raw),
             Err("Volume is controlled on the device") => {}
@@ -1628,7 +1839,7 @@ mod tests {
         let mut state = state::Publisher::new(&id, player.snapshot());
         let receiver = async {
             tokio::select! {
-                r = target.listen(&jobs,&player,&tx,&mut state,&mut cmd_rx) => return r,
+                r = target.listen(&jobs,&player,&tx,&mut state,&mut cmd_rx,Vec::new()) => return r,
                 _ = disconnect => {}
             }
             target.close().await?;
@@ -1636,7 +1847,7 @@ mod tests {
             tx.send_modify(|s| s.status = "Connecting…".into());
             let _ = reopened.send(());
             target
-                .listen(&jobs, &player, &tx, &mut state, &mut cmd_rx)
+                .listen(&jobs, &player, &tx, &mut state, &mut cmd_rx, Vec::new())
                 .await
         };
         let outcome = tokio::select! {

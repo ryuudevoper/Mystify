@@ -13,7 +13,7 @@
 [![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Livasky)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Mystify-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/livasky)
 
-[**Download for Windows**](https://github.com/Angelydapeely56/Mystify/releases/latest) · [**Overview**](#about-mystify) · [**Features**](#core-features) · [**What's new**](#whats-new-in-092) · [**Customize & Build**](#customize--build) · [**Build from source**](#build-from-source)
+[**Download for Windows**](https://github.com/Angelydapeely56/Mystify/releases/latest) · [**Overview**](#about-mystify) · [**Features**](#core-features) · [**What's new**](#whats-new-in-096) · [**Customize & Build**](#customize--build) · [**Build from source**](#build-from-source)
 
 </div>
 
@@ -60,7 +60,7 @@ Everything you expect from a daily music player lives in one native window: your
 1. Download **`Mystify-*-Setup.exe`** (Windows installer) or **`Mystify-*-Portable.exe`** (standalone, no install required) from [GitHub Releases](https://github.com/Angelydapeely56/Mystify/releases/latest).
 2. *(Optional)* Windows builds are currently unsigned. You can verify your download against **`SHA256SUMS.txt`** on the release page:
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mystify-0.9.2-Setup.exe'
+   Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mystify-0.9.6-Setup.exe'
    ```
 3. Launch Mystify, sign in with your Spotify account, and pick **This computer** in **Devices** to play audio natively. *(Features like Lossless/FLAC audio require a compatible Spotify Premium plan.)*
 
@@ -102,10 +102,11 @@ Mystify uses its own Rust audio pipeline for gapless playback, loudness normaliz
   <img src="docs/images/equalizer.webp" alt="Mystify 6 and 12-band Equalizer with live FFT spectrum">
 </p>
 
-- **6-band & 12-band Equalizer:** Switch between Basic and Pro bands, load presets, apply sound effects, and watch the live FFT frequency spectrum from either **Settings → Audio** or directly inside **Full-Screen Mode** (`F11`) alongside an optional bottom-edge visualizer.
+- **6-band & 12-band Equalizer + Pitch & Key Shifter:** Switch between Basic and Pro bands, load presets, apply sound effects, watch the live FFT frequency spectrum from either **Settings → Audio** or **Full-Screen Mode** (`F11`), and shift pitch/key in real time (`-12` to `+12` semitones) with an interactive 12-key piano and Camelot notation.
 - **Per-device audio profiles:** Mystify remembers separate volume, normalization, and EQ settings for each output device (headphones, speakers, DACs), and can auto-pause when a device disconnects.
 - **Smarter queue & shuffle:** Right-click Shuffle to pick **Random**, **Balanced** (spreads out artists), **Fresh** (prefers tracks you haven't heard recently), or **Smart shuffle**. Turn on **Keep queue when changing song** in **Settings → Audio → Everyday listening** to hold onto manually queued songs when switching playlists or tracks.
 - **Multi-room & device casting:** Control Mystify remotely over **Spotify Connect**, or cast straight from the **Devices** picker to **Google Cast**, **Sonos** (with speaker groups and artwork), and **DLNA/UPnP** receivers on your local network.
+  - Mystify streams 192 kbps MP3 to Sonos and DLNA/UPnP receivers. Compatible local MP3s play unchanged. Samsung D-series TVs need a complete, seekable file, so playback can take longer to start.
 
 ---
 
@@ -139,16 +140,12 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 
 ---
 
-## What's New in 0.9.2
+## What's New in 0.9.6
 
-- **Cover art zoom crash fixed:** Fixed the floating-point clamp panic when zooming artwork and prevented integer underflow in `ArtCache::trim`.
-- **Automatic offline mode:** Detects network drops automatically and transitions smoothly to offline playback without restarting.
-- **Local files in Liked Songs:** Like/unlike local tracks, drag them onto **Liked Songs**, view saved local files in **Liked Songs**, and include them in the sidebar song count.
-- **What's New feed:** New header button and dedicated page for recent releases from followed artists with `All` / `Albums` / `Singles & EPs` filters and an unseen indicator dot.
-- **Keep queue on track change:** New **Keep queue when changing song** toggle in **Settings → Audio → Everyday listening**.
-- **Liquid Glass controls & dynamic cover accent:** Native **Glass blur** and **Glass opacity** sliders, **Reset glass**, and **Dynamic accent from cover art** in **Settings → Appearance**.
-- **Free-account playback & crash logs:** Free accounts request 160/96 kbps before Premium-only formats to avoid wasted PlayPlay rate limits, and panics now write sanitized crash reports (`logs/last-crash.log`) surfaced in **Copy debug info** alongside an **Open logs folder** button.
-- **Linux source-build fixes:** Native translucent desktop glass on Wayland/Hyprland, audio stream corking while paused, MPRIS and tray icon fixes, hybrid NVIDIA Vulkan avoidance, and `.desktop` launcher packaging.
+- **Lower GPU usage & 35% smaller binary:** Hardware trilinear blur on Medium/Auto quality, zero-`pow` corner fast paths, unfocused desktop-dim storm fix, 30 fps desktop capture, copy-on-write PlayPlay memory, and release build optimizations cutting `Mystify.exe` from ~51.6 MB down to ~33.3 MB.
+- **Real-time Pitch & Musical Key Shifter:** New **Pitch & Key Shifter** section under **Settings → Audio** with a 12-key piano UI, Camelot/Musical Key readout (`5A / C Min`, `8B / C Maj`), `-12` to `+12` semitone controls, and All tracks / Current song scope.
+- **DLNA / Sonos MP3 streaming & Samsung TV fixes:** On-the-fly 192 kbps MP3 streaming (passthrough for compatible local MP3s), reliable Samsung D-series track switching, and multi-interface LAN discovery.
+- **Local files & Spotify Connect fixes:** Fixed Windows SMTC / Fluent Flyouts local cover art, remote local track metadata, Liked Songs heart toggle, fast cached Liked Songs Connect selection, and **Go to track radio** playing the selected track first.
 
 Read [RELEASE_NOTES.md](RELEASE_NOTES.md) for the full version history.
 

@@ -204,7 +204,7 @@ impl Desk {
         if !here {
             ctx.toast(
                 Some(Icon::Info),
-                tr("Switch playback to this computer first."),
+                tr(if phone::handheld() { "Switch playback to this phone first." } else { "Switch playback to this computer first." }),
             );
         }
         here
@@ -253,10 +253,7 @@ impl Desk {
         else {
             return;
         };
-        self.start(label, uri, tracks, index);
-        if shuffle_at.is_some() {
-            self.player.set_shuffle(true);
-        }
+        self.start_with(label, uri, tracks, index, shuffle_at.is_some());
     }
     pub fn snoozed(&self, track: &Track) -> bool {
         self.extra
@@ -283,7 +280,7 @@ impl Desk {
             .insert(track.uri.clone(), (title, end));
         self.extra.everyday.send_snoozes(&self.player);
         self.save();
-        ctx.toast(Some(Icon::Moon), tr("Song snoozed on this computer"));
+        ctx.toast(Some(Icon::Moon), tr(if phone::handheld() { "Song snoozed on this phone" } else { "Song snoozed on this computer" }));
     }
 
     pub fn shuffle_mode(&self) -> ShuffleMode {

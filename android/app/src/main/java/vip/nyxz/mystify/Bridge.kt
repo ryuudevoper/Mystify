@@ -23,6 +23,9 @@ object Bridge {
     var activity: MainActivity? = null
     private var listening = false
 
+    /** The music goes on in this process, and the program in it cannot open a window again. */
+    var alone = false
+
     fun send(kind: String, value: Any = true) = tell(JSONObject().put(kind, value).toString())
 
     fun listen() {
@@ -53,6 +56,11 @@ object Bridge {
                 PlayerService.song?.optBoolean("playing") == true && activity?.seen == true ->
                     at.startForegroundService(Intent(at, PlayerService::class.java))
             }
+            return
+        }
+        if (m.has("quit")) {
+            PlayerService.running?.end()
+            if (alone && activity == null) android.os.Process.killProcess(android.os.Process.myPid())
             return
         }
         activity?.handle(m)

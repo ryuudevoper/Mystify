@@ -202,7 +202,8 @@ fn sample_bg(p: vec2f, r: f32) -> vec3f {
         return textureSampleLevel(backdrop, samp, uv, 0.0).rgb;
     }
     let lod = clamp(log2(1.0 + r * 0.75), 0.0, 5.0);
-    if (G.quality > 1.5) {
+    // Hardware trilinear on Reduced (Medium / Auto step-down) and Low cuts 8-tap dual-mip bicubic to 1 tap.
+    if (G.quality > 0.5) {
         return textureSampleLevel(backdrop, samp, uv, lod).rgb;
     }
     let l0 = floor(lod);
@@ -221,7 +222,7 @@ fn sample_bg(p: vec2f, r: f32) -> vec3f {
 fn sample_wide(p: vec2f, r: f32) -> vec3f {
     let q = clamp(p, vec2f(0.5), G.size - 0.5);
     let lod = clamp(round(log2(1.0 + r * 0.75)), 0.0, 5.0);
-    if (G.quality > 1.5) {
+    if (G.quality > 0.5) {
         return textureSampleLevel(backdrop, samp, q / G.tex_size, lod).rgb;
     }
     return bicubic(q / G.tex_size, lod);
@@ -324,7 +325,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
     if (cov < 1.0 && g.shadow > 0.001) {
         let a = shadow_alpha(g, p, d);
         var rgb = vec3f(0.0);
-        if (g.shadow_tint > 0.0 && a > 0.004 && G.quality < 1.5) {
+        if (g.shadow_tint > 0.0 && a > 0.004 && G.quality < 0.5) {
             // Light that crossed the body: from the middle, widely spread.
             let q = p - n * (max(d, 0.0) + f.half * 0.95);
             let spread_px = max(f.half * 1.6, 10.0 * G.ppp);
@@ -362,7 +363,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
 
         var c: vec3f;
         let spread = abs(shift * dispersion) + abs(corner) * 4.0 * step(depth, max(g.pinch_width, g.inner_height));
-        if (blur < 3.0 && (spread > 0.35 || foot > 1.3) && G.quality < 1.5) {
+        if (blur < 3.0 && (spread > 0.35 || foot > 1.3) && G.quality < 0.5) {
             var sum = vec3f(0.0);
             var wsum = vec3f(0.0);
             let rr = max(select(blur, 0.0, blur < 1.2), min(foot * 0.09, 2.0));
@@ -381,7 +382,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
             c = sum / wsum;
         } else {
             blur = max(blur, min((foot - 1.0) * 0.4, 6.0));
-            if (spread > 0.35 && G.quality < 1.5) {
+            if (spread > 0.35 && G.quality < 0.5) {
                 c.r = sample_bg(base + n * shift * (1.0 + dispersion), blur).r;
                 c.g = sample_bg(base + n * shift, blur).g;
                 c.b = sample_bg(base + n * shift * (1.0 - dispersion), blur).b;
@@ -402,7 +403,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         }
 
         // Light from the wider surroundings spills onto the edge.
-        if (g.light_spill > 0.0 && G.quality < 1.5) {
+        if (g.light_spill > 0.0 && G.quality < 0.5) {
             let e = g.light_spill * (1.0 - 0.5 * g.tint.z) * exp(-depth / max(g.inner_height * 0.8, 1.0));
             if (e > 0.008) {
                 let q = p + n * (g.inner_height * 0.8 + 6.0 * G.ppp);

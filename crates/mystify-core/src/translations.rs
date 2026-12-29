@@ -109,6 +109,8 @@ async fn ask_known(api: &ApiClient, method: &str, query: &[(&str, &str)]) -> Opt
         match ask(api, method, &all).await {
             Ok(body) => return Some(body),
             Err(401) => forget_token(),
+            // Not there, which is an answer too.
+            Err(404) => return Some(Value::Null),
             Err(402 | 403 | 429) => {
                 ACCESS.lock().ok()?.paused = Some(Instant::now());
                 return None;
@@ -123,8 +125,46 @@ async fn ask_known(api: &ApiClient, method: &str, query: &[(&str, &str)]) -> Opt
 /// The lead and the supporting voice of a line, or what they mean.
 pub type Voices<T> = (T, Option<String>);
 
-/// What each of `lines` means in `language`, where someone has translated it.
-pub async fn load_translation(api: &ApiClient, track: &Track, language: &str, lines: &[Voices<String>]) -> Option<Vec<Voices<Option<String>>>> {
+/// Lines as they are written there, with what they mean.
+type Pairs = Vec<(String, String)>;
+
+/// Asked again after this long, as someone may have written or improved a translation since.
+const KEPT: Duration = Duration::from_secs(60 * 24 * 60 * 60);
+const KEPT_WITHOUT: Duration = Duration::from_secs(5 * 24 * 60 * 60);
+/// About 12 MB.
+const MOST_KEPT: usize = 3000;
+
+fn kept_file(uri: &str, language: &str) -> Option<std::path::PathBuf> {
+    let id = uri.strip_prefix("spotify:track:")?;
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    (plain(id) && plain(language)).then(|| data_dir().join("translations").join(format!("{id}.{language}.json")))
+}
+
+/// What was kept, and whether it is still good without asking again.
+fn read_kept(file: &std::path::Path) -> Option<(Pairs, bool)> {
+    let known: Pairs = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let age = std::fs::metadata(file).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    let good = age < if known.is_empty() { KEPT_WITHOUT } else { KEPT };
+    Some((known, good))
+}
+
+fn keep(file: &std::path::Path, known: &Pairs) {
+    let (Some(dir), Ok(text)) = (file.parent(), serde_json::to_string(known)) else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    replace_file(file, &text);
+    let mut all: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
+    if all.len() > MOST_KEPT {
+        all.sort_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
+        for old in &all[..MOST_KEPT / 10] {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+}
+
+/// `None` if there was no answer.
+async fn fetch_known(api: &ApiClient, track: &Track, language: &str) -> Option<Pairs> {
     let title = clean_search_title(&track.title);
     let artist = track.artists.first().map_or(&track.artist_names, |a| &a.name);
     let seconds = (track.duration_ms as f64 / 1000.).round().to_string();
@@ -133,14 +173,40 @@ pub async fn load_translation(api: &ApiClient, track: &Track, language: &str, li
         query.push(("track_spotify_id", id))
     }
     let found = ask_known(api, "matcher.track.get", &query).await?;
-    let id = found["track"]["track_id"].as_u64()?.to_string();
+    let Some(id) = found["track"]["track_id"].as_u64() else { return Some(Vec::new()) };
+    let id = id.to_string();
     let query = [("track_id", id.as_str()), ("selected_language", language), ("translation_fields_set", "minimal"), ("comment_format", "text")];
     let body = ask_known(api, "crowd.track.translations.get", &query).await?;
-    let known: Vec<(String, String)> = body["translations_list"].as_array()?.iter().flat_map(|t| {
+    let list = body["translations_list"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Some(list.iter().flat_map(|t| {
         let t = &t["translation"];
         // The two can differ by a word, and either may be how the line is written here.
         ["matched_line", "snippet"].into_iter().filter_map(|k| Some((t[k].as_str()?.to_owned(), t["description"].as_str()?.trim().to_owned())))
-    }).collect();
+    }).collect())
+}
+
+/// What each of `lines` means in `language`, where someone has translated it. Kept, so that it is
+/// there at once the next time, also without a connection.
+pub async fn load_translation(api: &ApiClient, track: &Track, language: &str, lines: &[Voices<String>]) -> Option<Vec<Voices<Option<String>>>> {
+    let file = kept_file(&track.uri, language);
+    let kept = file.as_deref().and_then(read_kept);
+    let known = match kept {
+        Some((known, true)) => known,
+        old => match fetch_known(api, track, language).await {
+            Some(new) => {
+                // An empty answer does not take away what was there.
+                let known = match old {
+                    Some((old, _)) if new.is_empty() => old,
+                    _ => new,
+                };
+                if let Some(file) = &file {
+                    keep(file, &known)
+                }
+                known
+            }
+            None => old?.0,
+        },
+    };
     let placed = place_voices(lines, &known);
     placed.iter().any(|(lead, other)| lead.is_some() || other.is_some()).then_some(placed)
 }
@@ -377,6 +443,24 @@ fn join(line: &str, parts: &[&Known]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_found_is_kept_for_the_next_time() {
+        let dir = std::env::temp_dir().join(format!("mystify-kept-{}", std::process::id()));
+        let file = dir.join("a.pt.json");
+        assert!(read_kept(&file).is_none());
+        let known = vec![("Hold me".to_owned(), "Me abraça".to_owned())];
+        keep(&file, &known);
+        assert_eq!(read_kept(&file), Some((known, true)));
+        // Songs without a translation are not asked for each time either.
+        keep(&file, &Vec::new());
+        assert_eq!(read_kept(&file), Some((Vec::new(), true)));
+        std::fs::remove_dir_all(dir).unwrap();
+        // Only names that stay inside the folder.
+        assert!(kept_file("spotify:track:../../x", "pt").is_none());
+        assert!(kept_file("spotify:local:a", "pt").is_none());
+        assert!(kept_file("spotify:track:3zOYmiNOuyDL0ClxJcEJ0T", "pt").is_some());
+    }
 
     #[test]
     fn translations_find_their_lines() {

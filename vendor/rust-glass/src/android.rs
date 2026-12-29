@@ -42,6 +42,14 @@ pub fn send(event: Event) {
     }
 }
 
+/// Ends the interface, as its activity is about to. With `goes_on`, everything that the app
+/// started in other threads stays.
+pub fn end(goes_on: bool) {
+    if let Some(proxy) = PROXY.lock().unwrap().as_ref() {
+        let _ = proxy.send_event(HostEvent::End(goes_on));
+    }
+}
+
 pub(crate) fn app() -> Option<AndroidApp> {
     APP.get().cloned()
 }

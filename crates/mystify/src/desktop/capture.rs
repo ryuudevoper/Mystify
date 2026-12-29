@@ -197,6 +197,16 @@ fn covers(outer: RECT, inner: RECT) -> bool {
     overlap(outer, inner) == Some(inner)
 }
 
+// Bound acquisition itself, including identical crops and a busy UI. Recheck the
+// window at least every IDLE so a drag or focus change needn't wait half a second.
+fn capture_delay(elapsed: Duration, pause: Duration, moving: bool, pending: bool) -> Duration {
+    if pending {
+        return if moving { MOVING } else { IDLE.min(pause) };
+    }
+    let interval = if moving { pause.min(Duration::from_micros(16_666)) } else { pause };
+    interval.saturating_sub(elapsed).min(IDLE)
+}
+
 fn run(s: &Shared) {
     let mut screens = Screens::default();
     let mut pool: Vec<Arc<Vec<u8>>> = Vec::new();
@@ -216,10 +226,10 @@ fn run(s: &Shared) {
             continue;
         }
         let now = client(s.hwnd);
-        if now != place {
-            place = now;
+        if now != place && place != RECT::default() {
             moved = Some(Instant::now());
         }
+        place = now;
         let points = |n: i32| n * unsafe { GetDpiForWindow(window(s.hwnd)) }.max(96) as i32 / 96;
         // Screens end somewhere, so ask only for what they show.
         let need = screens.clip(grow(place, points(NEED)));
@@ -240,14 +250,15 @@ fn run(s: &Shared) {
             dirty = true;
         }
         let pause = Duration::from_micros(s.pause_us.load(Relaxed) as u64);
-        let rest = sent.map_or(Duration::ZERO, |at| pause.saturating_sub(at.elapsed()));
-        let wait = if dirty {
-            rest.max(Duration::from_millis(1))
-        } else if moved.is_some_and(|at| at.elapsed() < Duration::from_millis(400)) {
-            MOVING
-        } else {
-            IDLE
-        };
+        let moving = moved.is_some_and(|at| at.elapsed() < Duration::from_millis(100));
+        let elapsed = sent.map_or(Duration::MAX, |at| at.elapsed());
+        let pending = s.next.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let delay = capture_delay(elapsed, pause, moving, pending);
+        if !delay.is_zero() {
+            sleep_interruptible(s, delay);
+            continue;
+        }
+        let wait = if dirty { Duration::from_millis(1) } else if moving { MOVING } else { IDLE };
         match screens.poll(wait, pause) {
             Ok(new) => dirty |= new,
             Err(_) => {
@@ -256,10 +267,7 @@ fn run(s: &Shared) {
                 continue;
             }
         }
-        if !dirty
-            || sent.is_some_and(|at| at.elapsed() < pause)
-            || s.next.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        {
+        if !dirty {
             continue;
         }
         let step = if s.half.load(Relaxed) { 2 } else { 1 };
@@ -512,6 +520,18 @@ mod tests {
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn throttle_before_polling_even_if_the_consumer_is_busy() {
+        let ms = Duration::from_millis;
+        assert_eq!(capture_delay(ms(5), ms(50), false, false), ms(45));
+        assert_eq!(capture_delay(ms(10), ms(500), false, false), IDLE);
+        assert_eq!(capture_delay(ms(499), ms(500), false, false), ms(1));
+        assert_eq!(capture_delay(ms(500), ms(500), false, false), Duration::ZERO);
+        assert_eq!(capture_delay(ms(20), ms(500), true, false), Duration::ZERO);
+        assert_eq!(capture_delay(ms(600), ms(500), true, true), MOVING);
+        assert_eq!(capture_delay(ms(600), ms(500), false, true), IDLE);
     }
 
     #[test]

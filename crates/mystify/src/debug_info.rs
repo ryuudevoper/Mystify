@@ -26,8 +26,68 @@ fn known(fact: Option<impl ToString>) -> String {
     fact.map(|f| f.to_string()).filter(|f| !f.is_empty()).unwrap_or_else(|| "unknown".into())
 }
 
-/// Everything a bug report needs, as a Markdown list. Reads the system, so call it on a click only.
-pub fn text(ctx: &Context, window: Option<&Window>, frame: &FrameInfo, extra: &Extras, audio: &PlayerState) -> String {
+fn visual_effects(extra: &Extras) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !extra.plain {
+        parts.push("blurred artwork".into());
+    }
+    if extra.moving_background {
+        parts.push("moving background".into());
+    }
+    if extra.desktop.on {
+        parts.push(format!("desktop glass (blur {}, dim {}%)", extra.desktop.blur, extra.desktop.dim));
+    }
+    if extra.canvas {
+        parts.push("canvas".into());
+    }
+    if extra.dynamic_accent {
+        parts.push("dynamic accent".into());
+    }
+    if extra.custom_css {
+        parts.push("custom CSS".into());
+    }
+    if extra.custom_background.is_some() {
+        parts.push("custom background".into());
+    }
+    if extra.stage_visualizer {
+        parts.push("stage visualizer".into());
+    }
+    if !extra.eq_no_spectrum {
+        parts.push("EQ spectrum".into());
+    }
+    if let Some(blur) = extra.glass_blur {
+        parts.push(format!("glass blur {blur:.0}"));
+    }
+    if let Some(opacity) = extra.glass_opacity {
+        parts.push(format!("glass opacity {:.0}%", opacity * 100.0));
+    }
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn playback_state(audio: &PlayerState) -> &'static str {
+    if audio.audio_loading {
+        "loading"
+    } else if audio.playing && !audio.paused {
+        "playing"
+    } else if audio.paused {
+        "paused"
+    } else {
+        "idle"
+    }
+}
+
+fn core_text(
+    ctx: &Context,
+    window: Option<&Window>,
+    frame: &FrameInfo,
+    extra: &Extras,
+    audio: &PlayerState,
+    include_tail_logs: bool,
+) -> String {
     let s = system();
     let gib = |bytes: Option<u64>| known(bytes.map(|b| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)));
     let ms = |t: f32| format!("{t:.1} ms");
@@ -48,37 +108,94 @@ pub fn text(ctx: &Context, window: Option<&Window>, frame: &FrameInfo, extra: &E
     let used = known(s.ram_used.map(|b| format!("{} MiB", b >> 20)));
     line("RAM", format!("{} total, {} available, {used} used by Mystify", gib(s.ram), gib(s.ram_available)));
     line("Processes", known(s.processes));
-    line("GPU", known(Some(&ctx.graphics)));
+    let gpu = if ctx.software_renderer() {
+        format!("{} (software renderer)", known(Some(&ctx.graphics)))
+    } else {
+        known(Some(&ctx.graphics))
+    };
+    line("GPU", gpu);
     let monitor = window.and_then(|w| w.current_monitor()).map(|m| {
         let hz = m.refresh_rate_millihertz().map(|r| format!("{:.2} Hz", r as f64 / 1000.));
         format!("{}x{}, {}", m.size().width, m.size().height, known(hz))
     });
     line("Screen", format!("{}, system scale {}", known(monitor), known(window.map(|w| format!("{:.0}%", w.scale_factor() * 100.)))));
-    line("Window", known(window.map(|w| {
+    let focus = if ctx.input.focused { "focused" } else { "unfocused" };
+    line("Window", format!("{}, {focus}", known(window.map(|w| {
         let state = if w.fullscreen().is_some() { "full screen" } else if w.is_maximized() { "maximized" } else { "windowed" };
         format!("{}x{}, {state}", w.inner_size().width, w.inner_size().height)
-    })));
-    line("Graphics preset", format!("{:?}", extra.graphics));
+    }))));
+    let mut preset = format!("{:?}, effective {:?}", extra.graphics, frame.gpu.quality);
+    if extra.eco {
+        preset.push_str(", eco");
+    }
+    if extra.reduce {
+        preset.push_str(", reduce motion");
+    }
+    line("Graphics preset", preset);
     line("App zoom", format!("{:.0}%, {:.2} pixels per point in effect", extra.percent() as f32, ctx.pixels_per_point));
     line("Last frame", format!("UI {}, encode {}, GPU {}", ms(frame.last.ui_ms), ms(frame.last.encode_ms), known(frame.last.gpu_ms.map(ms))));
-    let limit = if extra.eco { "Energy saver".into() } else { format!("{:?}", extra.fps_limit) };
+    line(
+        "Peak frame (2s)",
+        format!(
+            "UI {}, encode {}, GPU {}, smoothed GPU {}",
+            ms(frame.peak.ui_ms),
+            ms(frame.peak.encode_ms),
+            known(frame.peak.gpu_ms.map(ms)),
+            known(frame.gpu.gpu_ms.map(ms)),
+        ),
+    );
+    line(
+        "Render stats",
+        format!(
+            "{} passes, {} shapes, {} glasses, redrawn {:.1} kpx, captured {:.1} kpx",
+            frame.gpu.passes,
+            frame.gpu.shapes,
+            frame.gpu.glasses,
+            frame.gpu.redrawn_px as f64 / 1000.0,
+            frame.gpu.captured_px as f64 / 1000.0,
+        ),
+    );
+    line("Visual effects", visual_effects(extra));
+    let limit = if extra.eco { "Energy saver".into() } else { format!("{:?}", extra.frame_limit()) };
     let rate = (frame.interval_ms > 0.).then(|| format!("{:.0} fps", 1000. / frame.interval_ms));
     line("Frame rate", format!("{} in motion, limit {limit}", known(rate)));
     let backend = if audio.audio_backend.is_empty() { "nothing played yet" } else { audio.audio_backend };
     let device = if extra.output.is_some() { "chosen" } else { "default" };
-    line("Audio", format!("{backend}, {device} device, quality {}", extra.audio_quality.label()));
+    let mut audio_line = format!(
+        "{backend}, {device} device, quality {}, state {}",
+        extra.audio_quality.label(),
+        playback_state(audio),
+    );
+    if !audio.format_label.is_empty() {
+        audio_line.push_str(&format!(", format {}", audio.format_label));
+    }
+    if audio.sample_rate > 0 {
+        audio_line.push_str(&format!(" ({} Hz)", audio.sample_rate));
+    }
+    audio_line.push_str(&format!(
+        ", shuffle {}, repeat {:?}, EQ {}, crossfade {}, normalize {}",
+        if audio.shuffle { "on" } else { "off" },
+        audio.repeat,
+        if extra.eq_enabled { "on" } else { "off" },
+        if extra.crossfade { "on" } else { "off" },
+        if !extra.no_normalize { "on" } else { "off" },
+    ));
+    line("Audio", audio_line);
     let skin = match extra.skin.unwrap_or_default() {
         Skin::Glass => "Liquid Glass",
         Skin::Spotify => "Mystify",
     };
     let theme = if extra.theme.is_empty() { "default" } else if crate::themes::find(&extra.theme).is_some() { &extra.theme } else { "custom" };
     line("Interface", format!("{skin}, theme {theme}"));
+    line("Extensions", format!("{} enabled", extra.extensions.len()));
     let minutes = ctx.time as u64 / 60;
     line("Uptime", format!("{} h {} min", minutes / 60, minutes % 60));
     line("Playback errors", format!("{} since the start, now {}", audio.error_serial, audio.error.as_deref().map_or("none", friendly)));
-    let recent = crate::crash::recent_errors(5);
-    if !recent.is_empty() {
-        line("Recent errors", recent.join(" ; "));
+    if include_tail_logs {
+        let recent = crate::crash::recent_errors(5);
+        if !recent.is_empty() {
+            line("Recent errors", recent.join(" ; "));
+        }
     }
     if let Some(crash) = crate::crash::last_crash_summary() {
         line("Last crash", crash);
@@ -86,13 +203,155 @@ pub fn text(ctx: &Context, window: Option<&Window>, frame: &FrameInfo, extra: &E
     out
 }
 
+/// Everything a bug report needs, as a Markdown list. Reads the system, so call it on a click only.
+#[cfg(test)]
+pub fn text(ctx: &Context, window: Option<&Window>, frame: &FrameInfo, extra: &Extras, audio: &PlayerState) -> String {
+    core_text(ctx, window, frame, extra, audio, true)
+}
+
 impl Desk {
-    /// Copies the text when Settings asked for it, with the facts of this moment.
+    /// Fast, privacy-safe summary of live UI and session state (no OS calls, no URIs/titles).
+    fn session_summary(&self, ctx: &Context) -> String {
+        let target = if self.remote_target().is_some() { "remote Connect" } else { "local" };
+        let focus = if ctx.input.focused { "focused" } else { "unfocused" };
+        let mut flags = Vec::new();
+        if self.v.lyrics_open { flags.push("lyrics_open"); }
+        if self.v.expanded { flags.push("expanded"); }
+        if self.v.fullscreen { flags.push("fullscreen"); }
+        if self.v.offline { flags.push("offline"); }
+        let flags_text = if flags.is_empty() { "none".into() } else { flags.join(",") };
+        format!(
+            "route={}, pane={:?}, focus={focus}, target={target}, shuffle_mode={:?}, flags=[{flags_text}], pages={}, loading={}, page_errors={}, upcoming={}",
+            self.route.kind_label(),
+            self.v.pane,
+            self.shuffle_mode(),
+            self.pages.len(),
+            self.loading.len(),
+            self.errors.len(),
+            self.audio.upcoming.len(),
+        )
+    }
+
+    fn cache_summary(&self) -> String {
+        let used = known(self.v.cache_bytes.map(|b| format!("{} MiB", b >> 20)));
+        format!("{used} / {} MiB limit", self.prefs.audio_cache_limit_mb)
+    }
+
+    fn runtime_snapshot(&self, ctx: &Context, window: Option<&Window>, frame: &FrameInfo) -> String {
+        let win = known(window.map(|w| {
+            let state = if w.fullscreen().is_some() { "full screen" } else if w.is_maximized() { "maximized" } else { "windowed" };
+            format!("{}x{} {state}", w.inner_size().width, w.inner_size().height)
+        }));
+        let gpu_last = known(frame.last.gpu_ms.map(|t| format!("{t:.1}ms")));
+        let gpu_peak = known(frame.peak.gpu_ms.map(|t| format!("{t:.1}ms")));
+        let format_info = if self.local.format_label.is_empty() { "none" } else { &self.local.format_label };
+        let backend = if self.local.audio_backend.is_empty() { "none" } else { self.local.audio_backend };
+        format!(
+            "GPU={} (sw={}) | preset={:?} effective={:?} eco={} | window={win} | last=ui:{:.1}ms enc:{:.1}ms gpu:{gpu_last} | peak2s=ui:{:.1}ms enc:{:.1}ms gpu:{gpu_peak} | render=passes:{} shapes:{} glasses:{} redrawn:{:.1}kpx captured:{:.1}kpx | effects=[{}] | audio=state:{} backend:{backend} format:{format_info} | {} | cache={}",
+            ctx.graphics,
+            ctx.software_renderer(),
+            self.extra.graphics,
+            frame.gpu.quality,
+            self.extra.eco,
+            frame.last.ui_ms,
+            frame.last.encode_ms,
+            frame.peak.ui_ms,
+            frame.peak.encode_ms,
+            frame.gpu.passes,
+            frame.gpu.shapes,
+            frame.gpu.glasses,
+            frame.gpu.redrawn_px as f64 / 1000.0,
+            frame.gpu.captured_px as f64 / 1000.0,
+            visual_effects(&self.extra),
+            playback_state(&self.local),
+            self.session_summary(ctx),
+            self.cache_summary(),
+        )
+    }
+
+    fn full_report(
+        &self,
+        ctx: &Context,
+        window: Option<&Window>,
+        frame: &FrameInfo,
+        event_limit: usize,
+        multiline_logs: bool,
+    ) -> String {
+        let mut out = core_text(ctx, window, frame, &self.extra, &self.local, !multiline_logs);
+        out += &format!("- Session: {}\n", self.session_summary(ctx));
+        out += &format!("- Cache: {}\n", self.cache_summary());
+        if multiline_logs {
+            let errors = crate::crash::recent_errors(16);
+            if !errors.is_empty() {
+                out.push_str("\n## Recent Errors\n");
+                for err in errors {
+                    out.push_str(&err);
+                    out.push('\n');
+                }
+            }
+            let events = crate::crash::recent_events(event_limit);
+            if !events.is_empty() {
+                out.push_str("\n## Recent Events\n");
+                for ev in events {
+                    out.push_str(&ev);
+                    out.push('\n');
+                }
+            }
+        } else {
+            let events = crate::crash::recent_events(event_limit);
+            if !events.is_empty() {
+                out += &format!("- Recent events: {}\n", events.join(" ; "));
+            }
+        }
+        out
+    }
+
+    /// Updates lightweight runtime telemetry and handles Settings debug/log actions.
     pub fn copy_debug_info(&mut self, ctx: &mut Context, window: Option<&Window>, frame: &FrameInfo) {
+        if ctx.time >= 3.0
+            && ctx.time - self.v.last_perf_log >= 10.0
+            && (frame.last.gpu_ms.is_some_and(|g| g >= 25.0)
+                || frame.last.ui_ms >= 25.0
+                || frame.last.encode_ms >= 20.0)
+        {
+            self.v.last_perf_log = ctx.time;
+            let gpu_ms = known(frame.last.gpu_ms.map(|t| format!("{t:.1}ms")));
+            crate::crash::record(
+                "perf",
+                format!(
+                    "ui={:.1}ms enc={:.1}ms gpu={gpu_ms} passes={} glasses={} redrawn={:.1}kpx captured={:.1}kpx focused={} route={} pane={:?} quality={:?} playing={}",
+                    frame.last.ui_ms,
+                    frame.last.encode_ms,
+                    frame.gpu.passes,
+                    frame.gpu.glasses,
+                    frame.gpu.redrawn_px as f64 / 1000.0,
+                    frame.gpu.captured_px as f64 / 1000.0,
+                    ctx.input.focused,
+                    self.route.kind_label(),
+                    self.v.pane,
+                    frame.gpu.quality,
+                    self.local.playing && !self.local.paused,
+                ),
+            );
+        }
+
+        if self.v.last_snapshot_at == 0.0 || ctx.time - self.v.last_snapshot_at >= 5.0 {
+            self.v.last_snapshot_at = ctx.time;
+            crate::crash::set_runtime_snapshot(self.runtime_snapshot(ctx, window, frame));
+        }
+
         if std::mem::take(&mut self.v.copy_debug_info) {
-            let text = text(ctx, window, frame, &self.extra, &self.local);
-            ctx.copy_text(text);
+            let clipboard = self.full_report(ctx, window, frame, 10, false);
+            let file_log = self.full_report(ctx, window, frame, 64, true);
+            let _ = crate::crash::write_debug_log(&file_log);
+            ctx.copy_text(clipboard);
             ctx.toast(Some(Icon::Copy), crate::i18n::tr("Debug info copied"))
+        }
+
+        if std::mem::take(&mut self.v.open_logs_folder) {
+            let file_log = self.full_report(ctx, window, frame, 64, true);
+            let _ = crate::crash::write_debug_log(&file_log);
+            crate::crash::open_logs_folder();
         }
     }
 }
@@ -175,13 +434,37 @@ mod tests {
     use super::*;
     #[test]
     fn debug_info_names_nobody() {
-        let extra = Extras { output: Some("pulseaudio:Zebediah's AirPods".into()), ..Default::default() };
-        let audio = PlayerState { error: Some("local file /home/zebediah/Music/Secret.flac: not found".into()), error_serial: 1, ..Default::default() };
+        let extra = Extras {
+            output: Some("pulseaudio:Zebediah's AirPods".into()),
+            custom_background: Some(r"C:\Users\Zebediah\Pictures\SecretWallpaper.png".into()),
+            desktop: crate::desktop::Preferences { on: true, dim: 50, blur: 8 },
+            ..Default::default()
+        };
+        let audio = PlayerState {
+            error: Some("local file /home/zebediah/Music/Secret.flac: not found".into()),
+            error_serial: 1,
+            playing: true,
+            format_label: "Ogg Vorbis 320".into(),
+            sample_rate: 44100,
+            ..Default::default()
+        };
         let text = text(&Context::new(), None, &FrameInfo::default(), &extra, &audio);
         println!("{text}");
-        for private in ["zebediah", "airpods", "/home", "secret"] {
+        for private in ["zebediah", "airpods", "/home", "secret", "secretwallpaper", "spotify:user:"] {
             assert!(!text.to_lowercase().contains(private), "{private} in\n{text}");
         }
         assert!(text.contains("chosen device") && text.contains(friendly("local file")), "{text}");
+        for section in [
+            "- Peak frame (2s):",
+            "- Render stats:",
+            "- Visual effects:",
+            "custom background",
+            "desktop glass (blur 8, dim 50%)",
+            "- Extensions:",
+            "state playing",
+            "Ogg Vorbis 320 (44100 Hz)",
+        ] {
+            assert!(text.contains(section), "missing {section} in\n{text}");
+        }
     }
 }

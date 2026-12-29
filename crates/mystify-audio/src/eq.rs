@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 pub const EQ_BANDS: usize = 6;
 pub const EQ_FREQUENCIES: [f32; EQ_BANDS] = [60., 150., 400., 1000., 2400., 15000.];
 pub const EQ_MAX_DB: f32 = 6.;
+pub const PITCH_MAX_SEMITONES: f32 = 12.;
 pub const PRO_FREQ: [f32; 12] = [
     30., 60., 95., 150., 250., 400., 630., 1000., 2400., 4800., 8000., 15000.,
 ];
@@ -64,6 +65,8 @@ pub struct EqConfig {
     /// None enables automatic headroom. Some(0) leaves the level unchanged.
     pub preamp: Option<f32>,
     pub effect: EqEffect,
+    /// Real-time pitch shift in semitones (-12.0..=+12.0). Runs independently of EQ bands; 0.0 is bit-transparent bypass.
+    pub pitch_semitones: f32,
 }
 
 fn finite(v: f32) -> f32 {
@@ -89,6 +92,7 @@ impl EqConfig {
     fn sanitized(mut self) -> Self {
         self.gains = self.gains.map(|v| finite(v).clamp(-EQ_MAX_DB, EQ_MAX_DB));
         self.preamp = self.preamp.map(|v| finite(v).clamp(-18., 6.));
+        self.pitch_semitones = finite(self.pitch_semitones).clamp(-PITCH_MAX_SEMITONES, PITCH_MAX_SEMITONES);
         self
     }
     // Squared magnitude of the same cascade used for playback. Compute off
@@ -508,6 +512,112 @@ impl SoftLimiter {
     }
 }
 
+/// Stereo-linked dual-grain Hann-windowed real-time pitch shifter.
+/// At 0 semitones this is bypassed completely with zero latency and zero CPU.
+struct PitchShifter {
+    buf: Vec<Vec<f32>>,
+    write: usize,
+    window: usize,
+    phase: f64,
+    current_semitones: f32,
+    target_semitones: f32,
+    mix: f32,
+    ramp: f32,
+    smooth: f32,
+}
+
+impl PitchShifter {
+    fn new(fs: f32, channels: usize, semitones: f32) -> Self {
+        let window = ((fs * 0.042).round() as usize).clamp(512, 4096);
+        let buf_len = (window * 2 + 16).next_power_of_two();
+        let active = semitones.abs() >= 0.01;
+        Self {
+            buf: vec![vec![0.; buf_len]; channels.max(1)],
+            write: 0,
+            window,
+            phase: 0.,
+            current_semitones: semitones,
+            target_semitones: semitones,
+            mix: if active { 1. } else { 0. },
+            ramp: 1. - (-1. / (0.025 * fs)).exp(),
+            smooth: 1. - (-1. / (0.030 * fs)).exp(),
+        }
+    }
+
+    fn set_semitones(&mut self, semitones: f32) {
+        self.target_semitones = finite(semitones).clamp(-PITCH_MAX_SEMITONES, PITCH_MAX_SEMITONES);
+    }
+
+    fn clear(&mut self) {
+        for ch in &mut self.buf {
+            ch.fill(0.);
+        }
+        self.write = 0;
+        self.phase = 0.;
+    }
+
+    #[inline]
+    fn sample_linear(ch: &[f32], mask: usize, write: usize, delay: f64) -> f32 {
+        let d = delay.max(1.0);
+        let i0 = d.floor() as usize;
+        let frac = (d - i0 as f64) as f32;
+        let a = ch[write.wrapping_sub(i0) & mask];
+        let b = ch[write.wrapping_sub(i0 + 1) & mask];
+        a + (b - a) * frac
+    }
+
+    #[inline]
+    fn process_frame(&mut self, frame: &mut [f32]) {
+        let want_active = self.target_semitones.abs() >= 0.01;
+        let target_mix = if want_active { 1. } else { 0. };
+        if !want_active && self.mix < 0.0005 {
+            if self.mix > 0. {
+                self.mix = 0.;
+                self.current_semitones = 0.;
+                self.clear();
+            }
+            return;
+        }
+        let ds = self.target_semitones - self.current_semitones;
+        self.current_semitones = if ds.abs() < 0.001 {
+            self.target_semitones
+        } else {
+            self.current_semitones + ds * self.smooth
+        };
+        let dm = target_mix - self.mix;
+        self.mix = if dm.abs() < 0.0005 {
+            target_mix
+        } else {
+            self.mix + dm * self.ramp
+        };
+
+        let ratio = 2f64.powf(self.current_semitones as f64 / 12.0);
+        let w = self.window as f64;
+        // Phase advances proportionally to (1 - ratio) / window so two 180-deg-offset grains
+        // sweep delay continuously across [2, window + 2] without clicks.
+        self.phase = (self.phase + (1.0 - ratio) / w).rem_euclid(1.0);
+        let p0 = self.phase;
+        let p1 = (p0 + 0.5).rem_euclid(1.0);
+        let d0 = 2.0 + p0 * w;
+        let d1 = 2.0 + p1 * w;
+        // Raised-cosine (Hann) crossfade: g0 + g1 == 1.0 everywhere.
+        let g0 = (0.5 * (1.0 - (std::f64::consts::TAU * p0).cos())) as f32;
+        let g1 = 1.0 - g0;
+
+        let mask = self.buf[0].len() - 1;
+        let write = self.write;
+        for (c, sample) in frame.iter_mut().enumerate() {
+            let Some(ch) = self.buf.get_mut(c) else { continue };
+            let dry = *sample;
+            ch[write] = dry;
+            let wet = Self::sample_linear(ch, mask, write, d0) * g0
+                + Self::sample_linear(ch, mask, write, d1) * g1;
+            *sample = dry + (wet - dry) * self.mix;
+        }
+        self.write = (write + 1) & mask;
+    }
+}
+
 pub(crate) struct EqRuntime {
     shared: Arc<EqShared>,
     version: u64,
@@ -532,6 +642,7 @@ pub(crate) struct EqRuntime {
     fx_coeffs: [Biquad; 4],
     fx_channels: Vec<EffectChannel>,
     lofi_period: u32,
+    pitch: PitchShifter,
     limiter: SoftLimiter,
     capture: bool,
 }
@@ -605,6 +716,7 @@ impl EqRuntime {
             fx_coeffs: [Biquad::default(); 4],
             fx_channels: make_fx_channels(fs, channels),
             lofi_period: ((fs / 11025.).round() as u32).max(1),
+            pitch: PitchShifter::new(fs, channels, cfg.pitch_semitones),
             limiter: SoftLimiter::new(fs),
             capture: false,
         };
@@ -631,6 +743,7 @@ impl EqRuntime {
                 } else {
                     EqEffect::None
                 };
+                self.pitch.set_semitones(cfg.pitch_semitones);
                 self.version = ver;
             }
         }
@@ -817,12 +930,13 @@ impl EqRuntime {
         }
         y as f32 * self.preamp
     }
-    /// Applies EQ, effects, spectrum capture, and volume to one frame (zero latency).
+    /// Applies EQ, effects, pitch shifting, spectrum capture, and volume to one frame.
     #[inline]
     pub(crate) fn process_frame(&mut self, frame: &mut [f32], volume: f32) {
         for (c, x) in frame.iter_mut().enumerate() {
             *x = self.process(c, *x);
         }
+        self.pitch.process_frame(frame);
         if self.capture {
             self.shared.tap.push(frame);
         }
@@ -937,6 +1051,7 @@ mod tests {
                     gains: [gain; 12],
                     preamp: Some(6.),
                     effect: EqEffect::None,
+                    pitch_semitones: 0.,
                 });
             }
             if n == 30000 {
@@ -954,6 +1069,56 @@ mod tests {
                 assert_eq!(s, frame[0]);
             }
         }
+    }
+
+    #[test]
+    fn pitch_shifter_zero_is_bit_transparent() {
+        let eq = Arc::new(EqShared::new());
+        eq.configure(EqConfig {
+            enabled: false,
+            pitch_semitones: 0.,
+            ..Default::default()
+        });
+        let mut rt = EqRuntime::new(eq, 48000., 2);
+        for n in 0..2048 {
+            let l = (n as f32 * 0.031).sin() * 0.5;
+            let r = (n as f32 * 0.047).cos() * 0.4;
+            let mut frame = [l, r];
+            rt.frame(&mut frame, 1.);
+            assert_eq!(frame, [l, r]);
+        }
+    }
+
+    #[test]
+    fn pitch_shifter_shifts_frequency_and_keeps_stereo_locked() {
+        let fs = 48000.;
+        let eq = Arc::new(EqShared::new());
+        eq.configure(EqConfig {
+            enabled: false,
+            pitch_semitones: 12., // +1 octave -> 440 Hz becomes ~880 Hz
+            ..Default::default()
+        });
+        let mut rt = EqRuntime::new(eq, fs, 2);
+        let mut prev = 0f32;
+        let mut crossings = 0u32;
+        let warmup = 8192;
+        let measure = 24000;
+        for n in 0..(warmup + measure) {
+            let s = 0.5 * (std::f32::consts::TAU * 440. * n as f32 / fs).sin();
+            let mut frame = [s, s];
+            rt.frame(&mut frame, 1.);
+            assert_eq!(frame[0], frame[1], "stereo channels must stay phase-locked");
+            assert!(frame[0].abs() <= 1.0);
+            if n >= warmup && prev <= 0. && frame[0] > 0. {
+                crossings += 1;
+            }
+            prev = frame[0];
+        }
+        let measured_hz = crossings as f32 * fs / measure as f32;
+        assert!(
+            (840.0..=920.0).contains(&measured_hz),
+            "expected ~880 Hz at +12 st, got {measured_hz:.1} Hz"
+        );
     }
 
     #[test]

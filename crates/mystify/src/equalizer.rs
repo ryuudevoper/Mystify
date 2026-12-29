@@ -133,6 +133,16 @@ mod tests {
         e.preset(EQ_CUSTOM);
         assert_eq!(e.profile(), headphones);
     }
+    #[test]
+    fn camelot_and_piano_key_mapping_are_accurate() {
+        assert_eq!(pitch_key_label(0., false), "8B / C Maj");
+        assert_eq!(pitch_key_label(0., true), "5A / C Min");
+        assert_eq!(pitch_key_label(9., true), "8A / A Min");
+        assert_eq!(pitch_key_label(-3., true), "8A / A Min");
+        assert_eq!(piano_key_semitones(0, 0.), 0.);
+        assert_eq!(piano_key_semitones(7, 0.), -5.);
+        assert_eq!(piano_key_semitones(2, 10.), 2.);
+    }
 }
 const ALL: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const LABELS: [&str; 12] = [
@@ -224,7 +234,15 @@ impl Extras {
     pub fn eq_config(&self) -> EqConfig {
         let mut cfg = self.profile().curve.config(self.eq_enabled);
         cfg.effect = EqEffect::from_index(self.eq_effect as usize);
+        cfg.pitch_semitones = self.pitch_semitones_sanitized();
         cfg
+    }
+    pub fn pitch_semitones_sanitized(&self) -> f32 {
+        if self.pitch_semitones.is_finite() {
+            self.pitch_semitones.clamp(-12., 12.)
+        } else {
+            0.
+        }
     }
     pub fn validate_eq(&mut self) {
         self.restore_profile(self.profile());
@@ -749,7 +767,7 @@ impl Desk {
         if self.extra.eq_no_spectrum || self.remote_target().is_some() || !graph.intersects(&ui.clip) {
             return;
         }
-        let live = self.audio.is_playing();
+        let live = self.audio.is_playing() && ui.ctx.input.focused;
         let awake = ui.ctx.animate_bool(ui.make_id("eq-awake"), live, Tuning::SNAP);
         let bars = indices.len() * 5;
         let fresh = self.v.eq.levels.len() != bars;
@@ -937,7 +955,7 @@ impl Desk {
             return;
         }
         const BARS: usize = 48;
-        let live = self.audio.is_playing();
+        let live = self.audio.is_playing() && ui.ctx.input.focused;
         let awake = ui.ctx.animate_bool(ui.make_id("stage-vis-awake"), live, Tuning::SMOOTH).clamp(0., 1.);
         let fresh = self.v.stage.vis_levels.len() != BARS;
         self.v.stage.vis_levels.resize(BARS, 0.);
@@ -970,7 +988,7 @@ impl Desk {
             let u = (i as f32 + 0.5) / BARS as f32;
             let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
             let target = if live { v } else { 0. };
-            let level = if self.extra.reduce {
+            let level = if self.extra.reduce || self.extra.lighter_animations() {
                 target * awake
             } else {
                 ui.ctx.animate(ui.make_id(("stage-vis", i)), target, Tuning::new(0.18, 0.95)) * awake
@@ -1131,4 +1149,226 @@ fn frequency(indices: &[usize], x: f32) -> f32 {
     let a = PRO_FREQ[indices[i]];
     let b = PRO_FREQ[indices[i + 1]];
     (a * (b / a).powf(x - i as f32)).clamp(16., 22000.)
+}
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const CAMELOT_MAJOR: [&str; 12] = ["8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"];
+const CAMELOT_MINOR: [&str; 12] = ["5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A"];
+const WHITE_KEYS: [usize; 7] = [0, 2, 4, 5, 7, 9, 11];
+const BLACK_KEYS: [(usize, f32); 5] = [(1, 0.68), (3, 1.68), (6, 3.68), (8, 4.68), (10, 5.68)];
+
+fn pitch_class(semitones: f32) -> usize {
+    (semitones.round() as i32).rem_euclid(12) as usize
+}
+
+fn pitch_key_label(semitones: f32, minor: bool) -> String {
+    let pc = pitch_class(semitones);
+    if minor {
+        format!("{} / {} Min", CAMELOT_MINOR[pc], NOTE_NAMES[pc])
+    } else {
+        format!("{} / {} Maj", CAMELOT_MAJOR[pc], NOTE_NAMES[pc])
+    }
+}
+
+/// Maps a clicked piano pitch class (0..12) to the shortest semitone shift in -6..=+6
+/// (or preserves octave sign when already shifted far).
+fn piano_key_semitones(pc: usize, _current: f32) -> f32 {
+    let mut delta = (pc as i32).rem_euclid(12);
+    if delta > 6 {
+        delta -= 12;
+    }
+    delta as f32
+}
+
+impl Desk {
+    /// Real-time Pitch & Musical Key Shifter with interactive 12-key piano and Camelot notation.
+    pub fn pitch_shifter(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let w = width - 32.;
+        let narrow = w < 520.;
+        let card_h = if narrow { 304. } else { 268. };
+        let card = ui.allocate(vec2(width, card_h));
+        if !card.intersects(&ui.clip) {
+            return;
+        }
+        surface(ui, card, 23., 0.);
+        let line = |y: f32, h: f32| sub(card, 16., y, w, h);
+
+        let before = (
+            self.extra.pitch_semitones_sanitized(),
+            self.extra.pitch_minor,
+            self.extra.pitch_current_only,
+        );
+        let mut st = before.0;
+        let mut held = false;
+
+        // Header: title + active key/Camelot badge + Reset button.
+        let head = line(14., 34.);
+        let title = tr("Pitch & Key Shifter");
+        let title_w = ui.ctx.measure(title, 18., Weight::Bold).x;
+        text(ui, sub(head, 0., 0., title_w + 8., 34.), title, 18., Weight::Bold, WHITE);
+
+        let badge = format!("{} st  ·  {}", signed(st), pitch_key_label(st, self.extra.pitch_minor));
+        let reset_label = tr("Reset");
+        let reset_w = (ui.ctx.measure(reset_label, 13.5, Weight::Semibold).x + 32.).max(64.);
+        let badge_x = title_w + 16.;
+        let badge_w = (w - badge_x - reset_w - 10.).max(0.);
+        if badge_w > 90. {
+            let color = if st.abs() >= 0.05 { accent_color() } else { MUTED };
+            text(ui, sub(head, badge_x, 0., badge_w, 34.), &badge, 13.5, Weight::Semibold, color);
+        }
+        if pill(ui, "pitch-reset", sub(head, w - reset_w, 1., reset_w, 32.), reset_label, None, false) {
+            st = 0.;
+        }
+
+        // Row 2: Scale (Major/Minor) + Scope (All tracks / Current song).
+        let ctrl_y = 54.;
+        let scale_labels = [tr("Major (B)"), tr("Minor (A)")];
+        let scope_labels = [tr("All tracks"), tr("Current song")];
+        let mut minor_idx = self.extra.pitch_minor as usize;
+        let mut scope_idx = self.extra.pitch_current_only as usize;
+        if narrow {
+            let half = ((w - 8.) * 0.5).max(120.);
+            let r1 = line(ctrl_y, 34.);
+            if ui.in_rect("pitch-scale", sub(r1, 0., 0., half, 34.), |ui| {
+                ui.add(Segmented::new(&mut minor_idx, &scale_labels).width(half))
+            }).changed() {
+                self.extra.pitch_minor = minor_idx == 1;
+            }
+            if ui.in_rect("pitch-scope", sub(r1, half + 8., 0., w - half - 8., 34.), |ui| {
+                ui.add(Segmented::new(&mut scope_idx, &scope_labels).width(w - half - 8.))
+            }).changed() {
+                self.extra.pitch_current_only = scope_idx == 1;
+            }
+        } else {
+            let r1 = line(ctrl_y, 34.);
+            let scale_w = 180.;
+            let scope_w = 210.;
+            if ui.in_rect("pitch-scale", sub(r1, 0., 0., scale_w, 34.), |ui| {
+                ui.add(Segmented::new(&mut minor_idx, &scale_labels).width(scale_w))
+            }).changed() {
+                self.extra.pitch_minor = minor_idx == 1;
+            }
+            if ui.in_rect("pitch-scope", sub(r1, w - scope_w, 0., scope_w, 34.), |ui| {
+                ui.add(Segmented::new(&mut scope_idx, &scope_labels).width(scope_w))
+            }).changed() {
+                self.extra.pitch_current_only = scope_idx == 1;
+            }
+        }
+
+        // Row 3: Semitone - / slider / + controls.
+        let slider_row = line(ctrl_y + 42., 34.);
+        if pill(ui, "pitch-minus", sub(slider_row, 0., 1., 42., 32.), "−1", None, false) {
+            st = (st.round() - 1.).clamp(-12., 12.);
+        }
+        if pill(ui, "pitch-plus", sub(slider_row, w - 42., 1., 42., 32.), "+1", None, false) {
+            st = (st.round() + 1.).clamp(-12., 12.);
+        }
+        let track = sub(slider_row, 52., 1., (w - 104.).max(60.), 32.);
+        let sr = ui.in_rect("pitch-slider", track, |ui| {
+            ui.add(
+                Slider::new(&mut st, -12.0..=12.0)
+                    .width(track.width())
+                    .scale(0.62)
+                    .step(0.5)
+                    .tint(accent_color())
+                    .track_color(Color::white(0.18)),
+            )
+        });
+        ui.ctx.access_label(sr.id, tr("Pitch shift in semitones"));
+        held |= sr.held;
+
+        // Interactive 12-key piano keyboard with Camelot codes.
+        let piano_y = ctrl_y + 84.;
+        let piano_h = if narrow { 112. } else { 106. };
+        let piano = line(piano_y, piano_h);
+        let white_w = piano.width() / 7.;
+        let black_w = white_w * 0.62;
+        let black_h = piano_h * 0.58;
+        let active_pc = pitch_class(st);
+        let shifted = st.abs() >= 0.05;
+
+        // Precompute black-key rects so white-key hit-testing never steals clicks on black keys.
+        let black_rects: Vec<(usize, Rect)> = BLACK_KEYS
+            .iter()
+            .map(|&(pc, slot)| {
+                let x = piano.left() + slot * white_w;
+                (pc, rect(x, piano.top(), black_w, black_h))
+            })
+            .collect();
+        let pointer_on_black = ui
+            .ctx
+            .input
+            .pointer
+            .is_some_and(|p| black_rects.iter().any(|(_, r)| r.contains(p)));
+
+        let mut clicked_pc: Option<usize> = None;
+        for (i, &pc) in WHITE_KEYS.iter().enumerate() {
+            let kr = rect(
+                piano.left() + i as f32 * white_w + 1.5,
+                piano.top(),
+                (white_w - 3.).max(12.),
+                piano_h,
+            );
+            let r = ui.interact(ui.make_id(("piano-key", pc)), kr, Sense::Click);
+            let selected = active_pc == pc && (shifted || pc == 0);
+            let hovered = r.hovered && !pointer_on_black;
+            if r.clicked && !pointer_on_black {
+                clicked_pc = Some(pc);
+            }
+            let bg = if selected {
+                accent_color().fade(if shifted { 0.92 } else { 0.35 })
+            } else if hovered {
+                Color::hex(0xebe9f5)
+            } else {
+                Color::hex(0xdcd9e8)
+            };
+            ui.painter().fill(kr, 7., bg);
+            ui.painter().stroke(kr, 7., 1., Color::black(0.18));
+            let fg = if selected && shifted { ink_color() } else { Color::hex(0x1b1826) };
+            let cam = if self.extra.pitch_minor { CAMELOT_MINOR[pc] } else { CAMELOT_MAJOR[pc] };
+            center(ui, rect(kr.left(), kr.bottom() - 36., kr.width(), 16.), NOTE_NAMES[pc], 12.5, Weight::Bold, fg);
+            center(ui, rect(kr.left(), kr.bottom() - 19., kr.width(), 15.), cam, 10.5, Weight::Medium, fg.fade(0.75));
+        }
+
+        for &(pc, kr) in &black_rects {
+            let r = ui.interact(ui.make_id(("piano-key", pc)), kr, Sense::Click);
+            let selected = active_pc == pc && shifted;
+            if r.clicked {
+                clicked_pc = Some(pc);
+            }
+            let bg = if selected {
+                accent_color()
+            } else if r.hovered {
+                Color::hex(0x343144)
+            } else {
+                Color::hex(0x181622)
+            };
+            ui.painter().fill(kr, 6., bg);
+            ui.painter().stroke(kr, 6., 1., Color::white(0.12));
+            let fg = if selected { ink_color() } else { WHITE };
+            let cam = if self.extra.pitch_minor { CAMELOT_MINOR[pc] } else { CAMELOT_MAJOR[pc] };
+            center(ui, rect(kr.left(), kr.bottom() - 33., kr.width(), 15.), NOTE_NAMES[pc], 11., Weight::Bold, fg);
+            center(ui, rect(kr.left(), kr.bottom() - 17., kr.width(), 14.), cam, 9.5, Weight::Medium, fg.fade(0.8));
+        }
+
+        if let Some(pc) = clicked_pc {
+            st = piano_key_semitones(pc, st);
+        }
+
+        if narrow {
+            let hint_y = piano_y + piano_h + 8.;
+            text(ui, line(hint_y, 20.), &badge, 12.5, Weight::Semibold, if shifted { accent_color() } else { MUTED });
+        }
+
+        let after = (st.clamp(-12., 12.), self.extra.pitch_minor, self.extra.pitch_current_only);
+        if (after.0 - before.0).abs() > 0.001 || after.1 != before.1 || after.2 != before.2 {
+            self.extra.pitch_semitones = after.0;
+            self.player.equalizer().configure(self.extra.eq_config());
+            if !held {
+                self.save();
+            }
+            ui.ctx.request_repaint();
+        }
+    }
 }

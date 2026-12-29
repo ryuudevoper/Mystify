@@ -140,8 +140,26 @@ impl AudioQuality {
 static AUDIO_QUALITY: AtomicU8 = AtomicU8::new(AudioQuality::Auto as u8);
 static ACCOUNT_FREE: AtomicBool = AtomicBool::new(false);
 
+/// The quality on a connection that is paid by what goes through it.
+static METERED_QUALITY: AtomicU8 = AtomicU8::new(AudioQuality::High as u8);
+static METERED: AtomicBool = AtomicBool::new(false);
+
 pub fn audio_quality() -> AudioQuality {
+    let chosen = if METERED.load(Ordering::Relaxed) { &METERED_QUALITY } else { &AUDIO_QUALITY };
+    AudioQuality::from_repr(chosen.load(Ordering::Relaxed))
+}
+
+/// The choice for any other connection, which a song in the cache may already have.
+pub fn usual_quality() -> AudioQuality {
     AudioQuality::from_repr(AUDIO_QUALITY.load(Ordering::Relaxed))
+}
+
+pub fn set_metered(on: bool) {
+    METERED.store(on, Ordering::Relaxed)
+}
+
+pub fn set_metered_quality(quality: AudioQuality) {
+    METERED_QUALITY.store(quality as u8, Ordering::Relaxed)
 }
 
 pub fn set_account_free(free: bool) {

@@ -17,6 +17,7 @@ struct State {
     started: Option<Instant>,
     events: VecDeque<String>,
     errors: VecDeque<String>,
+    runtime_snapshot: String,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -26,6 +27,7 @@ fn state() -> &'static Mutex<State> {
             started: Some(Instant::now()),
             events: VecDeque::with_capacity(MAX_EVENTS),
             errors: VecDeque::with_capacity(MAX_ERRORS),
+            runtime_snapshot: String::new(),
         })
     })
 }
@@ -35,50 +37,57 @@ fn uptime_tag(started: Option<Instant>) -> String {
     format!("+{secs:.1}s")
 }
 
-/// Redacts OS user home paths and OAuth/Spotify tokens so crash logs and copied debug info
-/// stay safe to paste into public GitHub issues.
+/// Redacts OS user home paths, Spotify user IDs, and OAuth/Spotify tokens so crash logs and
+/// copied debug info stay safe to paste into public GitHub issues.
 pub fn sanitize(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
-        if let Some(pos) = find_sensitive(&lower) {
+        if let Some((pos, kind)) = find_sensitive(&lower) {
             out.push_str(&rest[..pos]);
             let tail = &rest[pos..];
-            let tail_lower = &lower[pos..];
-            if tail_lower.starts_with("bearer ") {
-                out.push_str("Bearer <redacted>");
-                let after = &tail[7..];
-                let skip = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']'))
-                    .unwrap_or(after.len());
-                rest = &after[skip..];
-            } else if tail_lower.starts_with("c:\\users\\")
-                || tail_lower.starts_with("c:/users/")
-                || tail_lower.starts_with("/users/")
-                || tail_lower.starts_with("/home/")
-            {
-                let prefix_len = if tail_lower.starts_with("c:") {
-                    9
-                } else if tail_lower.starts_with("/users/") {
-                    7
-                } else {
-                    6
-                };
-                out.push_str("<home>/");
-                let after_prefix = &tail[prefix_len..];
-                let user_end = after_prefix
-                    .find(|c: char| matches!(c, '\\' | '/' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ',' | ')' | ':'))
-                    .unwrap_or(after_prefix.len());
-                let after_user = &after_prefix[user_end..];
-                rest = after_user.strip_prefix('\\').or_else(|| after_user.strip_prefix('/')).unwrap_or(after_user);
-            } else {
-                // Token-like `BQ...` prefix.
-                out.push_str("<redacted-token>");
-                let skip = tail
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']'))
-                    .unwrap_or(tail.len());
-                rest = &tail[skip..];
+            match kind {
+                SensitiveKind::Bearer => {
+                    out.push_str("Bearer <redacted>");
+                    let after = &tail[7..];
+                    let skip = after
+                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']'))
+                        .unwrap_or(after.len());
+                    rest = &after[skip..];
+                }
+                SensitiveKind::SpotifyUser => {
+                    out.push_str("spotify:user:<redacted>");
+                    let after = &tail[13..];
+                    let skip = after
+                        .find(|c: char| {
+                            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '/' | ':' | '?')
+                        })
+                        .unwrap_or(after.len());
+                    rest = &after[skip..];
+                }
+                SensitiveKind::HomePath(prefix_len) => {
+                    out.push_str("<home>/");
+                    let after_prefix = &tail[prefix_len..];
+                    let user_end = after_prefix
+                        .find(|c: char| {
+                            matches!(c, '\\' | '/' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ',' | ')' | ':')
+                        })
+                        .unwrap_or(after_prefix.len());
+                    let after_user = &after_prefix[user_end..];
+                    rest = after_user
+                        .strip_prefix('\\')
+                        .or_else(|| after_user.strip_prefix('/'))
+                        .unwrap_or(after_user);
+                }
+                SensitiveKind::Token => {
+                    // Token-like `BQ...` prefix.
+                    out.push_str("<redacted-token>");
+                    let skip = tail
+                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']'))
+                        .unwrap_or(tail.len());
+                    rest = &tail[skip..];
+                }
             }
         } else {
             out.push_str(rest);
@@ -88,16 +97,41 @@ pub fn sanitize(input: &str) -> String {
     out
 }
 
-fn find_sensitive(lower: &str) -> Option<usize> {
+#[derive(Clone, Copy)]
+enum SensitiveKind {
+    Bearer,
+    SpotifyUser,
+    HomePath(usize),
+    Token,
+}
+
+fn find_sensitive(lower: &str) -> Option<(usize, SensitiveKind)> {
     let candidates = [
-        lower.find("bearer "),
-        lower.find("c:\\users\\"),
-        lower.find("c:/users/"),
-        lower.find("/users/"),
-        lower.find("/home/"),
-        find_spotify_token(lower),
+        lower.find("bearer ").map(|p| (p, SensitiveKind::Bearer)),
+        lower.find("spotify:user:").map(|p| (p, SensitiveKind::SpotifyUser)),
+        find_windows_users_path(lower).map(|p| (p, SensitiveKind::HomePath(9))),
+        lower.find("/users/").map(|p| (p, SensitiveKind::HomePath(7))),
+        lower.find("/home/").map(|p| (p, SensitiveKind::HomePath(6))),
+        find_spotify_token(lower).map(|p| (p, SensitiveKind::Token)),
     ];
-    candidates.into_iter().flatten().min()
+    candidates.into_iter().flatten().min_by_key(|(pos, _)| *pos)
+}
+
+fn find_windows_users_path(lower: &str) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    if bytes.len() < 9 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 9 {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && (&bytes[i + 2..i + 9] == b"\\users\\" || &bytes[i + 2..i + 9] == b"/users/")
+        {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn find_spotify_token(lower: &str) -> Option<usize> {
@@ -165,6 +199,22 @@ pub fn record_error(category: &'static str, detail: impl AsRef<str>) {
     }
 }
 
+/// Stores the latest sanitized runtime snapshot for inclusion in crash reports.
+pub fn set_runtime_snapshot(snapshot: impl AsRef<str>) {
+    let clean = sanitize(snapshot.as_ref().trim());
+    let truncated: String = clean.chars().take(1500).collect();
+    if let Ok(mut s) = state().lock() {
+        s.runtime_snapshot = truncated;
+    }
+}
+
+/// Returns up to `limit` most recent sanitized diagnostic breadcrumbs.
+pub fn recent_events(limit: usize) -> Vec<String> {
+    let Ok(s) = state().lock() else { return Vec::new() };
+    let skip = s.events.len().saturating_sub(limit);
+    s.events.iter().skip(skip).cloned().collect()
+}
+
 /// Returns up to `limit` most recent sanitized runtime errors.
 pub fn recent_errors(limit: usize) -> Vec<String> {
     let Ok(s) = state().lock() else { return Vec::new() };
@@ -187,6 +237,7 @@ fn format_report(
     thread_name: &str,
     location: &str,
     message: &str,
+    runtime_snapshot: &str,
     events: &[String],
     errors: &[String],
     backtrace: &str,
@@ -199,6 +250,11 @@ fn format_report(
     out.push_str(&format!("Thread: {}\n", sanitize(thread_name)));
     out.push_str(&format!("Location: {}\n", sanitize(location)));
     out.push_str(&format!("Message: {}\n", sanitize(message)));
+    if !runtime_snapshot.trim().is_empty() {
+        out.push_str("\n--- Runtime Snapshot ---\n");
+        out.push_str(&sanitize(runtime_snapshot.trim()));
+        out.push('\n');
+    }
     if !errors.is_empty() {
         out.push_str("\n--- Recent Errors ---\n");
         for e in errors {
@@ -287,11 +343,35 @@ pub fn last_crash_summary() -> Option<String> {
     extract_summary(&text)
 }
 
+/// Writes the latest sanitized diagnostic report to `<data_dir>/logs/debug.log`.
+pub fn write_debug_log(report: &str) -> Option<PathBuf> {
+    let dir = logs_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let (iso, _) = utc_stamp();
+    let mut out = format!("=== Mystify Debug Log ===\nTimestamp (UTC): {iso}\n\n");
+    out.push_str(&sanitize(report));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let path = dir.join("debug.log");
+    std::fs::write(&path, out).ok()?;
+    Some(path)
+}
+
 /// Opens the crash/debug logs folder in the OS file manager.
 pub fn open_logs_folder() {
     let dir = logs_dir();
     let _ = std::fs::create_dir_all(&dir);
-    crate::css::open_folder(&dir.join("last-crash.log"));
+    let debug_log = dir.join("debug.log");
+    let crash_log = dir.join("last-crash.log");
+    let target = if debug_log.is_file() {
+        debug_log
+    } else if crash_log.is_file() {
+        crash_log
+    } else {
+        debug_log
+    };
+    crate::css::open_folder(&target);
 }
 
 /// Installs the global panic hook that writes detailed crash reports with backtraces and
@@ -314,12 +394,18 @@ pub fn install() {
         let thread = std::thread::current();
         let thread_name = thread.name().unwrap_or("unnamed");
         let bt = Backtrace::force_capture().to_string();
-        let (events, errors) = state()
+        let (snapshot, events, errors) = state()
             .lock()
-            .map(|s| (s.events.iter().cloned().collect::<Vec<_>>(), s.errors.iter().cloned().collect::<Vec<_>>()))
+            .map(|s| {
+                (
+                    s.runtime_snapshot.clone(),
+                    s.events.iter().cloned().collect::<Vec<_>>(),
+                    s.errors.iter().cloned().collect::<Vec<_>>(),
+                )
+            })
             .unwrap_or_default();
         let (iso, tag) = utc_stamp();
-        let report = format_report(&iso, thread_name, &location, &message, &events, &errors, &bt);
+        let report = format_report(&iso, thread_name, &location, &message, &snapshot, &events, &errors, &bt);
 
         let dir = logs_dir();
         let last_path = dir.join("last-crash.log");
@@ -357,14 +443,18 @@ mod tests {
 
     #[test]
     fn sanitize_redacts_home_paths_and_tokens() {
-        let raw = r#"panic at C:\Users\Alice\AppData\Local\mystify\file.rs with Bearer BQAbCdEfGhIjKlMnOpQrStUvWxYz123456 and /home/bob/Music/song.flac"#;
+        let raw = r#"panic at C:\Users\Alice\AppData\Local\mystify\file.rs and D:\Users\Carol\doc.txt with Bearer BQAbCdEfGhIjKlMnOpQrStUvWxYz123456 and spotify:user:alice123:playlist:xyz and /home/bob/Music/song.flac"#;
         let clean = sanitize(raw);
         assert!(!clean.contains("Alice"), "{clean}");
+        assert!(!clean.contains("Carol"), "{clean}");
+        assert!(!clean.contains("alice123"), "{clean}");
         assert!(!clean.contains("bob"), "{clean}");
         assert!(!clean.contains("BQAbCdEf"), "{clean}");
-        assert!(clean.contains("<home>/AppData"));
-        assert!(clean.contains("Bearer <redacted>"));
-        assert!(clean.contains("<home>/Music/song.flac"));
+        assert!(clean.contains("<home>/AppData"), "{clean}");
+        assert!(clean.contains("<home>/doc.txt"), "{clean}");
+        assert!(clean.contains("Bearer <redacted>"), "{clean}");
+        assert!(clean.contains("spotify:user:<redacted>:playlist:xyz"), "{clean}");
+        assert!(clean.contains("<home>/Music/song.flac"), "{clean}");
     }
 
     #[test]
@@ -374,15 +464,29 @@ mod tests {
             "main",
             r"C:\Users\Dev\repo\crates\mystify\src\pages.rs:2723:41",
             "min > max",
+            "GPU: TestGPU | route=Album | focused=true",
             &["[+3.2s] route: Album".into()],
             &["[+3.0s] playback: http status 429".into()],
             "   0: mystify::pages::artwork_uv\n   1: rust_glass::app::run",
         );
         assert!(!report.contains("Dev"));
+        assert!(report.contains("--- Runtime Snapshot ---"), "{report}");
+        assert!(report.contains("GPU: TestGPU | route=Album | focused=true"), "{report}");
         let summary = extract_summary(&report).unwrap();
         assert!(summary.contains("2026-12-28T09:00:00Z"));
         assert!(summary.contains("pages.rs:2723:41"));
         assert!(summary.contains("min > max"));
         assert!(summary.contains("mystify::pages::artwork_uv"));
+    }
+
+    #[test]
+    fn recent_events_returns_sanitized_breadcrumbs_in_order() {
+        record("test_ev", r"opened C:\Users\Eve\secret");
+        record("test_ev", "second spotify:user:eve99");
+        let got = recent_events(2);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].contains("test_ev: opened <home>/secret"), "{got:?}");
+        assert!(got[1].contains("test_ev: second spotify:user:<redacted>"), "{got:?}");
+        assert!(!got[0].contains("Eve") && !got[1].contains("eve99"), "{got:?}");
     }
 }

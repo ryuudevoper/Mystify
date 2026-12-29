@@ -140,9 +140,7 @@ impl Desk {
             Event::Speakers(found) => self.v.casting.speakers = found,
             Event::CastStarted(id, result) => self.cast_started(ctx, &id, result),
             Event::UpnpDevices(found) => self.v.casting.upnp.devices = found,
-            Event::UpnpUpdate(snap) => self.upnp_update(ctx, snap),
-            Event::UpnpError(id, msg) => self.upnp_error(ctx, &id, msg),
-            Event::UpnpStopped(id) => self.upnp_stopped(ctx, &id),
+            Event::UpnpStopped(id, error) => self.upnp_stopped(ctx, id, error),
             Event::PictureShared(result) => self.picture_shared(ctx, result),
             Event::DownloadProgress(uri, title, done, total) => self.download_progress(ctx, &uri, &title, done, total),
             Event::DownloadDone(uri, outcome) => self.download_done(ctx, &uri, outcome),
@@ -174,6 +172,7 @@ impl Desk {
             return;
         }
         self.v.offline = want_offline;
+        crate::crash::record("net", if want_offline { "offline mode" } else { "back online" });
         if want_offline {
             let lib_route = Route::library();
             if self.v.online_library.is_none() {
@@ -248,6 +247,7 @@ impl Desk {
                 }
             }
             Err(e) => {
+                crate::crash::record_error("search", format!("{group:?}: {e}"));
                 self.v.search_errors.insert(key, e);
             }
         }
@@ -357,6 +357,9 @@ impl Desk {
         }
         // A page nobody asked for yet gets another try when it is opened.
         let unasked = foreseen && !current && self.v.pending_play.as_ref() != Some(&r);
+        if !unasked {
+            crate::crash::record_error("page", format!("{}: {error}", r.kind_label()));
+        }
         if !shown && !unasked {
             self.errors.insert(r, error);
         }
@@ -497,6 +500,27 @@ impl Desk {
         }
         match result {
             Ok(mut tracks) => {
+                if context.starts_with("spotify:track:")
+                    && tracks.first().is_none_or(|t| t.uri != context)
+                {
+                    let seed = self
+                        .audio
+                        .now_playing
+                        .as_ref()
+                        .filter(|t| t.uri == context)
+                        .cloned()
+                        .or_else(|| {
+                            self.pages.values().find_map(|p| {
+                                p.playback().and_then(|(_, _, list)| {
+                                    list.iter().find(|t| t.uri == context).cloned()
+                                })
+                            })
+                        });
+                    if let Some(seed) = seed {
+                        tracks.retain(|t| t.uri != context);
+                        tracks.insert(0, seed);
+                    }
+                }
                 tracks.retain(|t| !self.track_blocked(t));
                 if tracks.is_empty() {
                     ctx.toast(Some(Icon::Warning), tr("No playable tracks for this radio."));

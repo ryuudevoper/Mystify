@@ -57,6 +57,47 @@ impl Route {
             _ => "",
         }
     }
+    /// Privacy-safe route classification without IDs, URIs, usernames, or search queries.
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Home(_) => "Home",
+            Self::Search(_) => "Search",
+            Self::Library(_) => "Library",
+            Self::Item(u, _) => {
+                if u == LIKED || u == LIKED_SONGS_URI {
+                    "LikedSongs"
+                } else if u == LOCAL {
+                    "LocalFiles"
+                } else if u.starts_with("spotify:playlist:") {
+                    "Playlist"
+                } else if u.starts_with("spotify:album:") {
+                    "Album"
+                } else if u.starts_with("spotify:artist:") {
+                    "Artist"
+                } else if u.starts_with("spotify:track:") {
+                    "Track"
+                } else if u.starts_with("spotify:show:") {
+                    "Show"
+                } else if u.starts_with("spotify:episode:") {
+                    "Episode"
+                } else {
+                    "Item"
+                }
+            }
+            Self::LikedBy(_) => "LikedBy",
+            Self::Recents(_) => "Recents",
+            Self::Releases => "Releases",
+            Self::Files => "Files",
+            Self::Listening => "Listening",
+            Self::Discover => "Discover",
+            Self::Settings => "Settings",
+            Self::Extensions(_) => "Extensions",
+            Self::Profile => "Profile",
+            Self::Lyrics(_) => "Lyrics",
+            Self::User(_) => "User",
+            Self::Cards(_) => "Cards",
+        }
+    }
     pub fn link(raw: &str) -> Option<Self> {
         let raw = found::list_of(raw.trim());
         if raw.starts_with(moods::CONTEXT) {
@@ -365,9 +406,9 @@ pub enum ExtensionsView {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FpsLimit {
+    #[default]
     Fps60,
     Fps90,
-    #[default]
     #[serde(alias = "Monitor")]
     Adaptive,
 }
@@ -506,7 +547,7 @@ impl Graphics {
         ctx.quality = match self {
             Self::Off => Quality::Low,
             _ if eco => Quality::Low,
-            Self::Maximum => Quality::Full,
+            Self::Maximum => Quality::Auto,
             Self::Medium => Quality::Reduced,
         };
         ctx.theme.reduce_motion = reduce || self == Self::Off;
@@ -522,6 +563,18 @@ impl Graphics {
 }
 
 impl Extras {
+    pub fn lighter_animations(&self) -> bool {
+        self.eco || self.graphics == Graphics::Medium
+    }
+
+    pub fn frame_limit(&self) -> FpsLimit {
+        self.fps_limit.unwrap_or(if self.graphics != Graphics::Maximum {
+            FpsLimit::Fps60
+        } else {
+            FpsLimit::Adaptive
+        })
+    }
+
     pub const MAX_TRACK_OFFSET_MS: i32 = 30_000;
 
     pub fn track_offset(&self, uri: &str) -> i32 {
@@ -988,7 +1041,9 @@ pub struct Extras {
     pub zoom_percent: Option<u16>,
     pub graphics: Graphics,
     pub eco: bool,
-    pub fps_limit: FpsLimit,
+    // An explicit choice survives preset changes. Missing means follow the preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps_limit: Option<FpsLimit>,
     pub close_behavior: CloseBehavior,
     /// One-time migration so existing installs switch from the legacy tray default to Quit.
     #[serde(default)]
@@ -1013,6 +1068,10 @@ pub struct Extras {
     pub plain: bool,
     pub output: Option<String>,
     pub audio_quality: AudioQuality,
+    /// The same where the connection is paid by what goes through it. High if not chosen.
+    pub mobile_quality: Option<AudioQuality>,
+    /// Closing the app on a phone ends the music.
+    pub stop_when_closed: bool,
     pub download_quality: AudioQuality,
     pub quality_split: bool,
     /// Change it with [`Desk::set_artwork`].
@@ -1109,6 +1168,15 @@ pub struct Extras {
     pub eq_saved: Vec<(String, equalizer::Curve)>,
     pub eq_devices: HashMap<String, equalizer::Profile>,
     pub eq_name: Option<String>,
+    /// Real-time pitch shift in semitones (-12.0..=+12.0).
+    #[serde(default)]
+    pub pitch_semitones: f32,
+    /// Show Minor (A) Camelot keys instead of Major (B) on the pitch piano UI.
+    #[serde(default)]
+    pub pitch_minor: bool,
+    /// When true, reset pitch shift back to 0 when the playing song changes.
+    #[serde(default)]
+    pub pitch_current_only: bool,
     #[serde(default)]
     pub playlist_sort: HashMap<String, PlaylistSortSetting>,
     #[serde(default)]
@@ -1520,6 +1588,9 @@ pub struct View {
     pub reconnect: bool,
     /// Settings asked for it. `Mystify::update` has the window and the timings it needs.
     pub copy_debug_info: bool,
+    pub open_logs_folder: bool,
+    pub last_perf_log: f64,
+    pub last_snapshot_at: f64,
     pub cache_bytes: Option<u64>,
     /// When the cache was last measured for Settings, in `Context::time`.
     pub cache_at: f64,
@@ -2022,9 +2093,16 @@ mod tests {
         );
     }
     #[test]
-    fn frame_rate_limit_defaults_to_adaptive() {
+    fn frame_rate_limit_follows_preset_unless_saved() {
         let extras: Extras = serde_json::from_str("{}").unwrap();
-        assert_eq!(extras.fps_limit, FpsLimit::Adaptive);
+        assert_eq!(extras.frame_limit(), FpsLimit::Fps60);
+        for limit in [FpsLimit::Adaptive, FpsLimit::Fps90, FpsLimit::Fps60] {
+            let saved = serde_json::json!({ "fps_limit": limit });
+            let mut prefs: Extras = serde_json::from_value(saved).unwrap();
+            assert_eq!(prefs.frame_limit(), limit);
+            prefs.graphics = Graphics::Maximum;
+            assert_eq!(prefs.frame_limit(), limit);
+        }
         assert_eq!(extras.close_behavior, CloseBehavior::Quit);
         assert!(!extras.close_behavior_v2);
         assert_eq!(extras.extensions_view, ExtensionsView::Grid);

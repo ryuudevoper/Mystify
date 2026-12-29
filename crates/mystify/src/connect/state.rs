@@ -155,7 +155,16 @@ pub(super) struct Publisher {
     pub yielding: bool,
     revision: i64,
     needs_state_updates: bool,
+    /// What played before a command to start something, until the player has taken that up.
+    before: Option<(Arc<PlayerState>, Instant)>,
+    /// When this device took over. Spotify may still name the one before for a moment.
+    claimed: Option<Instant>,
 }
+
+/// How long the player may take to begin what another device asked for.
+const TAKES_UP: Duration = Duration::from_secs(2);
+/// How long Spotify may go on naming the device that played before.
+const SETTLES: Duration = Duration::from_secs(5);
 
 impl Publisher {
     pub fn new(id: &str, s: Arc<PlayerState>) -> Self {
@@ -168,6 +177,8 @@ impl Publisher {
             yielding: false,
             revision: 0,
             needs_state_updates: false,
+            before: None,
+            claimed: None,
         }
     }
 
@@ -177,9 +188,12 @@ impl Publisher {
         self.dirty = true;
     }
 
-    pub fn activate(&mut self) {
+    /// Another device started something here. `before` is the player as it was until then.
+    pub fn activate(&mut self, before: Arc<PlayerState>) {
         self.yielding = false;
         self.activating = true;
+        self.before = Some((before, Instant::now()));
+        self.claimed = Some(Instant::now());
     }
 
     // Keep ownership across transport failures only. Registration is always
@@ -196,6 +210,13 @@ impl Publisher {
         if cluster.changed_timestamp_ms <= self.revision {
             return false;
         }
+        let own = cluster.active_device_id == self.request.device.device_info.device_id;
+        if own {
+            self.claimed = None;
+        } else if self.request.is_active && self.claimed.is_some_and(|at| at.elapsed() < SETTLES) {
+            // News from before this device took over. Asked again later if it stays that way.
+            return false;
+        }
         self.revision = cluster.changed_timestamp_ms;
         if cluster.needs_state_updates && !self.needs_state_updates && self.request.is_active {
             self.dirty = true;
@@ -205,7 +226,7 @@ impl Publisher {
             && !self.activating
             && !self.yielding
             && !cluster.active_device_id.is_empty()
-            && cluster.active_device_id != self.request.device.device_info.device_id
+            && !own
         {
             self.yielding = true;
             self.dirty = true;
@@ -215,6 +236,17 @@ impl Publisher {
     }
 
     pub fn update(&mut self, s: Arc<PlayerState>) -> bool {
+        if let Some((before, at)) = &self.before {
+            // The song from before must not be announced as the one that was asked for.
+            let same = before.playback_generation == s.playback_generation
+                && before.paused == s.paused
+                && before.audio_loading == s.audio_loading
+                && before.now_playing.as_ref().map(|t| &t.uri) == s.now_playing.as_ref().map(|t| &t.uri);
+            if self.activating && same && at.elapsed() < TAKES_UP {
+                return false;
+            }
+            self.before = None;
+        }
         let old = &self.previous;
         let was_active = self.request.is_active;
         if self.yielding && active(&s) {
@@ -446,6 +478,30 @@ mod tests {
         assert!(!state.request.is_active);
         assert!(state.request.device.transfer_data.is_empty());
         assert!(!state.update(Arc::new(s)));
+    }
+
+    #[test]
+    fn taking_over_is_not_undone_by_old_news() {
+        let song = |id: &str| Some(Track { uri: format!("spotify:track:{id}"), ..Default::default() });
+        // This device paused a song of its own a while ago, and another one plays.
+        let old = Arc::new(PlayerState { now_playing: song("3zOYmiNOuyDL0ClxJcEJ0T"), paused: true, ..Default::default() });
+        let mut state = Publisher::new("desk", old.clone());
+        state.activate(old.clone());
+        // The player has not taken the new song up, so the old one must not be announced.
+        assert!(!state.update(old.clone()));
+        assert!(!state.request.is_active);
+        let new = Arc::new(PlayerState { now_playing: song("3FZoov0ORtnr8TznSNI1y2"), playing: true, playback_generation: 1, ..Default::default() });
+        assert!(state.update(new.clone()));
+        assert!(state.request.is_active);
+        assert!(state.request.device.player_state.track.uri.ends_with("I1y2"));
+        // Spotify still names the phone for a moment. That does not pause what just began.
+        let mut cluster = Cluster { active_device_id: "phone".into(), changed_timestamp_ms: 10, ..Default::default() };
+        assert!(!state.observe(&cluster));
+        // Once this device was named, the phone can take over again at once.
+        (cluster.active_device_id, cluster.changed_timestamp_ms) = ("desk".into(), 11);
+        assert!(!state.observe(&cluster));
+        (cluster.active_device_id, cluster.changed_timestamp_ms) = ("phone".into(), 12);
+        assert!(state.observe(&cluster));
     }
 
     #[test]

@@ -16,8 +16,10 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
+import android.media.VolumeProvider
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -31,6 +33,13 @@ class PlayerService : Service() {
         var running: PlayerService? = null
             private set
         var song: JSONObject? = null
+
+        /** Whether the music outlives the app when that is swiped away. */
+        fun goesOn(): Boolean {
+            val s = song ?: return false
+            return running != null && s.optBoolean("playing") && !s.optBoolean("stops") && s.isNull("away")
+        }
+
         private const val CHANNEL = "player"
         private const val NOTE = 1
     }
@@ -45,7 +54,7 @@ class PlayerService : Service() {
 
     /** Headphones that are pulled out must not leave the phone playing aloud. */
     private val noisy = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = Bridge.send("control", "pause")
+        override fun onReceive(context: Context, intent: Intent) = Bridge.send("control", "hush")
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -64,11 +73,11 @@ class PlayerService : Service() {
                     AudioManager.AUDIOFOCUS_LOSS -> {
                         focused = false
                         paused = false
-                        Bridge.send("control", "pause")
+                        Bridge.send("control", "hush")
                     }
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                        paused = song?.optBoolean("playing") == true
-                        Bridge.send("control", "pause")
+                        paused = song?.optBoolean("playing") == true && !away()
+                        Bridge.send("control", "hush")
                     }
                     AudioManager.AUDIOFOCUS_GAIN -> if (paused) {
                         paused = false
@@ -83,6 +92,7 @@ class PlayerService : Service() {
                 override fun onStop() = Bridge.send("control", "pause")
                 override fun onSkipToNext() = Bridge.send("control", "next")
                 override fun onSkipToPrevious() = Bridge.send("control", "previous")
+                override fun onCustomAction(action: String, extras: Bundle?) = Bridge.send("control", action)
                 override fun onSeekTo(position: Long) = Bridge.send("seek", position)
             })
             isActive = true
@@ -92,7 +102,16 @@ class PlayerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
-        intent?.getStringExtra("control")?.let { Bridge.send("control", it) }
+        val control = intent?.getStringExtra("control")
+        if (control == "gone") {
+            // The notification was swiped away. Without a window, nothing would bring it back.
+            if (Bridge.alone) {
+                end()
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+            return START_NOT_STICKY
+        }
+        control?.let { Bridge.send("control", it) }
         show()
         return START_NOT_STICKY
     }
@@ -106,6 +125,32 @@ class PlayerService : Service() {
         super.onDestroy()
     }
 
+    /** Another device plays, and this one only shows and controls it. */
+    private fun away() = song?.isNull("away") == false
+
+    private var volume: VolumeProvider? = null
+
+    /** Lets the keys on the side of the phone change the volume of the device that plays. */
+    private fun routeVolume() {
+        val level = if (away()) song?.optInt("away") ?: 0 else null
+        val known = volume
+        if (level == null) {
+            if (known != null) session.setPlaybackToLocal(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            volume = null
+        } else if (known != null) {
+            if (known.currentVolume != level) known.currentVolume = level
+        } else {
+            volume = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, 100, level) {
+                override fun onSetVolumeTo(to: Int) {
+                    currentVolume = to.coerceIn(0, 100)
+                    Bridge.send("volume", currentVolume)
+                }
+
+                override fun onAdjustVolume(direction: Int) = onSetVolumeTo(currentVolume + direction * 4)
+            }.also(session::setPlaybackToRemote)
+        }
+    }
+
     fun end() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -114,10 +159,12 @@ class PlayerService : Service() {
     fun show() {
         val s = song ?: JSONObject()
         val playing = s.optBoolean("playing")
-        if (playing && !focused) {
+        routeVolume()
+        val here = playing && !away()
+        if (here && !focused) {
             focused = getSystemService(AudioManager::class.java).requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
-        if (playing && !awake.isHeld) awake.acquire(6 * 60 * 60 * 1000L) else if (!playing && awake.isHeld) awake.release()
+        if (here && !awake.isHeld) awake.acquire(6 * 60 * 60 * 1000L) else if (!here && awake.isHeld) awake.release()
         val art = s.optString("art")
         val picture = cover?.takeIf { it.first == art }?.second
         if (picture == null && art.startsWith("https://") && art != fetching) fetch(art)
@@ -130,8 +177,12 @@ class PlayerService : Service() {
                 .apply { picture?.let { putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) } }
                 .build()
         )
+        // Only the app itself can change the Liked Songs.
+        val heart = if (Bridge.alone) null else if (s.optBoolean("liked")) R.drawable.ic_heart else R.drawable.ic_heart_outline
+        val like = s.optString("like").ifEmpty { "Like" }
         session.setPlaybackState(
             PlaybackState.Builder()
+                .apply { heart?.let { addCustomAction(PlaybackState.CustomAction.Builder("like", like, it).build()) } }
                 .setActions(
                     PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
                         PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO
@@ -155,6 +206,8 @@ class PlayerService : Service() {
             .addAction(button(android.R.drawable.ic_media_previous, "<<", "previous"))
             .addAction(if (playing) button(android.R.drawable.ic_media_pause, "||", "pause") else button(android.R.drawable.ic_media_play, ">", "play"))
             .addAction(button(android.R.drawable.ic_media_next, ">>", "next"))
+            .apply { heart?.let { addAction(button(it, like, "like")) } }
+            .setDeleteIntent(PendingIntent.getService(this, 2, Intent(this, PlayerService::class.java).putExtra("control", "gone"), PendingIntent.FLAG_IMMUTABLE))
             .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
             .build()
         startForeground(NOTE, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)

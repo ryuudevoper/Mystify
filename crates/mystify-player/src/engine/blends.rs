@@ -193,6 +193,25 @@ fn sleep_at_end_prevents_handover_and_repeat_without_a_ui_tick() {
 }
 
 #[test]
+fn cast_skips_and_completion_leave_local_output_paused_until_handoff() {
+    let (player, _) = play(0);
+    player.send(PlayerCommand::SetCastOutput(true));
+    until(&player, "cast handoff", |s| s.paused);
+    player.next();
+    let skipped = until(&player, "manual skip", |s| title(s) == "b" && s.paused);
+    assert!(!skipped.playing && !skipped.audio_loading);
+    player.send(PlayerCommand::CastFinished { generation: skipped.playback_generation });
+    let next = until(&player, "receiver finished", |s| title(s) == "c" && s.paused);
+    assert_eq!(next.finished_serial, skipped.finished_serial + 1);
+    player.send(PlayerCommand::SetCastOutput(false));
+    player.send(PlayerCommand::CastFinished { generation: next.playback_generation });
+    player.seek_ms(500);
+    player.send(PlayerCommand::SetPaused(false));
+    let resumed = until(&player, "local handoff", |s| s.playing && s.position_ms >= 500);
+    assert_eq!(title(&resumed), "c");
+}
+
+#[test]
 fn routing_a_paused_player_does_not_resume_or_count_another_play() {
     let (player, _) = play(0);
     player.seek_ms(700);

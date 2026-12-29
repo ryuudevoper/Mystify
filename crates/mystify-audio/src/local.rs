@@ -1,4 +1,4 @@
-//! Local audio file decoding/probing (MP3, AAC/M4A, FLAC, Ogg Vorbis, WAV)
+//! Local audio file decoding/probing (MP3, AAC, M4A with AAC or ALAC, FLAC, Ogg Vorbis, WAV)
 //! using Symphonia. Used for local-files playback and scanning.
 
 use crate::growing::{GrowingAudio, GrowingReader};
@@ -229,6 +229,42 @@ impl StreamDecoder {
 
     pub fn sample_rate(&self) -> u32 {
         self.rate
+    }
+
+    pub fn channel_count(&self) -> usize {
+        self.channels
+    }
+
+    /// Check the decoded track, since a file extension is only a hint.
+    pub fn is_mp3(&self) -> bool {
+        self.decoder.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_MP3
+    }
+
+    /// A count in sample frames from the start of the track. Raw AAC and MP3
+    /// readers can estimate a duration from the bitrate, which is unsuitable
+    /// for an HTTP Content-Length.
+    pub(crate) fn exact_frames(&self) -> Option<u64> {
+        use symphonia::core::codecs::*;
+        let params = self.decoder.codec_params();
+        if !matches!(
+            params.codec,
+            CODEC_TYPE_FLAC
+                | CODEC_TYPE_VORBIS
+                | CODEC_TYPE_PCM_S16LE
+                | CODEC_TYPE_PCM_S24LE
+                | CODEC_TYPE_PCM_S32LE
+                | CODEC_TYPE_PCM_U8
+                | CODEC_TYPE_PCM_F32LE
+                | CODEC_TYPE_PCM_F64LE
+        ) || self.packet_ts != self.start_ts
+            || self.skip != 0
+        {
+            return None;
+        }
+        let time = params.time_base?;
+        params
+            .n_frames
+            .filter(|&n| n != 0 && time.numer == 1 && time.denom == self.rate)
     }
 
     pub(crate) fn open(source: Box<dyn MediaSource>, ext: &str) -> Result<Self, String> {
@@ -475,10 +511,17 @@ fn probe_source(source: Box<dyn MediaSource>, ext: &str) -> Option<AudioInfo> {
         info.fill(rev);
     }
     crate::text::repair(&mut [&mut info.title, &mut info.artist, &mut info.album]);
-    if let Some(cp) = probed.format.default_track().map(|t| &t.codec_params) {
-        let rate = cp.sample_rate.unwrap_or(0) as u64;
-        info.duration_ms = cp.n_frames.unwrap_or(0).saturating_mul(1000).checked_div(rate).unwrap_or(0);
-    }
+    let cp = &probed.format.default_track()?.codec_params;
+    // M4A can report a zero sample rate for ALAC above 65,535 Hz. The track's
+    // time base still gives the duration of each tick in n_frames.
+    let (num, den) = match cp.time_base {
+        Some(tb) => (tb.numer, tb.denom),
+        None => (1, cp.sample_rate?),
+    };
+    info.duration_ms = cp
+        .n_frames?
+        .saturating_mul(1000 * u64::from(num))
+        .checked_div(u64::from(den))?;
     (info.duration_ms > 0).then_some(info)
 }
 
@@ -1031,6 +1074,23 @@ mod tests {
                 assert!(!stream.advance().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn decodes_apple_lossless_in_m4a() {
+        // Two ALAC packets of opposite 16-bit ramps. The M4A sample entry has a zero rate.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ramp-alac.m4a");
+        let audio = decode_file(&path).unwrap();
+        assert_eq!((audio.sample_rate, audio.channels), (96000, 2));
+        assert_eq!(audio.frames(), 4800);
+        for (i, frame) in audio.samples.chunks_exact(2).enumerate() {
+            let sample = i as f32 / 32768.0;
+            assert_eq!(frame, [sample, -sample]);
+        }
+
+        let info = probe_info(&path).unwrap();
+        assert_eq!(info.title, "Stereo ramp");
+        assert_eq!(info.duration_ms, 50);
     }
 
     #[test]

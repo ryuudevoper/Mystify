@@ -59,8 +59,8 @@ pub fn popup_at(ctx: &mut Context, id: Id, anchor: Rect, at: Option<Vec2>, width
     let dt = ctx.dt;
     let size = if s.size == Vec2::ZERO { vec2(width, 60.0) } else { s.size };
     let full = match at {
-        Some(at) => Rect::from_min_size(at, size).clamp_inside(ctx.screen.shrink(8.0)),
-        None => place(anchor, size, ctx.screen),
+        Some(at) => Rect::from_min_size(at, size).clamp_inside(ctx.safe_area().shrink(8.0)),
+        None => place(anchor, size, ctx.safe_area()),
     };
     let target = if open { full } else { anchor };
     let (pt, st) = if open {

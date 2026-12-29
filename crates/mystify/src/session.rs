@@ -75,15 +75,30 @@ fn remote_image_url(raw: &str) -> Option<String> {
 }
 
 fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Track {
+    if local_files::is_local_uri(&rt.uri) {
+        if let Some(file) = local_files::file_for_uri(&rt.uri) {
+            return file.as_track();
+        }
+    }
+    let parsed_local = if local_files::is_local_uri(&rt.uri) {
+        local_files::parse_local_uri(&rt.uri)
+    } else {
+        None
+    };
     let meta = &rt.metadata;
     let pick = |keys: &[&str]| {
         keys.iter()
             .find_map(|k| meta.get(*k).filter(|v| !v.is_empty()).cloned())
     };
-    let title =
-        pick(&["title", "name", "track_name"]).unwrap_or_else(|| tr("Loading track…").into());
-    let artist_names = pick(&["artist_name", "artist_names", "artist"]).unwrap_or_default();
-    let album_title = pick(&["album_title", "album_name"]).unwrap_or_default();
+    let title = pick(&["title", "name", "track_name"])
+        .or_else(|| parsed_local.as_ref().map(|p| p.title.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| tr("Loading track…").into());
+    let artist_names = pick(&["artist_name", "artist_names", "artist"])
+        .or_else(|| parsed_local.as_ref().map(|p| p.artist.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let album_title = pick(&["album_title", "album_name"])
+        .or_else(|| parsed_local.as_ref().map(|p| p.album.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
     let album_uri = if rt.album_uri.is_empty() {
         pick(&["album_uri"]).unwrap_or_default()
     } else {
@@ -94,7 +109,7 @@ fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Tra
     } else {
         rt.artist_uri.clone()
     };
-    let album = (!album_uri.is_empty()).then(|| AlbumRef {
+    let album = (!album_uri.is_empty() || !album_title.is_empty()).then(|| AlbumRef {
         uri: album_uri,
         name: album_title,
     });
@@ -117,6 +132,7 @@ fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Tra
     }
     let duration = pick(&["duration"])
         .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| parsed_local.as_ref().map(|p| p.duration_ms).filter(|d| *d > 0))
         .unwrap_or(duration_ms);
     Track {
         uri: rt.uri.clone(),
@@ -149,6 +165,7 @@ fn seek_target(from: u64, by: i64, duration: u64) -> u64 {
 fn connect_toast(message: &str) -> String {
     match message {
         "Connect access denied" => tr("Spotify Connect access denied. Check your account.").into(),
+        "Device did not answer" => tr("That device didn’t answer. Open Spotify or Mystify there and try again.").into(),
         "Rate limited" => tr("Spotify Connect is rate limited. Try again in a minute.").into(),
         "Refreshing session" => tr("Refreshing Spotify session…").into(),
         "Connect request timed out" | "Connect unavailable" => {
@@ -303,8 +320,20 @@ impl PreloadedDesk {
         }
         extra.validate_eq();
         mystify_core::spclient::set_audio_quality(extra.audio_quality);
+        mystify_core::spclient::set_metered_quality(extra.mobile_quality.unwrap_or(AudioQuality::High));
         let cached_access = extra.dj_access;
         let skin = extra.skin.unwrap_or_default();
+        crate::crash::record(
+            "startup",
+            format!(
+                "skin={skin:?} graphics={:?} eco={} desktop_glass={} custom_css={} extensions={}",
+                extra.graphics,
+                extra.eco,
+                extra.desktop.on,
+                extra.custom_css,
+                extra.extensions.len()
+            ),
+        );
         let account = s.username().unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let cache_limit_bytes = prefs.audio_cache_limit_mb.clamp(64, 16384) * 1024 * 1024;
@@ -823,25 +852,7 @@ impl Desk {
             return;
         }
         if r != self.route {
-            let kind = match &r {
-                Route::Home(_) => "Home",
-                Route::Search(_) => "Search",
-                Route::Library(_) => "Library",
-                Route::Item(..) => "Item",
-                Route::LikedBy(_) => "LikedBy",
-                Route::Recents(_) => "Recents",
-                Route::Releases => "Releases",
-                Route::Files => "Files",
-                Route::Listening => "Listening",
-                Route::Discover => "Discover",
-                Route::Settings => "Settings",
-                Route::Extensions(_) => "Extensions",
-                Route::Profile => "Profile",
-                Route::Lyrics(_) => "Lyrics",
-                Route::User(_) => "User",
-                Route::Cards(_) => "Cards",
-            };
-            crate::crash::record("route", kind);
+            crate::crash::record("route", r.kind_label());
             self.v.past.push(self.route.clone());
             self.v.forward.clear();
             self.switch(r)
@@ -1284,7 +1295,8 @@ impl Desk {
     }
 
     fn active_remote_id(&self, local: &PlayerState) -> Option<String> {
-        if self.extra.no_connect || !self.v.connect.enabled || !self.v.connect.connected {
+        // The local queue drives DLNA even though the local audio output is paused.
+        if self.v.casting.upnp.is_active() || self.extra.no_connect || !self.v.connect.enabled || !self.v.connect.reachable() {
             return None;
         }
         let cluster = self.v.connect.cluster.as_ref()?;
@@ -1295,6 +1307,40 @@ impl Desk {
             return None;
         }
         cluster.active().map(|_| cluster.active_device_id.clone())
+    }
+    /// The other device that a chosen song belongs on: the one that plays, or the one that playback
+    /// is just moving to.
+    pub fn plays_away(&self) -> Option<String> {
+        let to = match &self.v.connect_pending {
+            Some((to, _)) if !self.v.casting.upnp.is_active() => Some(to.as_str()),
+            _ => self.remote_target(),
+        };
+        to.filter(|id| *id != self.extra.connect_id).map(str::to_owned)
+    }
+    /// Starts songs on the device that plays, if that is another one. The files of this device
+    /// can only play here.
+    fn start_away(&mut self, label: &str, uri: &str, tracks: &[Track], index: usize, shuffle: Option<bool>) -> bool {
+        let (Some(id), Some(track)) = (self.plays_away(), tracks.get(index)) else { return false };
+        if local_files::is_local_uri(&track.uri) {
+            return false;
+        }
+        self.v.remote_tracks.insert(track.uri.clone(), track.clone());
+        self.connect.play(&id, label, uri, tracks, index, 0, shuffle);
+        true
+    }
+    /// Lets media keys and notifications control what is shown as playing.
+    pub fn share_away(&self, state: &PlayerState) {
+        self.connect.share(self.remote_target().map(|id| (id, state.is_playing())))
+    }
+    /// What is shown while there is no window to draw: the other device goes on without us.
+    pub fn minimized_state(&mut self, local: &Arc<PlayerState>) -> Arc<PlayerState> {
+        self.v.connect = self.connect.snapshot();
+        let id = self.active_remote_id(local);
+        self.v.connect_remote = id.unwrap_or_default();
+        match &self.v.connect.cluster {
+            Some(cluster) if !self.v.connect_remote.is_empty() => Arc::new(self.build_remote_state(cluster, local, now_ms())),
+            _ => local.clone(),
+        }
     }
     fn pause_active(&mut self) {
         if self.upnp_pause() { return; }
@@ -1409,13 +1455,44 @@ impl Desk {
     }
     /// Moves what plays on the active device to `to`.
     pub fn connect_transfer(&mut self, ctx: &mut Context, to: &str) {
-        if !self.v.connect.connected {
+        if !self.v.connect.reachable() {
             ctx.toast(Some(Icon::Warning), tr("Spotify Connect is offline."));
             return;
         }
         let Some(cluster) = &self.v.connect.cluster else { return };
         let from = cluster.active_device_id.clone();
-        if from.is_empty() || to.is_empty() || from == to {
+        if to.is_empty() || from == to {
+            return;
+        }
+        if from.is_empty() {
+            // Nothing played for a while, so Spotify has nothing to move. The song here goes on there.
+            let song = self.local.now_playing.clone();
+            if to == self.v.connect.local_id {
+                if song.is_some() {
+                    self.player.send(PlayerCommand::SetPaused(false))
+                }
+            } else if let Some(song) = song.filter(|t| t.narration.is_none() && !local_files::is_local_uri(&t.uri)) {
+                let a = self.local.clone();
+                let tracks: Vec<Track> = std::iter::once(song).chain(a.upcoming.iter().map(|u| u.track.clone())).collect();
+                self.v.connect_pending = Some((to.into(), ctx.time));
+                self.connect.play(to, &a.context_label, &a.context_uri, &tracks, 0, a.position_ms, None);
+                ctx.request_repaint()
+            } else {
+                ctx.toast(Some(Icon::Info), tr("Choose a song first."))
+            }
+            return;
+        }
+        if from == self.v.connect.local_id
+            && self
+                .local
+                .now_playing
+                .as_ref()
+                .is_some_and(|t| local_files::is_local_uri(&t.uri))
+        {
+            ctx.toast(
+                Some(Icon::Info),
+                tr(if phone::handheld() { "Local files can only play on this phone." } else { "Local files can only play on this computer." }),
+            );
             return;
         }
         let paused = if from == self.v.connect.local_id {
@@ -1497,7 +1574,7 @@ impl Desk {
             .or_else(|| {
                 device.map(|d| {
                     if d.is_self {
-                        tr("This computer").into()
+                        tr(connect::this_device()).into()
                     } else {
                         tf("Playing on {device}", &[("device", &d.name)])
                     }
@@ -1548,6 +1625,7 @@ impl Desk {
             self.v.connect = snapshot;
             if error_changed {
                 if let Some(message) = error {
+                    self.v.connect_pending = None;
                     ctx.toast(Some(Icon::Warning), connect_toast(&message));
                 }
             }
@@ -1584,7 +1662,7 @@ impl Desk {
                 .as_ref()
                 .map(|c| c.active_device_id.as_str())
                 .unwrap_or_default();
-            if active == target || ctx.time - at > 8. {
+            if active == target || ctx.time - at > 14. {
                 self.v.connect_pending = None;
             }
         }
@@ -1740,6 +1818,9 @@ impl Desk {
         self.v.last_tray = Some((tip, playing));
     }
     pub fn start(&mut self, label: &str, uri: &str, ts: &[Track], idx: usize) {
+        self.start_with(label, uri, ts, idx, false)
+    }
+    pub fn start_with(&mut self, label: &str, uri: &str, ts: &[Track], idx: usize, shuffle: bool) {
         if ts.is_empty() {
             return;
         }
@@ -1762,8 +1843,14 @@ impl Desk {
         }
         // By place, not by song: a list may have the same one twice.
         let start = ts.iter().take(idx).filter(|t| !self.track_blocked(t)).count().min(tracks.len() - 1);
+        if self.start_away(label, uri, &tracks, start, shuffle.then_some(true)) {
+            return;
+        }
         self.player
-            .play_context(label.into(), uri.into(), tracks, start)
+            .play_context(label.into(), uri.into(), tracks, start);
+        if shuffle {
+            self.player.set_shuffle(true)
+        }
     }
     pub fn single(&mut self, t: &Track) {
         if !t.is_playable() || self.track_blocked(t) {
@@ -1775,7 +1862,9 @@ impl Desk {
         self.v.started = true;
         self.v.pending_play = None;
         self.v.restore = None;
-        self.player.play_track(t.clone())
+        if !self.start_away(&t.title, &t.uri, std::slice::from_ref(t), 0, None) {
+            self.player.play_track(t.clone())
+        }
     }
     pub fn play_route(&mut self, ctx: &mut Context, r: Route) {
         // A pressed play button picks from DJ; opening the card only opens the menu.
@@ -1966,9 +2055,9 @@ impl Desk {
         if self.v.loading_since.is_none() && self.loading.contains_key(&self.route) {
             self.v.loading_since = Some(ctx.time);
         }
-        self.sync_connect(ctx);
         let local = self.player.snapshot();
         self.local = local.clone();
+        self.sync_connect(ctx);
         self.mix_tick();
         let remote_id = self.active_remote_id(local.as_ref());
         if remote_id.is_some() && self.v.connect_remote.is_empty() && local.ab_repeat != mystify_player::AbRepeat::Off {
@@ -1992,6 +2081,7 @@ impl Desk {
             }
             _ => local,
         };
+        self.share_away(&display);
         self.track_transition(ctx, &display);
         self.audio = self.apply_upnp_display(&display);
         self.tick_listening();
@@ -2012,6 +2102,10 @@ impl Desk {
             if current != liked {
                 self.refresh_playlist_if_stale(&liked);
             }
+        }
+        if focused && !self.v.was_focused && !self.extra.no_connect {
+            // The connection may have gone while no one looked.
+            self.connect.refresh()
         }
         self.v.was_focused = focused;
         self.extra.graphics.apply(ctx, self.extra.eco, self.extra.reduce);
@@ -2097,11 +2191,11 @@ impl Desk {
         } else if busy {
             35
         } else if !self.audio.is_playing() {
-            if ctx.input.focused { 2000 } else { 3000 }
+            if ctx.input.focused { 2000 } else { 5000 }
+        } else if !ctx.input.focused {
+            1000
         } else if self.v.expanded || self.v.lyrics_open || matches!(self.v.pane, Pane::Lyrics | Pane::Details) {
-            if ctx.input.focused { 125 } else { 250 }
-        } else if ctx.input.focused {
-            200
+            125
         } else {
             500
         })
@@ -2180,6 +2274,19 @@ impl Desk {
             }
         }
     }
+    /// What only the notification on a phone shows.
+    #[cfg(target_os = "android")]
+    pub fn tell_media(&mut self) {
+        let liked = self.audio.now_playing.as_ref().is_some_and(|t| self.saved(&t.uri));
+        let stops = self.extra.stop_when_closed;
+        if let Some(m) = &mut self.media {
+            (m.liked, m.stops) = (liked, stops)
+        }
+        android::sleep_at(match &self.v.sleep {
+            Some(SleepTimer::Minutes { until, .. }) => Some(*until),
+            _ => None,
+        })
+    }
     pub fn windows(&mut self, win: Option<&Window>, now: f64) {
         let Some(w) = win else { return };
         self.desktop.set_window(w);
@@ -2188,8 +2295,16 @@ impl Desk {
             self.v.media_tried = false
         } else if !self.v.media_tried && now > 0.25 {
             self.v.media_tried = true;
-            self.media = media::Media::start(w, &self.player)
+            self.media = media::Media::start(w, &self.player);
+            #[cfg(target_os = "android")]
+            if let Some(go_on) = android::taken_over() {
+                self.v.restore = None;
+                self.v.started = true;
+                self.player.send(go_on)
+            }
         }
+        #[cfg(target_os = "android")]
+        self.tell_media();
         if let Some(m) = &mut self.media {
             self.v.media_error = m.sync(&self.audio).is_err()
         }
@@ -2254,5 +2369,35 @@ mod tests {
                 "spotify:artist:y"
             ]
         );
+    }
+
+    #[test]
+    fn remote_track_fallback_parses_local_uri_without_metadata() {
+        let rt = crate::connect::RemoteTrackView {
+            uri: "spotify:local:Daft+Punk:Discovery:One+More+Time:320".into(),
+            ..Default::default()
+        };
+        let track = super::remote_track_fallback(&rt, 0);
+        assert_eq!(track.title, "One More Time");
+        assert_eq!(track.artist_names, "Daft Punk");
+        assert_eq!(track.album.as_ref().map(|a| a.name.as_str()), Some("Discovery"));
+        assert_eq!(track.duration_ms, 320_000);
+    }
+
+    #[test]
+    fn remote_track_fallback_prefers_metadata_over_local_uri() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("title".into(), "Custom Title".into());
+        metadata.insert("artist_name".into(), "Custom Artist".into());
+        let rt = crate::connect::RemoteTrackView {
+            uri: "spotify:local:Daft+Punk:Discovery:One+More+Time:320".into(),
+            metadata,
+            ..Default::default()
+        };
+        let track = super::remote_track_fallback(&rt, 0);
+        assert_eq!(track.title, "Custom Title");
+        assert_eq!(track.artist_names, "Custom Artist");
+        assert_eq!(track.album.as_ref().map(|a| a.name.as_str()), Some("Discovery"));
+        assert_eq!(track.duration_ms, 320_000);
     }
 }

@@ -205,6 +205,9 @@ pub(crate) enum HostEvent {
     Access(accesskit_winit::Event),
     #[cfg(target_os = "android")]
     Input(Event),
+    /// The activity ends. Whether the app goes on without one.
+    #[cfg(target_os = "android")]
+    End(bool),
     Wake,
 }
 
@@ -336,7 +339,7 @@ fn a_press_does_not_outlive_its_window() {
 }
 
 /// A window shows the same frame at most this long, should the system have lost it unnoticed.
-const SHOWN_FOR: Duration = Duration::from_secs(5);
+const SHOWN_FOR: Duration = Duration::from_secs(60);
 /// Frames that may wait for the display.
 const FRAME_QUEUE: u32 = 2;
 /// Shortest time between frames that nothing paces, neither the GPU surface nor a known display.
@@ -513,6 +516,8 @@ struct Host<A: App> {
     peaks: Peaks,
     trace: Option<Trace>,
     window_dark: Option<bool>,
+    #[cfg(target_os = "android")]
+    goes_on: bool,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -562,8 +567,16 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         peaks: Peaks::default(),
         trace: Trace::open(),
         window_dark: None,
+        #[cfg(target_os = "android")]
+        goes_on: false,
     };
     let ran = el.run_app(&mut host).map_err(|e| e.to_string());
+    #[cfg(target_os = "android")]
+    if host.goes_on {
+        // What it started in other threads needs it.
+        std::mem::forget(host);
+        return Ok(());
+    }
     host.app.closed();
     ran?;
     match host.error {
@@ -1134,6 +1147,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             HostEvent::Input(ev) => {
                 self.events.push(ev);
                 self.redraw = true;
+                return;
+            }
+            #[cfg(target_os = "android")]
+            HostEvent::End(goes_on) => {
+                self.goes_on = goes_on;
+                el.exit();
                 return;
             }
             HostEvent::Wake => {

@@ -319,6 +319,10 @@ pub enum PlayerCommand {
         paused: bool,
     },
     Next,
+    /// Keep the queue active while a receiver handles audio output.
+    SetCastOutput(bool),
+    /// A DLNA receiver finished this occurrence of the song. Keep local output parked.
+    CastFinished { generation: u64 },
     Previous,
     SeekMs(u64),
     SetAbRepeat { generation: u64, action: AbRepeatAction },

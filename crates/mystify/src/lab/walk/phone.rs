@@ -3,6 +3,18 @@ use super::*;
 
 const PHONE: (u32, u32) = (447, 992);
 
+impl Walk {
+    /// Puts a finger down at `from` and lifts it `by` away from there.
+    async fn finger(&mut self, from: Vec2, by: Vec2) {
+        self.events(&[E::TouchStart(1, from)]);
+        for n in 1..=6 {
+            self.events(&[E::TouchMove(1, from + by * (n as f32 / 6.))]);
+        }
+        self.events(&[E::TouchEnd(1, from + by)]);
+        self.wait().await
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
 async fn everything_fits_a_phone() {
@@ -30,6 +42,52 @@ async fn everything_fits_a_phone() {
     w.save("phone-06-settings");
     w.go(Route::Listening).await;
     w.save("phone-07-history");
+    // A menu lies above the buttons of the system, whole and in reach.
+    let song = w.desk().audio.now_playing.clone().unwrap();
+    {
+        let ctx = &mut w.host.ctx;
+        w.app.0.popup(ctx, menus::Menu::track(song, None))
+    }
+    w.wait().await;
+    w.save("phone-13-menu");
+    let last = w.find(tr("Share")).unwrap();
+    assert!(last.y < PHONE.1 as f32 - 20. - 8. - 23., "{last:?}");
+    w.tap(Key::Escape);
+    w.wait().await;
+    // Thrown to the left, the bar goes on to the next song. Up, it opens the player.
+    let before = w.desk().player.snapshot().now_playing.clone().unwrap().uri;
+    let bar = w.find(tr("Expand player")).unwrap();
+    w.finger(bar, vec2(-160., 0.)).await;
+    assert_ne!(w.desk().player.snapshot().now_playing.clone().unwrap().uri, before);
+    assert!(!w.desk().v.expanded);
+    w.finger(bar, vec2(0., -120.)).await;
+    assert!(w.desk().v.expanded);
+    w.finger(vec2(220., 300.), vec2(0., 160.)).await;
+    assert!(!w.desk().v.expanded);
+    // What is chosen while another device plays, starts there and not here.
+    let own = w.desk().player.snapshot().now_playing.clone().unwrap().uri;
+    w.desk().player.send(PlayerCommand::SetPaused(true));
+    w.wait().await;
+    let connected = {
+        let device = |id: &str, name: &str| connect::DeviceView { id: id.into(), name: name.into(), can_play: true, can_transfer: true, can_be_controlled: true, volume_raw: 30000, ..Default::default() };
+        let mut player = connect::RemotePlayerView { is_playing: true, duration_ms: 200_000, ..Default::default() };
+        player.track.uri = own.clone();
+        let cluster = connect::ClusterView { active_device_id: "pc".into(), player, devices: vec![device("pc", "RMATO"), device("phone", "M52")], ..Default::default() };
+        connect::ConnectState { local_id: "phone".into(), enabled: true, connected: true, cluster: Some(cluster), ..Default::default() }
+    };
+    w.desk().extra.connect_id = "phone".into();
+    w.desk().extra.no_connect = false;
+    w.desk().v.connect = connected;
+    w.wait().await;
+    assert_eq!(w.desk().plays_away().as_deref(), Some("pc"));
+    w.save("phone-14-away");
+    let other = Track { uri: "spotify:track:3zOYmiNOuyDL0ClxJcEJ0T".into(), playable: true, ..Default::default() };
+    w.desk().single(&other);
+    w.wait().await;
+    let here = w.desk().player.snapshot();
+    assert!(!here.is_playing() && here.now_playing.as_ref().unwrap().uri == own);
+    w.desk().v.connect = Default::default();
+    w.wait().await;
     w.click(tr("More"));
     w.wait().await;
     w.save("phone-08-more");

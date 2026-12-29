@@ -75,6 +75,12 @@ impl AudioCache {
         format!("{}.{}", Self::sanitize(uri), crate::spclient::audio_quality().cache_tag())
     }
 
+    /// The same song in the quality for connections that are not paid by what goes through them.
+    fn usual_paths(&self, uri: &str) -> (PathBuf, PathBuf) {
+        let key = format!("{}.{}", Self::sanitize(uri), crate::spclient::usual_quality().cache_tag());
+        (self.dir.join(format!("{key}.ogg")), self.dir.join(format!("{key}.fmt")))
+    }
+
     /// Stable key for pinned audio, independent of the streaming quality setting.
     pub fn pin_key(uri: &str) -> String {
         Self::sanitize(uri)
@@ -119,6 +125,10 @@ impl AudioCache {
     pub fn open(&self, uri: &str) -> Option<(u32, fs::File)> {
         Self::read_entry(&self.pinned_data_path(uri), &self.pinned_format_path(uri))
             .or_else(|| Self::read_entry(&self.data_path(uri), &self.format_path(uri)))
+            .or_else(|| {
+                let (data, format) = self.usual_paths(uri);
+                Self::read_entry(&data, &format)
+            })
     }
 
     /// Returns `(format, path)` for a pinned or cached audio file on disk without reading it into RAM.

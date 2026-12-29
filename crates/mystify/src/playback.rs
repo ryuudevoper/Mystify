@@ -205,7 +205,8 @@ impl Movie {
         if self.frames.is_empty() {
             return;
         }
-        if playing {
+        let active = playing && ui.ctx.input.focused;
+        if active {
             let dt = (ui.ctx.time - self.start) * FPS;
             ui.ctx.request_repaint_after(Duration::from_secs_f64(
                 ((1. - dt.fract()) / FPS).max(0.005),
@@ -213,7 +214,7 @@ impl Movie {
         } else {
             self.start = ui.ctx.time - self.last as f64 / FPS
         }
-        let idx = if playing {
+        let idx = if active {
             ((ui.ctx.time - self.start) * FPS) as usize % self.frames.len()
         } else {
             self.last
@@ -231,14 +232,19 @@ impl Movie {
         }
     }
 }
-fn displayed_progress(position_ms: u64, duration_ms: u64, seek: Option<f32>) -> f32 {
+fn displayed_progress_step(position_ms: u64, duration_ms: u64, seek: Option<f32>, step_ms: u64) -> f32 {
     if let Some(seek) = seek {
         return seek.clamp(0., 1.);
     }
+    let step = step_ms.max(1);
+    let ms = position_ms / step * step;
+    (ms as f32 / duration_ms.max(1) as f32).clamp(0., 1.)
+}
+#[cfg(test)]
+fn displayed_progress(position_ms: u64, duration_ms: u64, seek: Option<f32>) -> f32 {
     // Match the normal 8 Hz playback tick so a 60 fps lyric sweep does not
     // redraw the distant progress bar and its glass every frame.
-    let ms = position_ms / 125 * 125;
-    (ms as f32 / duration_ms.max(1) as f32).clamp(0., 1.)
+    displayed_progress_step(position_ms, duration_ms, seek, 125)
 }
 pub fn active_line(l: &lyrics::Lyrics, ms: u64) -> Option<usize> {
     if l.sync_type == "UNSYNCED" {
@@ -332,7 +338,14 @@ impl Desk {
     /// The slider alone. Returns how far the song is, from 0 to 1.
     pub fn seek_line(&mut self, ui: &mut Ui, b: Rect) -> f32 {
         let duration = self.audio.duration_ms.max(1);
-        let mut pos = displayed_progress(self.audio.position_ms, duration, self.v.seek);
+        let step_ms = if !ui.ctx.input.focused {
+            1000
+        } else if ui.ctx.quality == Quality::Low {
+            500
+        } else {
+            250
+        };
+        let mut pos = displayed_progress_step(self.audio.position_ms, duration, self.v.seek, step_ms);
         let r = ui.in_rect("seek", b, |ui| {
             ui.add(
                 Slider::new(&mut pos, 0.0..=1.0)
@@ -1397,14 +1410,7 @@ impl Desk {
             }
             let menu = flat && r.clicked() && sidebar::pressed_menu(ui, body);
             if r.clicked() && !menu {
-                if self.remote_target().is_some() {
-                    ui.ctx.toast(
-                        Some(Icon::Info),
-                        tr("Queue is controlled on the active device."),
-                    );
-                } else {
-                    self.player.play_upcoming(entry.snapshot)
-                }
+                self.play_next_up(ui.ctx, entry.snapshot)
             }
             if r.secondary_clicked || menu {
                 self.popup(ui.ctx, Menu::track(t.clone(), None))
@@ -1500,6 +1506,8 @@ impl Desk {
     pub fn play_next_up(&mut self, ctx: &mut Context, n: usize) {
         if self.remote_target().is_none() {
             self.player.play_upcoming(n)
+        } else if let (Some(id), Some(next)) = (self.remote_target(), self.v.connect.cluster.as_ref().and_then(|c| c.player.next.get(n))) {
+            self.connect.skip_to(id, next)
         } else if n == 0 {
             self.skip(1)
         } else {
@@ -1561,6 +1569,11 @@ mod tests {
         assert_eq!(displayed_progress(125, 1000, None), 0.125);
         assert_eq!(displayed_progress(999, 1000, None), 0.875);
         assert_eq!(displayed_progress(999, 1000, Some(0.42)), 0.42);
+        assert_eq!(displayed_progress_step(999, 1000, None, 1000), 0.);
+        assert_eq!(displayed_progress_step(1000, 2000, None, 1000), 0.5);
+        assert_eq!(displayed_progress_step(249, 1000, None, 250), 0.);
+        assert_eq!(displayed_progress_step(250, 1000, None, 250), 0.25);
+        assert_eq!(displayed_progress_step(123, 1000, Some(0.33), 1000), 0.33);
     }
     #[test]
     fn canvas_metadata_errors_are_retried_not_cached_missing() {

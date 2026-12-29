@@ -39,7 +39,7 @@ impl Desk {
 
     pub(super) fn submenu_size(&self, ctx: &Context, sub: &Submenu) -> Vec2 {
         match sub {
-            Submenu::Snooze => vec2(190., ROW_H * 3. + MENU_PAD * 2. + 2.),
+            Submenu::Snooze => vec2(190., row_h() * 3. + MENU_PAD * 2. + 2.),
             Submenu::Sleep => {
                 let rows = 7 + if self.v.sleep.is_some() { 1 } else { 0 };
                 let extra = if self.v.sleep.is_some() {
@@ -47,11 +47,11 @@ impl Desk {
                 } else {
                     0.
                 };
-                vec2(226., ROW_H * rows as f32 + extra + MENU_PAD * 2. + 2.)
+                vec2(226., row_h() * rows as f32 + extra + MENU_PAD * 2. + 2.)
             }
             Submenu::Artists(artists) => {
                 let rows = artists.len().max(1);
-                vec2(236., ROW_H * rows as f32 + MENU_PAD * 2. + 2.)
+                vec2(236., row_h() * rows as f32 + MENU_PAD * 2. + 2.)
             }
             Submenu::Pick(pick) => {
                 let items = self.pick_items(pick);
@@ -60,15 +60,18 @@ impl Desk {
                 } else {
                     items.len()
                 };
-                let list_h = (rows as f32 * ROW_H).min(ROW_H * 9.);
+                let list_h = (rows as f32 * row_h()).min(row_h() * 9.);
                 let back = if pick.folder.is_some() { 34. } else { 0. };
-                let h = MENU_PAD * 2. + 42. + back + ROW_H + 10. + list_h + 4.;
+                let h = MENU_PAD * 2. + 42. + back + row_h() + 10. + list_h + 4.;
                 vec2(PICK_W, h.clamp(220., (ctx.screen.height() - 24.).max(220.)))
             }
         }
     }
 
     pub(super) fn submenu_area(&self, ctx: &Context, sub: &Submenu) -> Rect {
+        if phone::narrow(ctx) {
+            return phone::sheet(ctx, self.submenu_size(ctx, sub), false);
+        }
         Rect::from_min_size(self.v.submenu_pos, self.submenu_size(ctx, sub)).clamp_inside(ctx.screen.shrink(8.))
     }
 
@@ -263,7 +266,7 @@ impl Desk {
                             if action.is_some() {
                                 break;
                             }
-                            let b = row(ui, ROW_H);
+                            let b = row(ui, row_h());
                             if !ui.clip.intersects(&b) {
                                 continue;
                             }
@@ -291,7 +294,7 @@ impl Desk {
                             let c = MUTED.lerp(WHITE, h);
                             text(
                                 ui,
-                                sub(b, 40., 0., b.width() - 72., ROW_H),
+                                sub(b, 40., 0., b.width() - 72., row_h()),
                                 item_title(&item.uri, &item.name),
                                 14.5,
                                 Weight::Medium,
@@ -321,7 +324,7 @@ impl Desk {
 }
 
 fn submenu_row(ui: &mut Ui, label: &str, icon: Option<Icon>, danger: bool) -> SubRow {
-    let b = row(ui, ROW_H);
+    let b = row(ui, row_h());
     if !ui.clip.intersects(&b) {
         return SubRow { clicked: false };
     }
@@ -343,7 +346,7 @@ fn submenu_row(ui: &mut Ui, label: &str, icon: Option<Icon>, danger: bool) -> Su
             if icon.is_some() { 42. } else { 14. },
             0.,
             item.width() - if icon.is_some() { 48. } else { 20. },
-            ROW_H,
+            row_h(),
         ),
         label,
         14.5,

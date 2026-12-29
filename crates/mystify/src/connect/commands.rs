@@ -19,7 +19,7 @@ fn from_gid(bytes: &[u8]) -> Option<String> {
     ))
 }
 
-fn route(uri: &str) -> Option<Route> {
+pub(super) fn route(uri: &str) -> Option<Route> {
     if uri == LIKED || (uri.starts_with("spotify:user:") && uri.ends_with(":collection")) {
         return Some(Route::item(LIKED));
     }
@@ -43,25 +43,68 @@ struct Selection {
     paused: bool,
     options: Value,
     queue: Vec<String>,
+    /// The songs that came with the command, and what their list is called.
+    along: Vec<String>,
+    label: String,
 }
 
 impl Selection {
     fn play(c: &Value) -> Self {
         let opts = &c["options"];
         let skip = &opts["skip_to"];
-        let index = skip["track_index"].as_u64().map(|n| n as usize);
+        let page_index = skip["page_index"].as_u64().map(|n| n as usize);
+        let index = skip["track_index"]
+            .as_u64()
+            .or_else(|| skip["index"].as_u64())
+            .map(|n| n as usize);
         let mut uri = text(&skip["track_uri"]);
-        let uid = text(&skip["track_uid"]);
-        let context = text(&c["context"]["uri"]);
-        if uri.is_empty() && route(context).is_none() {
-            let tracks = &c["context"]["pages"][0]["tracks"];
-            let target = tracks
-                .as_array()
-                .and_then(|ts| ts.iter().find(|t| !uid.is_empty() && t["uid"] == uid))
-                .unwrap_or(&tracks[index.unwrap_or_default()]);
-            uri = text(&target["uri"]);
+        if uri.is_empty() {
+            uri = text(&skip["uri"]);
         }
+        let mut uid = text(&skip["track_uid"]);
+        if uid.is_empty() {
+            uid = text(&skip["uid"]);
+        }
+        let context = text(&c["context"]["uri"]);
+        if uri.is_empty() {
+            if let Some(pages) = c["context"]["pages"].as_array() {
+                if !uid.is_empty() {
+                    uri = pages
+                        .iter()
+                        .filter_map(|p| p["tracks"].as_array())
+                        .flatten()
+                        .find(|t| t["uid"] == uid)
+                        .map(|t| text(&t["uri"]))
+                        .unwrap_or_default();
+                } else if let Some(i) = index {
+                    uri = pages
+                        .get(page_index.unwrap_or(0))
+                        .map(|p| text(&p["tracks"][i]["uri"]))
+                        .filter(|u| !u.is_empty())
+                        .or_else(|| {
+                            page_index
+                                .and_then(|_| pages.first())
+                                .map(|p| text(&p["tracks"][i]["uri"]))
+                                .filter(|u| !u.is_empty())
+                        })
+                        .unwrap_or_default();
+                } else if route(context).is_none() {
+                    uri = pages
+                        .first()
+                        .map(|p| text(&p["tracks"][0]["uri"]))
+                        .unwrap_or_default();
+                }
+            }
+        }
+        if uri.is_empty() {
+            uri = text(&c["track"]["uri"]);
+        }
+        let listed = c["context"]["pages"].as_array().into_iter().flatten().filter_map(|p| p["tracks"].as_array()).flatten().map(|t| text(&t["uri"]).to_owned());
+        let named = text(&c["context"]["metadata"][ALONG_KEY]).split_whitespace().map(|u| format!("spotify:{u}"));
+        let along = listed.chain(named).filter(|u| item(u)).take(500).collect();
         Self {
+            along,
+            label: text(&c["context"]["metadata"]["context_description"]).into(),
             context: context.into(),
             uri: uri.into(),
             uid: uid.into(),
@@ -81,7 +124,7 @@ impl Selection {
         if uri.is_empty() {
             uri = from_gid(&t.gid)?;
         }
-        if !item(&uri) {
+        if !item(&uri) && !local_files::is_playable_local(&uri) {
             return None;
         }
         let paused = match text(&c["options"]["restore_paused"])
@@ -220,15 +263,86 @@ impl Selection {
         })
     }
 
+    fn matches_cached(&self, page: &Page) -> bool {
+        if !self.uid.is_empty() && self.uri.is_empty() {
+            return matches!(page, Page::List(p) if p.uids.iter().any(|u| u == &self.uid));
+        }
+        !self.uri.is_empty()
+    }
+
+    fn of(&self, tracks: Vec<Track>, index: usize) -> Option<PlayerCommand> {
+        let track = tracks.get(index).filter(|t| t.is_playable())?;
+        let (position_ms, first) = (self.position.min(track.duration_ms.saturating_sub(1)), track.uri.clone());
+        let label = if self.label.is_empty() { track.title.clone() } else { self.label.clone() };
+        let uri = if self.context.starts_with("spotify:") { self.context.clone() } else { first };
+        Some(PlayerCommand::Transfer { label, uri, tracks, index, position_ms, paused: self.paused })
+    }
+
+    /// Plays the songs that came with the command.
+    async fn listed(&self, jobs: &Jobs) -> Option<PlayerCommand> {
+        if self.along.len() < 2 {
+            return None;
+        }
+        let mut known: HashMap<String, Track> = {
+            let cache = jobs.tracks.lock().ok()?;
+            self.along.iter().filter_map(|u| cache.get(u).map(|t| (u.clone(), t.clone()))).collect()
+        };
+        let missing: Vec<String> = self.along.iter().filter(|u| !known.contains_key(*u)).cloned().collect();
+        if !missing.is_empty() {
+            let found = timeout(Duration::from_millis(3500), load_tracks(&jobs.api, &missing)).await.unwrap_or_default();
+            known.extend(found.into_iter().map(|t| (t.uri.clone(), t)));
+        }
+        let tracks: Vec<Track> = self.along.iter().filter_map(|u| known.get(u).cloned()).collect();
+        let index = tracks.iter().position(|t| t.uri == self.uri)?;
+        self.of(tracks, index)
+    }
+
     async fn resolve(&self, jobs: &Jobs) -> Option<PlayerCommand> {
         if let Some(r) = route(&self.context) {
-            if let Ok(page) = jobs.fetch(&r).await {
+            if !self.uid.is_empty() || !self.uri.is_empty() {
+                if let Some(page) = jobs.cached_page(&r).await {
+                    if self.matches_cached(&page) {
+                        if let Some(cmd) = self.select(&page) {
+                            return Some(cmd);
+                        }
+                    }
+                }
+            }
+            if item(&self.uri) {
+                if let Ok(Ok(page)) = timeout(Duration::from_millis(2500), jobs.fetch(&r)).await {
+                    if let Some(cmd) = self.select(&page) {
+                        return Some(cmd);
+                    }
+                }
+            } else if let Ok(page) = jobs.fetch(&r).await {
                 if let Some(cmd) = self.select(&page) {
                     return Some(cmd);
                 }
             }
         }
-        if self.context == self.uri || !item(&self.uri) {
+        if !item(&self.uri) {
+            if let Some(file) = local_files::file_for_uri(&self.uri) {
+                let track = file.as_track();
+                return Some(PlayerCommand::Transfer {
+                    label: track.title.clone(),
+                    uri: track.uri.clone(),
+                    tracks: vec![track.clone()],
+                    index: 0,
+                    position_ms: self.position.min(track.duration_ms.saturating_sub(1)),
+                    paused: self.paused,
+                });
+            }
+            return None;
+        }
+        if let Some(cmd) = self.listed(jobs).await {
+            return Some(cmd);
+        }
+        if self.context == self.uri && !self.label.is_empty() {
+            // One song that Mystify sent.
+            let track = load_tracks(&jobs.api, std::slice::from_ref(&self.uri)).await.into_iter().next()?;
+            return self.of(vec![track], 0);
+        }
+        if self.context == self.uri {
             return None;
         }
         self.select(&jobs.fetch(&Route::item(&self.uri)).await.ok()?)
@@ -275,7 +389,16 @@ pub(super) async fn apply(
     match endpoint {
         "transfer" | "play" => {
             let sel = if endpoint == "transfer" {
-                Selection::transfer(c, now_ms())?
+                match Selection::transfer(c, now_ms()) {
+                    Some(sel) => sel,
+                    None if state::controllable(&s) => {
+                        if text(&c["options"]["restore_paused"]).eq_ignore_ascii_case("resume") {
+                            player.send(PlayerCommand::SetPaused(false));
+                        }
+                        return Some(());
+                    }
+                    None => return None,
+                }
             } else {
                 Selection::play(c)
             };
@@ -396,6 +519,35 @@ mod tests {
     }
 
     #[test]
+    fn a_song_chosen_here_is_understood_on_the_other_device() {
+        let ids = ["3FZoov0ORtnr8TznSNI1y2", "3zOYmiNOuyDL0ClxJcEJ0T", "7ouMYWpwJ422jRcDASZB7P"];
+        let songs: Vec<Track> = ids.iter().map(|id| Track { uri: format!("spotify:track:{id}"), playable: true, duration_ms: 90000, ..Default::default() }).collect();
+        let uris: Vec<String> = songs.iter().map(|t| t.uri.clone()).collect();
+        let album = "spotify:album:3zOYmiNOuyDL0ClxJcEJ0T";
+        // A list that Spotify knows: the other device loads all of it.
+        let cmd = play_command(None, "Album", album, &songs, 1, 0, Some(true)).unwrap();
+        let sel = Selection::play(&cmd);
+        assert_eq!((sel.context.as_str(), sel.uri.as_str(), sel.label.as_str()), (album, uris[1].as_str(), "Album"));
+        assert_eq!(sel.along, uris);
+        assert_eq!(sel.options["shuffling_context"], true);
+        assert!(!sel.paused);
+        // The Liked Songs go by the name that Spotify gives them there.
+        let cmd = play_command(Some("alice".into()), "Liked", LIKED, &songs, 0, 0, None).unwrap();
+        assert_eq!(cmd["context"]["uri"], "spotify:user:alice:collection");
+        assert!(route(cmd["context"]["uri"].as_str().unwrap()).is_some());
+        // A list that only exists here goes along song by song.
+        let sel = Selection::play(&play_command(None, "Search", "mystify:search", &songs, 2, 4000, None).unwrap());
+        assert_eq!((sel.uri.as_str(), sel.position, &sel.along), (uris[2].as_str(), 4000, &uris));
+        assert!(matches!(sel.of(songs.clone(), 2), Some(PlayerCommand::Transfer { index: 2, position_ms: 4000, paused: false, .. })));
+        // One song alone.
+        let sel = Selection::play(&play_command(None, "Song", &uris[0], &songs[..1], 0, 0, None).unwrap());
+        assert_eq!(sel.context, sel.uri);
+        // Files of this device stay here.
+        let file = Track { uri: "spotify:local:a:b:c:1".into(), ..Default::default() };
+        assert!(play_command(None, "", "", &[file], 0, 0, None).is_none());
+    }
+
+    #[test]
     fn select_duplicate_by_uid() {
         let track = Track {
             uri: URI.into(),
@@ -452,5 +604,176 @@ mod tests {
             from_gid(&1u128.to_be_bytes()).unwrap(),
             "spotify:track:0000000000000000000001"
         );
+    }
+
+    #[test]
+    fn play_liked_songs_resolves_uri_from_context_pages_by_uid() {
+        let [t0, t1, t2] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+            "7ouMYWpwJ422jRcDASZB7P",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let page = Page::List(PlaylistPage {
+            tracks: [t0.as_str(), t1.as_str(), t2.as_str()]
+                .into_iter()
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    playable: true,
+                    duration_ms: 90000,
+                    ..Default::default()
+                })
+                .collect(),
+            uids: Vec::new(),
+            ..Default::default()
+        });
+        let cmd = json!({
+            "context": {
+                "uri": "spotify:user:alice:collection",
+                "pages": [{
+                    "tracks": [
+                        { "uri": t0, "uid": "u0" },
+                        { "uri": t1, "uid": "u1" },
+                        { "uri": t2, "uid": "u2" }
+                    ]
+                }]
+            },
+            "options": {
+                "skip_to": { "track_uid": "u2" }
+            }
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, t2);
+        assert!(matches!(
+            sel.select(&page),
+            Some(PlayerCommand::Transfer { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn play_liked_songs_resolves_uri_from_context_pages_by_page_and_index() {
+        let [t0, t1, t2] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+            "7ouMYWpwJ422jRcDASZB7P",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let page = Page::List(PlaylistPage {
+            tracks: [t0.as_str(), t1.as_str(), t2.as_str()]
+                .into_iter()
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    playable: true,
+                    duration_ms: 90000,
+                    ..Default::default()
+                })
+                .collect(),
+            uids: Vec::new(),
+            ..Default::default()
+        });
+        let cmd = json!({
+            "context": {
+                "uri": "spotify:user:alice:collection",
+                "pages": [
+                    { "tracks": [{ "uri": t0, "uid": "u0" }, { "uri": t1, "uid": "u1" }] },
+                    { "tracks": [{ "uri": t2, "uid": "u2" }] }
+                ]
+            },
+            "options": {
+                "skip_to": { "page_index": 1, "track_index": 0 }
+            }
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, t2);
+        assert!(matches!(
+            sel.select(&page),
+            Some(PlayerCommand::Transfer { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn play_liked_songs_without_skip_to_starts_at_zero() {
+        let [t0, t1] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let page = Page::List(PlaylistPage {
+            tracks: [t0.as_str(), t1.as_str()]
+                .into_iter()
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    playable: true,
+                    duration_ms: 90000,
+                    ..Default::default()
+                })
+                .collect(),
+            uids: Vec::new(),
+            ..Default::default()
+        });
+        let cmd = json!({
+            "context": { "uri": "spotify:user:alice:collection" },
+            "options": {}
+        });
+        let sel = Selection::play(&cmd);
+        assert!(sel.uri.is_empty());
+        assert!(matches!(
+            sel.select(&page),
+            Some(PlayerCommand::Transfer { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn cached_match_requires_uid_when_uri_missing() {
+        let sel = Selection {
+            uid: "840cc65b8ed9b15ea232".into(),
+            ..Default::default()
+        };
+        let without_uid = Page::List(PlaylistPage {
+            uids: vec!["other".into()],
+            ..Default::default()
+        });
+        let with_uid = Page::List(PlaylistPage {
+            uids: vec!["other".into(), "840cc65b8ed9b15ea232".into()],
+            ..Default::default()
+        });
+        assert!(!sel.matches_cached(&without_uid));
+        assert!(sel.matches_cached(&with_uid));
+    }
+
+    #[test]
+    fn play_resolves_track_from_single_page_when_page_index_nonzero() {
+        let [t0, t1] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let cmd = json!({
+            "context": {
+                "uri": "spotify:user:alice:collection",
+                "pages": [{
+                    "tracks": [
+                        { "uri": t0 },
+                        { "uri": t1 }
+                    ]
+                }]
+            },
+            "options": {
+                "skip_to": { "page_index": 2, "track_index": 1 }
+            }
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, t1);
+    }
+
+    #[test]
+    fn play_resolves_fallback_uri_from_top_level_track() {
+        let cmd = json!({
+            "context": { "uri": "spotify:user:alice:collection" },
+            "track": { "uri": URI },
+            "options": {}
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, URI);
     }
 }

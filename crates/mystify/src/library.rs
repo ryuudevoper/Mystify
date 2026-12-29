@@ -1689,7 +1689,7 @@ impl Desk {
             } else {
                 item_title(&t.uri, &t.title)
             };
-            let (r, _) = hit(ui, id, b, name);
+            let r = row_hit(ui, id, b, name);
             let available = t.is_playable();
             if can_drag_track(t) && !choosing {
                 let reorder = can_reorder.then(|| source.clone()).flatten();
@@ -1728,7 +1728,7 @@ impl Desk {
             }
             let menu_open = matches!(&self.v.menu, Some(Menu::Song(song, _)) if song.uri == t.uri);
             let inside = r.hovered || self.over(ui, b) || menu_open;
-            let hover = ui.ctx.animate_bool(id.with("inside"), inside, Tuning::SNAP);
+            let hover = self.extra.row_hover(ui.ctx, id, inside);
             let play_hover = if available { hover } else { 0. };
             let on = available && self.current(&t.uri);
             let pickable = offline::can_download(t);

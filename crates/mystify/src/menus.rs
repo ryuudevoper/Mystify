@@ -342,7 +342,10 @@ fn profile_link(username: &str) -> String {
     format!("https://open.spotify.com/user/{user}?si={si:016x}")
 }
 
-const ROW_H: f32 = 38.;
+/// Higher under a finger.
+fn row_h() -> f32 {
+    if phone::handheld() { 47. } else { 38. }
+}
 const DIVIDER_H: f32 = 9.;
 const MENU_PAD: f32 = 10.;
 const DIALOG_PAD: f32 = 22.;
@@ -422,6 +425,9 @@ impl Desk {
     /// Dialogs sit in the middle of the window, menus where they were opened.
     fn menu_area(&self, ctx: &Context, m: &Menu, entries: &[Entry]) -> Rect {
         let size = Self::menu_size(ctx, m, entries);
+        if phone::narrow(ctx) {
+            return phone::sheet(ctx, size, m.is_dialog() || matches!(m, Logout));
+        }
         if m.is_dialog() || matches!(m, Logout) {
             Rect::from_center_size(ctx.screen.center(), size)
         } else {
@@ -444,7 +450,7 @@ impl Desk {
         let content: f32 = entries
             .iter()
             .enumerate()
-            .map(|(i, e)| ROW_H + if i > 0 && e.divider { DIVIDER_H } else { 0. })
+            .map(|(i, e)| row_h() + if i > 0 && e.divider { DIVIDER_H } else { 0. })
             .sum();
         let h = match m {
             Edit { uri, folder, .. } if !uri.is_empty() && !*folder => 300.,
@@ -716,7 +722,7 @@ impl Desk {
         }
         let order = self.extra.track_columns.ordered();
         for (idx, col) in order.into_iter().enumerate() {
-            let b = row(ui, ROW_H);
+            let b = row(ui, row_h());
             let visible = self.extra.track_columns.is_visible(col);
             let left_btn = sub(b, b.width() - 56., (b.height() - 24.) * 0.5, 24., 24.);
             let right_btn = sub(b, b.width() - 28., (b.height() - 24.) * 0.5, 24., 24.);
@@ -815,7 +821,7 @@ impl Desk {
             0.,
             tone(0.09),
         );
-        let b = row(ui, ROW_H);
+        let b = row(ui, row_h());
         let can_reset = !self.extra.track_columns.is_default();
         if can_reset {
             let (r, hv) = hit(ui, "col-reset", b, tr("Reset columns"));
@@ -837,7 +843,7 @@ impl Desk {
                     item.left() + 42.,
                     item.top(),
                     (item.width() - 56.).max(20.),
-                    ROW_H,
+                    row_h(),
                 ),
                 tr("Reset columns"),
                 14.5,
@@ -859,7 +865,7 @@ impl Desk {
             );
             text(
                 ui,
-                rect(b.left() + 42., b.top(), (b.width() - 56.).max(20.), ROW_H),
+                rect(b.left() + 42., b.top(), (b.width() - 56.).max(20.), row_h()),
                 tr("Reset columns"),
                 14.5,
                 Weight::Medium,
@@ -911,7 +917,7 @@ fn menu_rows(ui: &mut Ui, entries: Vec<Entry>) -> Rows {
                     tone(0.09),
                 );
             }
-            let b = row(ui, ROW_H);
+            let b = row(ui, row_h());
             if !ui.clip.intersects(&b) {
                 continue;
             }
@@ -957,7 +963,7 @@ fn menu_rows(ui: &mut Ui, entries: Vec<Entry>) -> Rows {
                         label_right - tw - 4.,
                         item.top(),
                         tw + 4.,
-                        ROW_H,
+                        row_h(),
                     ),
                     hint,
                     12.5,
@@ -972,7 +978,7 @@ fn menu_rows(ui: &mut Ui, entries: Vec<Entry>) -> Rows {
                     item.left() + 42.,
                     item.top(),
                     (label_right - item.left() - 42.).max(20.),
-                    ROW_H,
+                    row_h(),
                 ),
                 &entry.label,
                 14.5,

@@ -9,10 +9,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.system.Os
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
@@ -34,10 +38,22 @@ class MainActivity : NativeActivity() {
     private var waiting: File? = null
 
     private companion object {
+        var watched = false
         val MUSIC = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
     override fun onCreate(state: Bundle?) {
+        if (Bridge.alone) {
+            Bridge.send("hand_over")
+            super.onCreate(state)
+            startActivity(
+                Intent(this, RestartActivity::class.java).putExtra("process", android.os.Process.myPid())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            )
+            return
+        }
+        // Read by the program as the name of this device, where the others are listed.
+        Os.setenv("COMPUTERNAME", Settings.Global.getString(contentResolver, "device_name") ?: Build.MODEL, true)
         Bridge.activity = this
         super.onCreate(state)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
@@ -49,6 +65,7 @@ class MainActivity : NativeActivity() {
             insets
         }
         Bridge.listen()
+        watchNetwork()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
@@ -61,6 +78,21 @@ class MainActivity : NativeActivity() {
         val now = display.mode
         val best = display.supportedModes.filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }.maxByOrNull { it.refreshRate } ?: return
         window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+    }
+
+    /** On mobile data, songs come in the quality chosen for that. */
+    private fun watchNetwork() {
+        if (watched) return
+        watched = true
+        applicationContext.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            private var last: Boolean? = null
+
+            override fun onCapabilitiesChanged(network: Network, now: NetworkCapabilities) {
+                val metered = !now.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                if (metered != last) Bridge.send("network", if (metered) "metered" else "free")
+                last = metered
+            }
+        })
     }
 
     override fun onStart() {
@@ -81,11 +113,17 @@ class MainActivity : NativeActivity() {
     }
 
     override fun onDestroy() {
+        if (Bridge.alone) return super.onDestroy()
         Bridge.activity = null
-        PlayerService.running?.end()
+        val goesOn = PlayerService.goesOn()
+        Bridge.alone = goesOn
+        // The program ends its loop, or this would wait for it for ever.
+        Bridge.send("end", goesOn)
         super.onDestroy()
+        if (goesOn) return
+        PlayerService.running?.end()
         // The program holds on to the activity it began with, and cannot go on in another.
-        if (isFinishing) android.os.Process.killProcess(android.os.Process.myPid())
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     @Suppress("DEPRECATION")
