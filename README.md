@@ -38,6 +38,7 @@ What this fork adds. All of it is optional: **Settings > Audio > Living lyrics**
 
 - **Updates:** an icon tells when there is a version of Mystify that living lyrics were adapted to, or a new version of living lyrics. It explains what is new and asks before it installs anything. The app reads the [list of versions](https://github.com/ryuudevoper/mystify-letras-vivas/blob/main/versoes.json) for this. It can be turned off under **Settings > System > Updates**.
 - **Android:** the same app with a layout of its own for telephones, controls in the notifications and music that goes on in the background. See [docs/android.md](docs/android.md) to build it.
+- **Devices:** a song chosen while another device plays starts on that one, moving playback is asked for again until the device takes it up, and media keys and notifications control what plays.
 - **Portuguese:** the texts that were still in English are translated.
 
 **[Download this fork for Windows and Android](https://github.com/ryuudevoper/Mystify/releases/latest)**, [build it from source](#build-from-source) with this repository's address, or add these changes to an installed official Mystify with [Letras Vivas](https://github.com/ryuudevoper/mystify-letras-vivas) (in Portuguese). The terms of [LICENSE](LICENSE) and of the parts listed [below](#feedback-disclaimer--license) apply here as well.

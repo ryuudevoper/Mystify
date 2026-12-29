@@ -41,5 +41,5 @@ adb shell cat /sdcard/Android/data/vip.nyxz.mystify/files/trace.txt
 ## Limits
 
 - arm64 with Android 10 or newer and Vulkan.
-- Swiping the app away from the recent apps ends the music.
+- Swiping the app away from the recent apps leaves the music on. The next start takes it over in a new process, with a short gap, as the program can only open one window in its life.
 - No mini player window, tray, global shortcuts, or folders of your own choice: local files come from the Music folder.
