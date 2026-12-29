@@ -23,6 +23,7 @@ mod desktop;
 mod discover;
 mod display;
 mod dj;
+mod duck;
 mod equalizer;
 mod extensions;
 mod friends_panel;
