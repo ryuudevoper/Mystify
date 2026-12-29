@@ -1098,6 +1098,16 @@ impl Desk {
         Id::new("player-menu")
     }
     pub fn more_button(&mut self, ui: &mut Ui, a: Rect) {
+        if phone::handheld() {
+            // The rare controls are buttons there already, so this is about the song.
+            let song = self.audio.now_playing.clone();
+            if icon(ui, "more", a, Icon::Ellipsis, tr("Song options"), false) {
+                if let Some(song) = song {
+                    self.popup(ui.ctx, Menu::track(song, None))
+                }
+            }
+            return;
+        }
         self.v.more = a;
         let on = ui.ctx.popup_open(Self::more_id());
         if icon(ui, "more", a, Icon::Ellipsis, tr("More controls"), on) {

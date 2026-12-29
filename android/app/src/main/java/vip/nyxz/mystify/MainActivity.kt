@@ -143,6 +143,7 @@ class MainActivity : NativeActivity() {
             m.has("copy") -> clipboard().setPrimaryClip(ClipData.newPlainText("Mystify", m.getString("copy")))
             m.has("paste") -> clipboard().primaryClip?.getItemAt(0)?.coerceToText(this)?.let { Bridge.send("pasted", it.toString()) }
             m.has("open") -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.getString("open"))))
+            m.has("share") -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.getString("share")), null))
             m.has("leave") -> moveTaskToBack(true)
             m.has("music") -> if (checkSelfPermission(MUSIC) == PackageManager.PERMISSION_GRANTED) Bridge.send("music") else requestPermissions(arrayOf(MUSIC), 2)
             m.has("install") -> install(File(m.getString("install")))

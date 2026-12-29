@@ -36,6 +36,11 @@ pub fn install(apk: &std::path::Path) {
     ask(json!({ "install": apk.to_string_lossy() }))
 }
 
+/// Lets the listener send a link with another app.
+pub fn share(link: &str) {
+    ask(json!({ "share": link }))
+}
+
 pub fn refused() -> Option<String> {
     REFUSED.lock().unwrap().take()
 }

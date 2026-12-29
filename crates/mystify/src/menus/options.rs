@@ -228,7 +228,8 @@ impl Desk {
                     pick: false,
                 },
             ));
-            list.push(Entry::new(
+            // A phone has no folders to choose from.
+            if !phone::handheld() { list.push(Entry::new(
                 Icon::Folder,
                 tr("Download to…"),
                 Do::Export {
@@ -236,7 +237,7 @@ impl Desk {
                     source: String::new(),
                     pick: true,
                 },
-            ));
+            )) }
         }
         let sleep =
             Entry::submenu(Icon::Clock, tr("Sleep timer"), SubKind::Sleep).divider();
@@ -298,6 +299,9 @@ impl Desk {
                     tr("View credits"),
                     Do::Credits(Box::new(t.clone())),
                 ));
+            }
+            if phone::handheld() && self.audio.now_playing.as_ref().is_some_and(|now| now.uri == t.uri) {
+                list.push(Entry::new(Icon::TrackDetails, tr("Song details"), Do::Pane(Pane::Details)));
             }
         }
         if let Some((u, id)) = src {

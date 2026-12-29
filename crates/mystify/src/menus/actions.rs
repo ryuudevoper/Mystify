@@ -69,7 +69,11 @@ impl Desk {
                 ctx.copy_text(text);
                 ctx.toast(Some(Icon::Check), tr(toast));
             }
+            #[cfg(target_os = "android")]
+            Do::Share(u) => android::share(&share_link(&u)),
+            #[cfg(not(target_os = "android"))]
             Do::Share(u) => copy(ctx, &u),
+            Do::Pane(pane) => self.flip(pane),
             Do::OpenUrl(u) => ctx
                 .host_commands
                 .push(rust_glass::context::HostCommand::OpenUrl(u)),

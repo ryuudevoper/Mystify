@@ -1491,7 +1491,19 @@ fn parse_changelog(markdown: &str) -> Vec<ChangelogLine> {
 
 // Keep the full in-app changelog available offline, including for manual upgrades.
 fn changelog_items() -> Vec<ChangelogLine> {
-    parse_changelog(include_str!("../../../RELEASE_NOTES.md"))
+    let notes: HashMap<String, Vec<String>> = serde_json::from_str(include_str!("../../../LIVING_NOTES.json")).unwrap_or_default();
+    let ours = notes.get(if i18n::current() == i18n::Language::Portuguese { "pt" } else { "en" });
+    match ours.filter(|lines| !lines.is_empty()) {
+        Some(lines) => lines.iter().map(|text| ChangelogLine { text: text.clone(), nested: false }).collect(),
+        None => parse_changelog(include_str!("../../../RELEASE_NOTES.md")),
+    }
+}
+
+/// Whether living lyrics are newer than at the last start. The first one has no news.
+fn pending_living(dir: &Path) -> bool {
+    let last = fs::read_to_string(dir.join("last-living")).ok();
+    let _ = fs::write(dir.join("last-living"), adapted::VERSION);
+    last.is_some_and(|old| version_newer(adapted::VERSION, old.trim()))
 }
 
 #[cfg(test)]
@@ -1540,7 +1552,8 @@ impl News {
             return None;
         }
         let dir = user_data::data_dir();
-        pending_news(&dir, CURRENT_VERSION).then_some(Self {
+        let living = pending_living(&dir);
+        (pending_news(&dir, CURRENT_VERSION) || living).then_some(Self {
             pending: Some(dir),
             ..Self::default()
         })
@@ -1721,6 +1734,7 @@ mod tests {
         // The release workflow asks for the same.
         assert_eq!(include_str!("../../../RELEASE_NOTES.md").lines().next(), Some(&*format!("# Mystify {CURRENT_VERSION}")));
         assert!((1..=3).contains(&highlights().count()));
+        assert!(serde_json::from_str::<HashMap<String, Vec<String>>>(include_str!("../../../LIVING_NOTES.json")).unwrap().contains_key("pt"));
         let full = changelog_items();
         assert!(full.len() >= highlights().count());
         assert!(full.iter().all(|l| !l.text.contains('`') && !l.text.contains("**")));

@@ -474,8 +474,8 @@ impl Desk {
     fn phone_more(&mut self, ctx: &mut Context) {
         let id = Self::rail_menu_id();
         let anchor = std::mem::take(&mut self.v.rail_more);
-        let mut to = None;
-        popup_at(ctx, id, anchor, Some(vec2(anchor.right() - 220., anchor.top() - 232.)), 208., |ui| {
+        let (mut to, mut friends) = (None, false);
+        popup_at(ctx, id, anchor, Some(vec2(anchor.right() - 220., anchor.top() - 270.)), 208., |ui| {
             for (glyph, label, route) in [
                 (Icon::Sparkles, "What's New", Route::Releases),
                 (Icon::Folder, "Local files", Route::Files),
@@ -486,7 +486,12 @@ impl Desk {
                     to = Some(route)
                 }
             }
+            friends = ui.add(MenuItem::new(tr("Listening activity")).icon(Icon::User)).clicked();
         });
+        if friends {
+            ctx.set_popup(id, false);
+            self.flip(Pane::Friends)
+        }
         if let Some(route) = to {
             ctx.set_popup(id, false);
             if route == Route::Settings { self.go(route) } else { self.visit(route) }

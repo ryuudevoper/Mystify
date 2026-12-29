@@ -96,6 +96,15 @@ async fn everything_fits_a_phone() {
     w.wait().await;
     assert!(w.desk().v.expanded);
     w.save("phone-09-player");
+    // The three dots tell about the song, with nothing that only a computer has.
+    w.click(tr("Song options"));
+    w.wait().await;
+    assert!(w.find(tr("Share")).is_some() && w.find(tr("Download to…")).is_none());
+    w.click(tr("Song details"));
+    w.wait().await;
+    assert!(w.desk().v.pane == Pane::Details);
+    w.events(&[E::Back]);
+    w.wait().await;
     w.click(tr("Lyrics"));
     w.wait().await;
     w.save("phone-10-lyrics");
