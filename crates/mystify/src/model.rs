@@ -999,8 +999,8 @@ pub struct Extras {
     pub no_local_history: bool,
     /// Whether the last song goes on when Windows starts Mystify.
     pub play_on_startup: bool,
-    /// Whether a small player is on the taskbar while the window is away.
-    pub taskbar_player: bool,
+    /// Whether the small player stays off the taskbar while the window is away.
+    pub no_taskbar_player: bool,
     pub bar_tools: BarTools,
     pub track_columns: TrackColumns,
     pub open_pane: Pane,

@@ -449,9 +449,9 @@ impl Desk {
                 }
                 #[cfg(windows)]
                 {
-                    let on = this.extra.taskbar_player;
+                    let on = !this.extra.no_taskbar_player;
                     if this.setting_switch(ui, tr("Small player on the taskbar"), on) {
-                        this.extra.taskbar_player = !on;
+                        this.extra.no_taskbar_player = on;
                         this.save();
                     }
                     setting_hint(ui, tr("Appears on the free part of the taskbar while Mystify is minimized, and takes the size that fits."));

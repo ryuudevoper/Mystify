@@ -1796,7 +1796,7 @@ impl Desk {
     /// The small player on the taskbar, while the window is away.
     #[cfg(windows)]
     pub fn sync_taskbar(&mut self, away: bool) {
-        if !self.extra.taskbar_player {
+        if self.extra.no_taskbar_player {
             self.v.taskbar = None;
             return;
         }
