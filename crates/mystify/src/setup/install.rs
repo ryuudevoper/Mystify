@@ -289,8 +289,45 @@ pub fn install(dir: &Path, desktop: bool) -> std::result::Result<(), String> {
     })
 }
 
-pub fn uninstall() -> std::result::Result<(), String> {
-    remove_installed().map_err(|e| e.to_string())
+/// `app` removes the program, `data` what it has kept.
+pub fn uninstall(app: bool, data: bool) -> std::result::Result<(), String> {
+    if data {
+        // Any copy that runs would write it all again.
+        crate::instance::close_running(None)?;
+    }
+    if app {
+        remove_installed().map_err(|e| e.to_string())?;
+    } else if let Ok(exe) = std::env::current_exe() {
+        let _ = crate::autostart::clear_for(&exe);
+    }
+    if data {
+        erase_data().map_err(|e| tf("Some files could not be deleted: {error}", &[("error", &e.to_string())]))?;
+    }
+    Ok(())
+}
+
+/// Where the listener saves songs, if they chose a folder.
+pub fn songs_dir() -> Option<PathBuf> {
+    let extra = fs::read(mystify_core::user_data::data_dir().join("interface.json")).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&extra).ok()?["download_dir"].as_str().map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
+fn erase_data() -> io::Result<()> {
+    let result = mystify_core::user_data::erase(songs_dir().as_deref());
+    // The official program that the script of living lyrics keeps to go back to.
+    if let Ok(local) = folder(&FOLDERID_LocalAppData) {
+        let kept = local.join("MystifyLetrasVivas");
+        if fs::symlink_metadata(&kept).is_ok_and(|m| m.is_dir()) && kept.join("originais").is_dir() {
+            let _ = fs::remove_dir_all(kept);
+        }
+    }
+    for file in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name == "mystify-recap.png" || name.starts_with("mystify-apply-") && name.ends_with(".exe") {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+    result
 }
 
 fn remove_installed() -> Result<()> {

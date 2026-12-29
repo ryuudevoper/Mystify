@@ -29,6 +29,15 @@ pub fn portable_action(ui: &mut Ui, child: &mut Option<Child>) {
     }
 }
 
+/// Opens the window that removes the app and what it has kept. It closes this one when the
+/// listener agrees there, and not before.
+pub fn remove_action(ui: &mut Ui) {
+    let label = if INSTALLED.get().copied().unwrap_or(false) { "Uninstall Mystify…" } else { "Erase everything Mystify saved…" };
+    if action(ui, tr(label), Icon::Trash, false) && std::env::current_exe().and_then(|exe| Command::new(exe).arg("--uninstall").spawn()).is_err() {
+        ui.ctx.toast(Some(Icon::Warning), tr("Couldn’t open Setup."))
+    }
+}
+
 pub fn handoff(ctx: &mut Context, child: &mut Option<Child>) {
     let Some(process) = child else { return };
     match process.try_wait() {
@@ -52,9 +61,7 @@ pub fn startup() -> Option<Result<(), String>> {
         return None;
     }
     let existing = install::registered();
-    if remove && !install::installed(&exe) {
-        return Some(Err(tr("Mystify is not installed here.").into()));
-    }
+    let portable = remove && !install::installed(&exe);
     let dir = existing
         .as_deref()
         .and_then(Path::parent)
@@ -65,6 +72,9 @@ pub fn startup() -> Option<Result<(), String>> {
         desktop: install::desktop_selected(),
         existing: existing.is_some(),
         remove,
+        portable,
+        erase: true,
+        songs: remove.then(install::songs_dir).flatten().map(|d| d.display().to_string()),
         ..Default::default()
     };
     Some(run(
@@ -91,6 +101,11 @@ struct Setup {
     desktop: bool,
     existing: bool,
     remove: bool,
+    /// There is no program to remove, only what it has kept.
+    portable: bool,
+    /// Whether that goes as well.
+    erase: bool,
+    songs: Option<String>,
     window: Option<Arc<Window>>,
     glow: Option<ImageId>,
     since: Option<f64>,
@@ -107,6 +122,7 @@ impl Setup {
         let dir = PathBuf::from(self.dir.trim());
         let desktop = self.desktop;
         let remove = self.remove;
+        let (app, erase) = (!self.portable, self.erase || self.portable);
         self.dir = dir.to_string_lossy().into_owned();
         self.error.clear();
         self.started = ctx.time;
@@ -114,7 +130,7 @@ impl Setup {
         self.task = Some(rx);
         std::thread::spawn(move || {
             let result = if remove {
-                install::uninstall()
+                install::uninstall(app, erase)
             } else {
                 install::install(&dir, desktop)
             };
@@ -227,14 +243,14 @@ impl Setup {
         let w = a.width();
         let busy = self.task.is_some() || self.finishing;
         let title = if self.remove {
-            tr("Uninstall Mystify?")
+            tr(if self.portable { "Erase what Mystify has saved?" } else { "Uninstall Mystify?" })
         } else if self.existing {
             tr("Reinstall Mystify")
         } else {
             tr("Install Mystify")
         };
         let subtitle = if self.remove {
-            tr("This removes the app and its shortcuts.").into()
+            tr(if self.portable { "Then you can delete this file yourself." } else { "This removes the app and its shortcuts." }).into()
         } else if self.existing {
             tr("Reinstall closes any open Mystify window first.").into()
         } else {
@@ -245,22 +261,26 @@ impl Setup {
         };
         welcome_header(ui, title, &subtitle, t, busy);
         if self.remove {
-            center(
-                ui,
-                sub(a, 0., 165., w, 32.),
-                tr("Your music, account and preferences will stay on this PC."),
-                15.,
-                Weight::Medium,
-                WHITE,
-            );
-            center(
-                ui,
-                sub(a, 0., 201., w, 26.),
-                &self.dir,
-                14.,
-                Weight::Medium,
-                MUTED,
-            );
+            if !busy {
+                if !self.portable {
+                    let label = tr("Also erase everything it has saved");
+                    let size = ui.layout_text(label, &TextStyle::new(15.)).size.x + 40.;
+                    ui.in_rect("erase", sub(a, (w - size) * 0.5, 158., size, 32.), |ui| {
+                        ui.checkbox(&mut self.erase, label);
+                    });
+                }
+                let what = if self.erase || self.portable {
+                    tr("Your login, settings, listening history, cache, lyrics, translations and the link to Discord will be gone for good.")
+                } else {
+                    tr("Your music, account and preferences will stay on this PC.")
+                };
+                let l = ui.layout_text(what, &TextStyle::new(14.).weight(Weight::Medium).wrap(w).align(rust_glass::text::TextAlign::Center));
+                let r = sub(a, 0., 198., w, l.size.y);
+                ui.painter().text(vec2(r.center().x - l.size.x * 0.5, r.top()), &l, WHITE);
+                let songs = self.songs.as_ref().map_or_else(|| tr("Songs you downloaded as files stay.").to_owned(), |d| tf("Songs in {folder} stay.", &[("folder", d)]));
+                let l = clamp(ui, &songs, 13., Weight::Regular, w, 1);
+                ui.painter().text(vec2(a.left() + (w - l.size.x) * 0.5, a.top() + 246.), &l, MUTED);
+            }
         } else if !busy {
             self.options(ui, a);
         }
@@ -293,7 +313,9 @@ impl Setup {
                 PINK,
             );
         }
-        let label = if self.remove {
+        let label = if self.portable {
+            tr("Erase")
+        } else if self.remove {
             tr("Uninstall")
         } else if self.existing {
             tr("Reinstall")
@@ -456,4 +478,34 @@ fn setup_screens() {
     host.step(&mut preview, 0.04, &[E::PointerUp]);
     host.settle(&mut preview, 0.5);
     assert!(preview.2);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "renders the screens that remove the app on a GPU"]
+fn uninstall_screens() {
+    use rust_glass::{headless::Headless, input::Event as E};
+    i18n::set(i18n::Language::Portuguese);
+    let shots = PathBuf::from(std::env::var_os("MYSTIFY_SETUP_SHOTS").expect("a folder for pictures"));
+    for (name, portable, songs) in [("uninstall", false, None), ("erase", true, Some(r"D:\Musicas\Uma pasta com um nome bem comprido para ver onde ela acaba".to_owned()))] {
+        let mut host = Headless::new(610, 506, 1.).unwrap();
+        let mut app = Setup { dir: r"C:\Users\Listener\AppData\Local\Programs\Mystify".into(), existing: true, remove: true, erase: true, portable, songs, ..Default::default() };
+        app.setup(&mut host.ctx);
+        host.step(&mut app, 0.02, &[E::Focus(true)]);
+        host.settle(&mut app, 1.);
+        let save = |h: &Headless, name: String| image::RgbaImage::from_raw(610, 506, h.pixels()).unwrap().save(shots.join(name)).unwrap();
+        save(&host, format!("{name}.png"));
+        let node = |h: &Headless| h.ctx.access_nodes().iter().find(|n| n.label == tr("Also erase everything it has saved")).map(|n| n.rect.center());
+        host.ctx.set_accessibility(true);
+        host.settle(&mut app, 0.1);
+        assert_eq!(node(&host).is_some(), !portable);
+        if let Some(at) = node(&host) {
+            for e in [E::PointerMoved(at), E::PointerDown, E::PointerUp] {
+                host.step(&mut app, 0.04, &[e]);
+            }
+            host.settle(&mut app, 0.4);
+            assert!(!app.erase && app.task.is_none());
+            save(&host, format!("{name}-keep.png"));
+        }
+    }
 }

@@ -50,6 +50,45 @@ pub fn adopt_old_folder() {
     }
     ACTIVE.store(0, Ordering::Relaxed);
 }
+/// Files that only this app writes, so that a folder of the same name that is not its own stays.
+const OWN: [&str; 6] = ["session.json", "interface.json", "prefs.json", "device_id", "last-version", "cache"];
+
+/// Deletes everything the app has kept on this device, but nothing in `keep`, where the listener
+/// saves songs. The app must not run any more.
+pub fn erase(keep: Option<&Path>) -> std::io::Result<()> {
+    NAMES.iter().map(|name| erase_dir(&system_dir(name), keep)).fold(Ok(()), |all, one| all.and(one))
+}
+
+fn erase_dir(dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
+    // A link would lead somewhere else.
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) || !OWN.iter().any(|f| dir.join(f).exists()) {
+        return Ok(());
+    }
+    let keep = keep.and_then(|k| k.canonicalize().ok()).filter(|k| dir.canonicalize().is_ok_and(|d| k.starts_with(d)));
+    let Some(keep) = keep else { return patiently(|| fs::remove_dir_all(dir)) };
+    let mut result = Ok(());
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.canonicalize().is_ok_and(|p| keep.starts_with(p)) {
+            continue;
+        }
+        let gone = patiently(|| if entry.file_type()?.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) });
+        result = result.and(gone);
+    }
+    result
+}
+
+/// Virus scanners hold on to files for a moment.
+fn patiently(remove: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 0..15 {
+        match remove() {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => return Ok(()),
+        }
+    }
+    remove()
+}
+
 /// Logs that earlier versions wrote and nobody reads.
 pub fn remove_old_logs() {
     for name in ["connect.log", "last-playback-error.txt", "startup-error.log"] {
@@ -225,6 +264,30 @@ pub fn save_preferences(prefs: &Preferences) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erasing_takes_all_that_is_ours_and_nothing_else() {
+        let base = std::env::temp_dir().join(format!("mystify-erase-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let file = |path: &str| {
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        };
+        for path in ["a/interface.json", "a/cache/audio/1", "a/translations/x.json", "b/interface.json", "b/cache/1", "b/songs/mine.flac", "c/holiday.txt"] {
+            file(path);
+        }
+        erase_dir(&base.join("a"), None).unwrap();
+        assert!(!base.join("a").exists());
+        // Songs that were saved in there stay.
+        erase_dir(&base.join("b"), Some(&base.join("b/songs"))).unwrap();
+        assert!(base.join("b/songs/mine.flac").exists() && !base.join("b/cache").exists() && !base.join("b/interface.json").exists());
+        // Not a folder of this app.
+        erase_dir(&base.join("c"), None).unwrap();
+        assert!(base.join("c/holiday.txt").exists());
+        erase_dir(&base.join("missing"), None).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn the_old_folder_moves_once_with_all_it_has() {

@@ -1145,7 +1145,6 @@ pub struct Extras {
     /// Those colors don't follow the beat.
     #[serde(default)]
     pub no_lyric_pulse: bool,
-    pub lyric_bubbles: bool,
     /// They take no more room while nobody sings.
     #[serde(default)]
     pub no_lyric_solo: bool,

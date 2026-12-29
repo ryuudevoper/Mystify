@@ -839,19 +839,6 @@ impl Desk {
             setting_hint(ui, tr("Large lyrics take their colors from the cover."));
             if colors {
                 switch(ui, tr("Colors pulse with the beat"), |e| &mut e.no_lyric_pulse);
-                let shown = this.extra.lyric_bubbles;
-                if this.setting_switch(ui, tr("Small bubbles follow the high sounds"), shown) {
-                    this.extra.lyric_bubbles = !shown;
-                    this.save()
-                }
-                setting_hint(ui, tr("Cymbals, hats and clicks light up small dots, while the large colors keep to the bass."));
-                let mut switch = |ui: &mut Ui, label: &str, pick: Pick| {
-                    let off = *pick(&mut this.extra);
-                    if this.setting_switch(ui, label, !off) {
-                        *pick(&mut this.extra) = !off;
-                        this.save()
-                    }
-                };
                 switch(ui, tr("More color while nobody sings"), |e| &mut e.no_lyric_solo);
                 switch(ui, tr("Colors spread into the next song"), |e| &mut e.no_lyric_spread);
                 switch(ui, tr("Colors follow the video"), |e| &mut e.no_lyric_film);
@@ -1222,6 +1209,15 @@ impl Desk {
                 );
                 #[cfg(windows)]
                 crate::setup::portable_action(ui, &mut this.setup_child);
+                #[cfg(windows)]
+                {
+                    crate::setup::remove_action(ui);
+                    setting_hint(ui, tr("Asks once more before anything is removed."));
+                }
+                #[cfg(target_os = "android")]
+                if action(ui, tr("Uninstall Mystify…"), Icon::Trash, false) {
+                    android::uninstall();
+                }
             },
         );
         self.settings_card(

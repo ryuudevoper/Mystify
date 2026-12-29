@@ -41,6 +41,11 @@ pub fn share(link: &str) {
     ask(json!({ "share": link }))
 }
 
+/// Opens the question of Android. It erases what the app has kept as well.
+pub fn uninstall() {
+    ask(json!({ "uninstall": true }))
+}
+
 pub fn refused() -> Option<String> {
     REFUSED.lock().unwrap().take()
 }

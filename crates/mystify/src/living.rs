@@ -117,8 +117,6 @@ pub struct Pulse {
     bass: mystify_player::Bass,
     at: f64,
     follow: Follow,
-    /// The same for cymbals and other high sounds.
-    crisp: Follow,
     /// The strongest voice of the last seconds, and how strong it is next to that, from 0 to 1.
     loudest: f32,
     voice: f32,
@@ -129,11 +127,6 @@ impl Pulse {
     #[allow(dead_code)]
     pub fn feign(&mut self, voice: f32, beat: f32, now: f64) {
         (self.voice, self.loudest, self.at, self.follow.beat) = (voice, 1., now, beat)
-    }
-    #[cfg(feature = "lab")]
-    #[allow(dead_code)]
-    pub fn feign_crisp(&mut self, hit: f32) {
-        self.crisp.beat = hit
     }
     pub fn beat(&self, now: f64) -> f32 {
         if now - self.at < 0.5 { self.follow.beat } else { 0. }
@@ -154,19 +147,15 @@ struct Follow {
 }
 impl Follow {
     fn step(&mut self, level: Option<f32>, dt: f32) -> f32 {
-        self.pace(level, dt, 0.012, 0.035, 0.24)
-    }
-    /// `least` is a level that counts as nothing, then the seconds to come up and to go down.
-    fn pace(&mut self, level: Option<f32>, dt: f32, least: f32, up: f32, down: f32) -> f32 {
         let near = |seconds: f32| 1. - (-dt / seconds).exp();
         // Samples come in blocks, and nothing new is not silence.
         let hit = level.map_or(0., |level| {
-            self.loud = level.max(self.loud * (-dt / 6.).exp()).max(least);
+            self.loud = level.max(self.loud * (-dt / 6.).exp()).max(0.012);
             let hit = ((level - self.mean) / (self.loud * 0.55)).clamp(0., 1.);
             self.mean += (level - self.mean) * near(0.35);
             hit
         });
-        self.beat += (hit - self.beat) * if hit > self.beat { near(up) } else { near(down) };
+        self.beat += (hit - self.beat) * if hit > self.beat { near(0.035) } else { near(0.24) };
         self.beat
     }
 }
@@ -178,8 +167,6 @@ pub struct Wash {
     pub playing: bool,
     pub still: bool,
     pub beat: f32,
-    /// How hard a cymbal is hit, if bubbles are to show it.
-    pub crisp: Option<f32>,
     /// Whether lines that aren't sung are blurred.
     pub blur: bool,
     pub eco: bool,
@@ -230,53 +217,10 @@ struct Flow {
     /// The last word that sent a wave, and the light it left.
     word: u64,
     flare: f32,
-    bubbles: Bubbles,
-}
-
-/// Small lights that come up with high sounds, a few at a time, each at its own place.
-#[derive(Clone, Copy, Default)]
-struct Bubbles {
-    lit: [f32; 18],
-    next: usize,
-    before: f32,
-    hit: f64,
-}
-impl Bubbles {
-    fn step(&mut self, crisp: Option<f32>, now: f64, passed: f32) -> bool {
-        self.lit.iter_mut().for_each(|l| *l *= (-passed / 0.34).exp());
-        let level = crisp.unwrap_or(0.);
-        // Only where it comes up, or a long cymbal would never stop.
-        if level > 0.32 && level > self.before + 0.02 && now - self.hit > 0.085 {
-            self.hit = now;
-            for _ in 0..2 + (level * 2.) as usize {
-                self.lit[self.next] = self.lit[self.next].max(0.35 + 0.65 * level);
-                // Far from the last one, and all of them get their turn.
-                self.next = (self.next + 7) % self.lit.len()
-            }
-        }
-        self.before = level;
-        self.lit.iter().any(|l| *l > 0.01)
-    }
-    fn paint(&self, p: &mut rust_glass::paint::Painter, a: Rect, time: f32, tones: &Tones) {
-        for (n, &lit) in self.lit.iter().enumerate().filter(|(_, l)| **l > 0.01) {
-            let own = |k: f32| (n as f32 * k + 0.37).fract();
-            // Evenly spread, and wandering a little so that no place is ever the same.
-            let x = own(0.618_034) + 0.03 * (time * 0.21 + n as f32).sin();
-            let y = own(0.754_878) + 0.04 * (time * 0.17 + n as f32 * 1.7).cos();
-            let r = (a.width().min(a.height()) * (0.016 + 0.026 * own(0.41))).clamp(7., 36.) * (0.60 + 0.55 * lit);
-            let c = Rect::from_center_size(vec2(a.left() + a.width() * x.clamp(0.02, 0.98), a.top() + a.height() * (y.clamp(0.03, 0.97) - 0.012 * lit)), Vec2::splat(2. * r));
-            let (hue, sat, _) = tones[n % 3].to_hsv();
-            let color = Color::from_hsv(hue, sat * 0.62, 1.);
-            // Words begin on the left.
-            let seen = lit * (0.45 + 0.55 * x.clamp(0., 1.));
-            p.shadow(c, Corner::Capsule, r * 0.8, color.fade(0.20 * seen));
-            p.shadow(c.shrink(r * 0.22), Corner::Capsule, r * 0.22, color.fade(0.42 * seen))
-        }
-    }
 }
 impl Flow {
     fn new(w: &Wash, now: f64) -> Self {
-        Self { song: w.song, before: w.goal, tones: w.goal, spread: 1., open: 0., time: 0., at: now, waited: 0., push: Default::default(), pushed: Spring::new(0.), pointer: Vec2::ZERO, moved: f64::NEG_INFINITY, ripple: Vec2::ZERO, rippled: 1., tilt: Default::default(), word: 0, flare: 0., bubbles: Bubbles::default() }
+        Self { song: w.song, before: w.goal, tones: w.goal, spread: 1., open: 0., time: 0., at: now, waited: 0., push: Default::default(), pushed: Spring::new(0.), pointer: Vec2::ZERO, moved: f64::NEG_INFINITY, ripple: Vec2::ZERO, rippled: 1., tilt: Default::default(), word: 0, flare: 0. }
     }
 
     /// Moves on to `now` and tells whether anything is still on its way.
@@ -312,7 +256,6 @@ impl Flow {
         if w.playing && !w.still {
             self.time += passed * (1. + 0.5 * self.open)
         }
-        moving |= self.bubbles.step(w.crisp.filter(|_| !w.still), now, passed);
         self.touch(w, now, passed) || moving
     }
 }
@@ -374,7 +317,6 @@ impl Desk {
         }
         pulse.at = now;
         if dt > 1. {
-            pulse.crisp = Follow::default();
             pulse.follow = Follow::default();
         }
         let level = pulse.bass.read(self.player.equalizer());
@@ -384,7 +326,6 @@ impl Desk {
             let goal = (heard / pulse.loudest).clamp(0., 1.);
             pulse.voice += (goal - pulse.voice) * (1. - (-dt / if goal > pulse.voice { 0.05 } else { 0.22 }).exp())
         }
-        pulse.crisp.pace(level.map(|_| pulse.bass.treble()), dt.min(0.1), 0.004, 0.010, 0.09);
         pulse.follow.step(level, dt.min(0.1))
     }
 
@@ -410,14 +351,11 @@ impl Desk {
         let still = self.extra.reduce || reduce || self.extra.graphics == Graphics::Off;
         let playing = self.audio.is_playing();
         // Another device sends no sound that could be followed.
-        let (pulse, bubbles) = (!self.extra.no_lyric_pulse, self.extra.lyric_bubbles);
-        let heard = playing && !still && (pulse || bubbles) && self.remote_target().is_none();
+        let heard = playing && !still && !self.extra.no_lyric_pulse && self.remote_target().is_none();
         let beat = if heard { self.beat(now) } else { 0. };
-        let beat = if pulse { beat } else { 0. };
-        let crisp = (heard && bubbles).then_some(self.v.pulse.crisp.beat);
         let eco = self.extra.eco;
         let blur = !eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
-        Wash { goal, playing, still, beat, crisp, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false, reach: Default::default() }
+        Wash { goal, playing, still, beat, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false, reach: Default::default() }
     }
 
     /// Whether lyrics that fill the page are drawn in this style.
@@ -503,8 +441,7 @@ pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: 
         }
         // Slow to come in and to settle.
         let spread = flow.spread * flow.spread * (3. - 2. * flow.spread);
-        p.liquid(a, &Liquid { spread, corner: (flow.song % 4) as u32, ..look });
-        flow.bubbles.paint(p, a, flow.time, &flow.tones)
+        p.liquid(a, &Liquid { spread, corner: (flow.song % 4) as u32, ..look })
     });
     drop(p);
     if (wash.playing || moving) && !wash.still {
@@ -516,21 +453,6 @@ pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bubbles_come_with_each_hit_and_go() {
-        let mut b = Bubbles::default();
-        let count = |b: &mut Bubbles, level, from: f64| { b.step(Some(level), from, 0.016); b.lit.iter().filter(|l| **l > 0.3).count() };
-        assert_eq!(count(&mut b, 0.1, 1.), 0);
-        let first = count(&mut b, 0.8, 1.1);
-        assert!((2..=4).contains(&first));
-        // One long sound is one hit.
-        assert_eq!(count(&mut b, 0.8, 1.3), first);
-        count(&mut b, 0.1, 1.4);
-        assert!(count(&mut b, 0.9, 1.5) > first);
-        for n in 0..200 { b.step(None, 2. + n as f64 * 0.016, 0.016); }
-        assert!(!b.step(None, 6., 0.016));
-    }
 
     fn picture(parts: &[([u8; 3], usize)]) -> Vec<u8> {
         parts.iter().flat_map(|(c, n)| std::iter::repeat_n([c[0], c[1], c[2], 255], *n)).flatten().collect()
@@ -603,7 +525,7 @@ mod tests {
         for (name, goal) in songs {
             let mut host = rust_glass::headless::Headless::new(1343, 818, 1.).unwrap();
             for (step, beat) in [(0, 0.), (12, 0.), (12, 1.)].into_iter().enumerate().map(|(n, (more, beat))| ((n, more), beat)) {
-                let mut app = Demo(Wash { goal, playing: true, still: false, beat, crisp: None, blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() });
+                let mut app = Demo(Wash { goal, playing: true, still: false, beat, blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() });
                 for _ in 0..2 + step.1 * 4 {
                     host.step(&mut app, 0.25, &[])
                 }
@@ -616,7 +538,7 @@ mod tests {
     #[test]
     fn the_next_song_waits_for_its_cover_and_runs_in() {
         let (red, blue) = (from_one(Color::hex(0xa02020)), from_one(Color::hex(0x2040a0)));
-        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., crisp: None, blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() };
+        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() };
         let mut f = Flow::new(&w, 0.);
         let mut now = 0.;
         let mut run = |f: &mut Flow, w: &Wash, seconds: f64| {
