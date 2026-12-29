@@ -645,7 +645,7 @@ impl Desk {
             if laid.0.is_empty() {
                 return false;
             }
-            let voice = live && self.voiced_lyrics();
+            let voice = live && synced && self.voiced_lyrics();
             let mut active = if synced { focused_row(&laid.0, l, now) } else { None };
             if let Some(next) = active.filter(|_| voice).and_then(|_| focused_row(&laid.0, l, now + ARRIVES)) {
                 // The next line comes into place just before it is sung, unless the last word still sounds.
