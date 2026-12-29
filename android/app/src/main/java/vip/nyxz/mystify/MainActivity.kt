@@ -24,10 +24,12 @@ import android.provider.Settings
 import android.system.Os
 import android.text.InputType
 import android.view.KeyEvent
+import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -101,6 +103,46 @@ class MainActivity : NativeActivity() {
                 last = metered
             }
         })
+    }
+
+    /** Lets the phone turn the screen again, once it has been held upright. */
+    private val upright by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(angle: Int) {
+                if (angle != ORIENTATION_UNKNOWN && (angle < 25 || angle > 335)) {
+                    disable()
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+    }
+
+    /**
+     * Turns the screen on its side, or back. Lying on a table, a phone does not know how it is held and
+     * would stay as it is, so it is told.
+     */
+    private fun rotate(side: Boolean) {
+        upright.disable()
+        if (side) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            upright.enable()
+        }
+    }
+
+    /** Hides the bars of Android. They come back for a moment with a swipe from the edge. */
+    @Suppress("DEPRECATION")
+    private fun whole(on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bars = window.insetsController ?: return
+            bars.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (on) bars.hide(WindowInsets.Type.systemBars()) else bars.show(WindowInsets.Type.systemBars())
+        } else {
+            val hidden = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            val always = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            window.decorView.systemUiVisibility = if (on) always or hidden else always
+        }
     }
 
     /** Play was pressed on the home screen while there was no player. */
@@ -204,9 +246,10 @@ class MainActivity : NativeActivity() {
             m.has("paste") -> clipboard().primaryClip?.getItemAt(0)?.coerceToText(this)?.let { Bridge.send("pasted", it.toString()) }
             m.has("open") -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.getString("open"))))
             m.has("share") -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.getString("share")), null))
-            m.has("rotate") -> requestedOrientation = if (m.getBoolean("rotate")) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            m.has("rotate") -> rotate(m.getBoolean("rotate"))
             m.has("needs") -> {
                 val needs = m.getJSONObject("needs")
+                whole(needs.getBoolean("whole"))
                 if (needs.getBoolean("awake")) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (needs.getBoolean("tilt") != tilting) {
                     tilting = !tilting

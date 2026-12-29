@@ -178,13 +178,13 @@ pub fn rotate(side: bool) {
     ask(json!({ "rotate": side }))
 }
 
-/// Whether the screen has to stay on, and whether anyone looks at how the phone is tilted.
-pub fn needs(awake: bool, tilt: bool) {
-    static LAST: Mutex<Option<(bool, bool)>> = Mutex::new(None);
+/// Whether the app takes the whole screen, without the bars of Android, whether it has to stay on, and whether anyone looks at how the phone is tilted.
+pub fn needs(whole: bool, awake: bool, tilt: bool) {
+    static LAST: Mutex<Option<(bool, bool, bool)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if *last != Some((awake, tilt)) {
-        *last = Some((awake, tilt));
-        ask(json!({ "needs": { "awake": awake, "tilt": tilt } }))
+    if *last != Some((whole, awake, tilt)) {
+        *last = Some((whole, awake, tilt));
+        ask(json!({ "needs": { "whole": whole, "awake": awake, "tilt": tilt } }))
     }
 }
 

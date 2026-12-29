@@ -25,7 +25,7 @@ impl App for Scene {
                         let m = p.add_mask(all, 20.0, false, Default::default());
                         p.with_mask(m, |p| p.fill(all, 20.0, c))
                     }
-                    "liquid" => p.liquid(all, &Liquid { colors: [c.alpha(1.0); 4], time: t, beat: 0.0, open: 0.0, spread: 1.0, corner: 0 }),
+                    "liquid" => p.liquid(all, &Liquid { colors: [c.alpha(1.0); 4], time: t, beat: 0.0, open: 0.0, spread: 1.0, corner: 0, push: Vec2::ZERO, pushed: 0., ripple: Vec2::ZERO, rippled: 1., tilt: Vec2::ZERO }),
                     _ => (),
                 }
             }

@@ -468,9 +468,9 @@ impl Desk {
         phone::cover_edges(ctx);
         #[cfg(target_os = "android")]
         {
-            let lying = phone::lying(ctx) && !self.v.lying_closed && self.audio.is_playing();
+            let lying = phone::lying(ctx) && !self.v.lying_closed && self.audio.now_playing.is_some();
             let tilt = self.living() && self.extra.lively(self.extra.no_lyric_touch) && ctx.time - self.v.washed < 1.;
-            android::needs(lying, tilt)
+            android::needs(lying, lying && self.audio.is_playing(), tilt)
         }
         let desktop = self.desktop_background(ctx, true);
         if css::spotify() {
