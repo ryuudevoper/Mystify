@@ -725,6 +725,25 @@ pub fn playlist_sort_order(tracks: &[Track], setting: PlaylistSortSetting) -> Ve
     });
     order
 }
+/// Whether songs fade into each other. They do unless the listener has turned that off.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Fades(pub bool);
+impl Default for Fades {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+#[test]
+fn songs_fade_into_each_other_unless_turned_off() {
+    let new = Extras::default();
+    assert!(new.crossfade.0 && new.crossfade_secs() == 6);
+    // Whoever has chosen keeps that.
+    let old: Extras = serde_json::from_str(r#"{"crossfade": false}"#).unwrap();
+    assert!(!old.crossfade.0);
+    assert!(serde_json::from_str::<Extras>("{}").unwrap().crossfade.0);
+}
+
 /// Seconds a crossfade can take.
 pub const MAX_CROSSFADE: u8 = 12;
 
@@ -1007,7 +1026,7 @@ pub struct Extras {
     pub no_gapless: bool,
     /// A search in a playlist only filters the view, and the rest still plays.
     pub search_plays_all: bool,
-    pub crossfade: bool,
+    pub crossfade: Fades,
     /// 0 is the usual length, see [`Extras::crossfade_secs`].
     pub crossfade_length: u8,
     pub canvas: bool,
@@ -1249,14 +1268,14 @@ pub const EQ_PRESETS: &[(&str, [f32; EQ_BANDS])] = &[
 ];
 impl Extras {
     pub fn crossfade_secs(&self) -> u8 {
-        if self.crossfade_length == 0 { 5 } else { self.crossfade_length.min(MAX_CROSSFADE) }
+        if self.crossfade_length == 0 { 6 } else { self.crossfade_length.min(MAX_CROSSFADE) }
     }
     /// Tells the player how loud songs are, and how they follow each other.
     pub fn apply_sound(&self, player: &Player) {
         player.set_level((!self.no_normalize).then(|| self.volume_level.lufs()));
         player.send(PlayerCommand::SetTransitions {
             gapless: !self.no_gapless,
-            crossfade_ms: if self.crossfade { u64::from(self.crossfade_secs()) * 1000 } else { 0 },
+            crossfade_ms: if self.crossfade.0 { u64::from(self.crossfade_secs()) * 1000 } else { 0 },
         });
     }
     pub fn toggle_mute(&mut self, current: f32) -> f32 {

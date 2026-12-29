@@ -460,7 +460,7 @@ fn core_text(
         audio.repeat,
         if extra.eq_enabled { "on" } else { "off" },
         extra.pitch_semitones,
-        if extra.crossfade { "on" } else { "off" },
+        if extra.crossfade.0 { "on" } else { "off" },
         if !extra.no_normalize { "on" } else { "off" },
     ));
     line("Audio", audio_line);

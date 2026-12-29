@@ -578,12 +578,12 @@ impl Desk {
             tr("Playback"),
             tr("Transitions and track advancement"),
             |this, ui| {
-                if this.setting_switch(ui, tr("Crossfade songs"), this.extra.crossfade) {
-                    this.extra.crossfade ^= true;
+                if this.setting_switch(ui, tr("Crossfade songs"), this.extra.crossfade.0) {
+                    this.extra.crossfade.0 ^= true;
                     this.extra.apply_sound(&this.player);
                     this.save()
                 }
-                if this.extra.crossfade {
+                if this.extra.crossfade.0 {
                     this.crossfade_length(ui)
                 }
                 setting_hint(ui, tr("The end of a song fades into the start of the next one."));
