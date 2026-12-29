@@ -1329,6 +1329,14 @@ impl Desk {
             }
             self.startup = None;
         }
+        if current != Mode::Off {
+            let on = self.extra.play_on_startup;
+            if self.setting_switch(ui, tr("Start playing when Windows starts"), on) {
+                self.extra.play_on_startup = !on;
+                self.save();
+            }
+            setting_hint(ui, tr("Goes on with the last song, unless another device is already playing."));
+        }
     }
 }
 

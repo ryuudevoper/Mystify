@@ -398,6 +398,8 @@
  "Full screen": "Полноэкранный режим",
  "Furigana": "Фуригана",
  "Furigana above kanji": "Фуригана над кандзи",
+ "Goes on with the last song, unless another device is already playing.": "Продолжает последний трек, если музыка не играет на другом устройстве.",
+ "Start playing when Windows starts": "Начинать воспроизведение при запуске Windows",
  "Translation": "Перевод",
  "Colors pulse with the beat": "Цвета пульсируют в такт",
  "More color while nobody sings": "Больше цвета, когда никто не поёт",

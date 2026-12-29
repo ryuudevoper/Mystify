@@ -398,6 +398,8 @@
  "Full screen": "Tam ekran",
  "Furigana": "Furigana",
  "Furigana above kanji": "Kanji üzerinde furigana",
+ "Goes on with the last song, unless another device is already playing.": "Başka bir cihaz çalmıyorsa son şarkıdan devam eder.",
+ "Start playing when Windows starts": "Windows başladığında çalmaya başla",
  "Translation": "Çeviri",
  "Colors pulse with the beat": "Renkler ritimle atar",
  "More color while nobody sings": "Kimse söylemezken daha fazla renk",

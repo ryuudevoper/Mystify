@@ -1971,6 +1971,54 @@ impl Desk {
             }
         }
     }
+    /// The page that has the songs of `r`. A saved artist-specific context is rebuilt from the same
+    /// Liked Songs page as the UI.
+    pub(crate) fn source_of(r: &Route) -> Route {
+        if matches!(r, Route::LikedBy(_)) { Route::item(LIKED) } else { r.clone() }
+    }
+    pub(crate) fn playback_of(&mut self, r: &Route, page: &Arc<Page>) -> Option<(String, String, Vec<Track>)> {
+        match page.as_ref() {
+            Page::List(l) => {
+                if let Route::LikedBy(artist) = r {
+                    let likes = self.v.collection_tools.artist_likes(artist, page)?;
+                    Some((likes.title(), likes.context(), likes.tracks(l)))
+                } else {
+                    Some((l.title.clone(), l.uri.clone(), self.playlist_tracks_ordered(l)))
+                }
+            }
+            Page::Episode(e) => {
+                let t = e.as_track();
+                Some((t.title.clone(), t.uri.clone(), vec![t]))
+            }
+            other => other
+                .playback()
+                .map(|(l, u, ts)| (l.to_string(), u.to_string(), ts.to_vec())),
+        }
+    }
+    /// Puts the song of the last time back, paused where it was.
+    pub(crate) fn restore_last(&mut self, r: &Route, data: Option<(String, String, Vec<Track>)>) {
+        if let Some((label, uri, ts)) = data {
+            if let Some(idx) = ts.iter().position(|t| t.uri == self.prefs.last_track_uri) {
+                let position_ms = self.prefs.last_position_ms.min(ts[idx].duration_ms);
+                let here = if self.extra.no_local_history { Vec::new() } else { self.extra.played.clone() };
+                self.jobs.earlier(here.clone());
+                self.player.send(PlayerCommand::Restore {
+                    label,
+                    uri,
+                    tracks: ts,
+                    index: idx,
+                    position_ms,
+                    volume: self.prefs.volume,
+                    played: Some(here.iter().filter(|i| i.uri.starts_with("spotify:track:")).map(sidebar::song).collect()),
+                });
+                return;
+            }
+        }
+        if let Some(other) = Route::link(&self.prefs.last_track_uri).filter(|k| k != r) {
+            self.ensure(&other);
+            self.v.restore = Some(other)
+        }
+    }
     fn resolve(&mut self, ctx: &mut Context) {
         if self.v.restore.is_some() && self.player.snapshot().now_playing.is_some() {
             self.v.restore = None;
@@ -1984,8 +2032,7 @@ impl Desk {
         else {
             return;
         };
-        // A saved artist-specific context is rebuilt from the same Liked Songs page as the UI.
-        let source = if matches!(r, Route::LikedBy(_)) { Route::item(LIKED) } else { r.clone() };
+        let source = Self::source_of(&r);
         if self.loading.contains_key(&source) {
             // What is known already plays at once, if it has the song to go on with.
             let enough = self.pages.get(&source).and_then(|p| p.playback()).is_some_and(|(.., ts)| {
@@ -1997,46 +2044,9 @@ impl Desk {
         }
         self.v.pending_play = None;
         self.v.restore = None;
-        let data = self.pages.get(&source).cloned().and_then(|page| match page.as_ref() {
-            Page::List(l) => {
-                if let Route::LikedBy(artist) = &r {
-                    let likes = self.v.collection_tools.artist_likes(artist, &page)?;
-                    Some((likes.title(), likes.context(), likes.tracks(l)))
-                } else {
-                    Some((l.title.clone(), l.uri.clone(), self.playlist_tracks_ordered(l)))
-                }
-            }
-            Page::Episode(e) => {
-                let t = e.as_track();
-                Some((t.title.clone(), t.uri.clone(), vec![t]))
-            }
-            other => other
-                .playback()
-                .map(|(l, u, ts)| (l.to_string(), u.to_string(), ts.to_vec())),
-        });
+        let data = self.pages.get(&source).cloned().and_then(|page| self.playback_of(&r, &page));
         if restore {
-            if let Some((_, _, ts)) = data.as_ref() {
-                if let Some(idx) = ts.iter().position(|t| t.uri == self.prefs.last_track_uri) {
-                    let position_ms = self.prefs.last_position_ms.min(ts[idx].duration_ms);
-                    let (label, uri, ts) = data.expect("checked above");
-                    let here = if self.extra.no_local_history { Vec::new() } else { self.extra.played.clone() };
-                    self.jobs.earlier(here.clone());
-                    self.player.send(PlayerCommand::Restore {
-                        label,
-                        uri,
-                        tracks: ts,
-                        index: idx,
-                        position_ms,
-                        volume: self.prefs.volume,
-                        played: Some(here.iter().filter(|i| i.uri.starts_with("spotify:track:")).map(sidebar::song).collect()),
-                    });
-                    return;
-                }
-            }
-            if let Some(other) = Route::link(&self.prefs.last_track_uri).filter(|k| *k != r) {
-                self.ensure(&other);
-                self.v.restore = Some(other)
-            }
+            self.restore_last(&r, data)
         } else if let Some((l, u, ts)) = data.filter(|x| !x.2.is_empty()) {
             self.start_collection(&l, &u, &ts, None)
         } else {
@@ -2118,12 +2128,13 @@ impl Desk {
                 ctx.request_repaint();
                 break;
             }
-            let Ok(event) = self.rx.try_recv() else { break };
+            let Some(event) = self.v.held.pop_front().or_else(|| self.rx.try_recv().ok()) else { break };
             self.handle(ctx, event);
         }
         self.art.trim(ctx);
         self.sync_canvas(ctx);
         self.resolve(ctx);
+        self.begin_tick();
         self.resolve_queue(ctx);
         self.report_playback_error(ctx);
         if self.local.finished_serial != self.v.finished {

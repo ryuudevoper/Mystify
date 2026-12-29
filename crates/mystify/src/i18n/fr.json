@@ -398,6 +398,8 @@
  "Full screen": "Plein écran",
  "Furigana": "Furigana",
  "Furigana above kanji": "Furigana au-dessus des kanji",
+ "Goes on with the last song, unless another device is already playing.": "Reprend le dernier titre, sauf si un autre appareil est déjà en lecture.",
+ "Start playing when Windows starts": "Lancer la lecture au démarrage de Windows",
  "Translation": "Traduction",
  "Colors pulse with the beat": "Les couleurs battent en rythme",
  "More color while nobody sings": "Plus de couleur quand personne ne chante",

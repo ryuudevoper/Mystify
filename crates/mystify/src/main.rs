@@ -5,6 +5,7 @@ mod android;
 mod artist_modal;
 #[cfg(windows)]
 mod autostart;
+mod begin;
 mod casting;
 mod upnp_cast;
 mod chrome;
@@ -117,6 +118,8 @@ enum Auth {
 struct Mystify {
     #[cfg(windows)]
     start_minimized: bool,
+    /// When Windows started Mystify, until the player is there.
+    launched: Option<Instant>,
     window: Option<Arc<Window>>,
     auth: Auth,
     /// Whether the last connect attempt started the browser device flow.
@@ -440,6 +443,7 @@ impl Mystify {
                 Auth::Preloaded(p) => {
                     let mut d = Desk::from_preloaded(*p);
                     d.v.monitors = self.monitors.clone();
+                    d.v.begin = self.launched.take().filter(|_| d.extra.play_on_startup).map(begin::Begin::new);
                     self.desk = Some(d);
                     self.login_since = None;
                     self.proxy = None;
@@ -448,6 +452,7 @@ impl Mystify {
                 Auth::Ready(s) => {
                     let mut d = Desk::new(s);
                     d.v.monitors = self.monitors.clone();
+                    d.v.begin = self.launched.take().filter(|_| d.extra.play_on_startup).map(begin::Begin::new);
                     self.desk = Some(d);
                     self.login_since = None;
                     self.proxy = None;
@@ -748,7 +753,7 @@ impl App for Mystify {
     }
     fn entered_idle(&mut self, ctx: &mut Context) {
         if let Some(d) = self.desk.as_mut() {
-            d.set_net_paused(true);
+            d.set_net_paused(d.v.begin.is_none());
             d.art.trim_idle(ctx);
             d.movie.release_video(ctx);
             d.trim_idle_pages();
@@ -761,6 +766,12 @@ impl App for Mystify {
         self.poll_auth();
         self.sync_tray_visibility();
         if let Some(d) = &mut self.desk {
+            d.begin_hidden();
+            // Started minimized, there was no frame yet to set up the media keys.
+            if let Some(w) = self.window.as_ref().filter(|_| !d.extra.no_keys && !d.v.media_tried) {
+                d.v.media_tried = true;
+                d.media = media::Media::start(w, &d.player);
+            }
             let a = d.player.snapshot();
             d.poll_remote_ab_minimized(&a);
             d.local = a.clone();
@@ -1180,6 +1191,7 @@ fn run_app() -> Result<(), String> {
     let app = Mystify {
         #[cfg(windows)]
         start_minimized: startup == autostart::Mode::Minimized,
+        launched: background.then(Instant::now),
         window: None,
         auth,
         auth_device: false,

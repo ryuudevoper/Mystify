@@ -996,6 +996,8 @@ pub struct Extras {
     pub device_profiles: device_profiles::Profiles,
     pub collection_tools: collection_tools::Preferences,
     pub no_local_history: bool,
+    /// Whether the last song goes on when Windows starts Mystify.
+    pub play_on_startup: bool,
     pub bar_tools: BarTools,
     pub track_columns: TrackColumns,
     pub open_pane: Pane,
@@ -1669,6 +1671,10 @@ pub struct View {
     pub playlist_recs: HashMap<String, PlaylistRecs>,
     pub playlist_recs_seq: u64,
     pub restore: Option<Route>,
+    /// The last song is to go on by itself, see [`begin`].
+    pub begin: Option<begin::Begin>,
+    /// What came while the window was hidden, for its next frame.
+    pub held: std::collections::VecDeque<Event>,
     pub started: bool,
     pub outputs: Option<Vec<(String, String)>>,
     pub fullscreen: bool,

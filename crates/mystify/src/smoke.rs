@@ -15,6 +15,7 @@ fn login_screens() {
     let mut host = Headless::new(760, 540, 1.).unwrap();
     host.ctx.theme.dark = true;
     let mut app = Mystify {
+        launched: None,
         #[cfg(windows)]
         start_minimized: false,
         window: None,

@@ -398,6 +398,8 @@
  "Full screen": "全画面表示",
  "Furigana": "ふりがな",
  "Furigana above kanji": "漢字の上にふりがなを表示",
+ "Goes on with the last song, unless another device is already playing.": "ほかのデバイスで再生中でなければ、最後の曲の続きを再生します。",
+ "Start playing when Windows starts": "Windows の起動時に再生を開始",
  "Translation": "翻訳",
  "Colors pulse with the beat": "色がビートに合わせて脈打つ",
  "More color while nobody sings": "歌のない部分で色を広げる",

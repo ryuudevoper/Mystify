@@ -398,6 +398,8 @@
  "Full screen": "पूरी स्क्रीन",
  "Furigana": "फ़ुरिगाना",
  "Furigana above kanji": "कांजी के ऊपर फ़ुरिगाना",
+ "Goes on with the last song, unless another device is already playing.": "पिछला गाना जारी रखता है, जब तक कि कोई दूसरा डिवाइस पहले से न चला रहा हो।",
+ "Start playing when Windows starts": "Windows शुरू होने पर चलाना शुरू करें",
  "Translation": "अनुवाद",
  "Colors pulse with the beat": "रंग बीट के साथ धड़कते हैं",
  "More color while nobody sings": "जब कोई न गाए तब ज़्यादा रंग",
