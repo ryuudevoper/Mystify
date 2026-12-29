@@ -699,7 +699,7 @@ impl Desk {
             }
             let fade = (b.height() * 0.22).min(size * 2.7);
             let solo = solo && !reading_ahead && !self.extra.no_lyric_solo;
-            let faint = 1. - 0.55 * ui.ctx.animate_bool(id.with("solo"), solo, Tuning::new(0.9, 1.)).clamp(0., 1.);
+            let faint = 1. - if voice { 0.30 } else { 0.55 } * ui.ctx.animate_bool(id.with("solo"), solo, Tuning::new(0.9, 1.)).clamp(0., 1.);
             // The light that runs along with the voice, one for each line that still has some. They lie
             // under the list, whose edges would cut them, and so are those of the last frame.
             let lights = id.with("lights");
@@ -734,7 +734,7 @@ impl Desk {
                     };
                     let r = row(ui, if line.line.is_some() { *full } else { full * lit }).translate(vec2(0., if voice { fall.shift(n) } else { 0. }));
                     // What lies further back is seen closer together.
-                    let r = if voice && !reading_ahead { r.translate(vec2(0., (b.center().y - r.center().y) * 0.13 * sound.force.min(1.2))) } else { r };
+                    let r = if voice && !reading_ahead { r.translate(vec2(0., (b.center().y - r.center().y) * 0.09 * sound.force.min(1.2))) } else { r };
                     if !ui.clip.intersects(&r) {
                         continue;
                     }
