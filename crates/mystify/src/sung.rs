@@ -229,7 +229,7 @@ fn weight(w: &Word) -> f32 {
 }
 /// A word is still settling for this long after it was sung.
 fn settles(w: &Word) -> u64 {
-    320 + (420. * weight(w)) as u64
+    260 + (240. * weight(w)) as u64
 }
 /// The words of a line whose words nobody has timed. The light runs over all of it as it begins,
 /// as anything finer would only be a guess that is seen to be wrong.
@@ -300,7 +300,7 @@ pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, w
                 grow: -small * (1. - land) + up * (0.012 + 0.052 * heavy) * power,
                 center,
                 glow: glow.lerp(v.hue.alpha(glow.a), 0.35).fade((up * (0.10 + 0.34 * heavy) * power).min(0.7)),
-                reach: 0.34 + 0.12 * heavy,
+                reach: 0.24 + 0.08 * heavy,
                 hue: v.hue.fade((up * (0.10 + 0.20 * heavy) * v.force).min(0.5)),
             }
         };
@@ -334,7 +334,7 @@ pub fn spot(words: &[Word], l: &TextLayout, now: u64, rtl: bool) -> Option<(f32,
     let (left, right) = l.span(w.start, w.end)?;
     let width = (right - left).max(1.);
     let on = progress(w, now, |at| if at <= w.start { 0. } else { l.span(w.start, at).map_or(0., |(a, b)| (b - a) / width) });
-    let there = 1. - smooth(now.saturating_sub(w.until) as f32 / 420.);
+    let there = 1. - smooth(now.saturating_sub(w.until) as f32 / 240.);
     Some((if rtl { right - on * width } else { left + on * width }, l.row_of(w.start)?, there, w.start, weight(w)))
 }
 

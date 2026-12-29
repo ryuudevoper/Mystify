@@ -698,14 +698,20 @@ impl Desk {
             let fade = (b.height() * 0.22).min(size * 2.7);
             let solo = solo && !reading_ahead && !self.extra.no_lyric_solo;
             let faint = 1. - 0.55 * ui.ctx.animate_bool(id.with("solo"), solo, Tuning::new(0.9, 1.)).clamp(0., 1.);
-            // The light that runs along with the voice. It lies under the list, whose edges would cut it.
-            if let Some((hx, hy, hs, wide)) = ui.ctx.try_get::<(Spring, Spring, Spring, f32)>(id.with("halo")).filter(|h| voice && h.2.value > 0.004) {
+            // The light that runs along with the voice, one for each line that still has some. They lie
+            // under the list, whose edges would cut them, and so are those of the last frame.
+            let lights = id.with("lights");
+            let shining: Vec<(Vec2, f32, f32)> = ui.ctx.try_get(lights).unwrap_or_default();
+            if voice && !shining.is_empty() {
                 let side = if a.width() < 652. { 24. } else { 64. };
                 let list = std::mem::replace(&mut ui.clip, a.shrink2(vec2(-side, -16.)));
-                let body = Rect::from_center_size(vec2(hx.value, hy.value), vec2(wide, size * 0.5));
-                ui.painter().shadow(body, Corner::Capsule, size * 1.5, sound.hue.fade((0.17 * hs.value * sound.force).min(0.4)));
+                for (at, wide, strong) in shining {
+                    let body = Rect::from_center_size(at, vec2(wide, size * 0.35));
+                    ui.painter().shadow(body, Corner::Capsule, size * 0.85, sound.hue.fade((0.20 * strong * sound.force).min(0.4)))
+                }
                 ui.clip = list
             }
+            let mut shine: Vec<(Vec2, f32, f32)> = Vec::new();
             // It moves by itself there, and the bar would lie over the buttons of the page.
             let bars = ui.ctx.theme.scroll_bars;
             ui.ctx.theme.scroll_bars = bars && !(big && synced);
@@ -827,22 +833,18 @@ impl Desk {
                                 (l.1.lift, l.1.grow, l.1.hue) = (l.1.lift * lit, l.1.grow * lit, l.1.hue.fade(lit))
                             }
                         }
-                        if voice && on && n == active.unwrap_or(0) {
+                        if voice {
                             if let Some((x, (top, height), there, word, heavy)) = spot(timed, &main, now, l.is_rtl) {
-                                // A light runs along with the voice, under the words and into the colors behind them.
+                                // It belongs to its word: it goes where that goes, and out together with it.
+                                let x = ui.ctx.animate(id.with(("light-x", n)), x, Tuning::new(0.20, 1.));
+                                let strong = ui.ctx.animate(id.with(("light", n)), there * (0.25 + 0.75 * heavy) * (0.55 + 0.75 * sound.loud), Tuning::new(0.24, 1.)) * lit;
                                 let place = origin + (at + vec2(x, top + height * 0.52) - origin) * scale;
-                                let halo = id.with("halo");
-                                let (mut hx, mut hy, mut hs, _): (Spring, Spring, Spring, f32) = ui.ctx.get(halo);
-                                if hs.value < 0.02 || (hy.value - place.y).abs() > height * 0.6 {
-                                    (hx, hy) = (Spring::new(place.x), Spring::new(place.y))
+                                if strong > 0.003 {
+                                    shine.push((place, size * scale * (0.7 + 1.1 * heavy), strong))
                                 }
-                                let dt = ui.ctx.dt;
-                                hx.step(place.x, Tuning::new(0.20, 1.), dt);
-                                hy.step(place.y, Tuning::new(0.30, 1.), dt);
-                                let strong = there * (0.30 + 0.70 * heavy) * (0.55 + 0.75 * sound.loud);
-                                if hs.step(strong, Tuning::new(0.26, 1.), dt) { wake(0) }
-                                ui.ctx.set(halo, (hx, hy, hs, size * scale * (1.5 + 1.5 * heavy)));
-                                self.v.sung_word = (place, heavy, id.with(("word", n, word)).0, ui.ctx.time)
+                                if on && n == active.unwrap_or(0) {
+                                    self.v.sung_word = (place, heavy, id.with(("word", n, word)).0, ui.ctx.time)
+                                }
                             }
                         }
                         if live && !voice {
@@ -922,6 +924,7 @@ impl Desk {
                 ui.space(tail);
             });
             ui.ctx.theme.scroll_bars = bars;
+            ui.ctx.set(lights, shine);
             if let Some(ms) = next.filter(|_| synced && playing) {
                 match lyric_repaint_delay(ms, ui.ctx.input.focused, self.extra.eco, ui.ctx.quality) {
                     None => ui.ctx.request_repaint(),
