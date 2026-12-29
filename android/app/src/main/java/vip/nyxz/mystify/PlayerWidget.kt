@@ -106,7 +106,8 @@ class PlayerWidget : AppWidgetProvider() {
                     mapOf(
                         SizeF(48f, 48f) to make(R.layout.widget_small),
                         SizeF(220f, 48f) to make(R.layout.widget_wide),
-                        SizeF(300f, 48f) to make(R.layout.widget_wider),
+                        SizeF(380f, 48f) to make(R.layout.widget_wider),
+                        SizeF(240f, 92f) to make(R.layout.widget_stacked),
                         SizeF(180f, 180f) to make(R.layout.widget_large),
                     )
                 )
@@ -116,7 +117,8 @@ class PlayerWidget : AppWidgetProvider() {
             return make(
                 when {
                     w >= 180 && h >= 180 -> R.layout.widget_large
-                    w >= 300 -> R.layout.widget_wider
+                    w >= 240 && h >= 92 -> R.layout.widget_stacked
+                    w >= 380 -> R.layout.widget_wider
                     w >= 220 -> R.layout.widget_wide
                     else -> R.layout.widget_small
                 }
