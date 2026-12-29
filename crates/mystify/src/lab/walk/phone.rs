@@ -91,7 +91,13 @@ async fn everything_fits_a_phone() {
     w.click(tr("More"));
     w.wait().await;
     w.save("phone-08-more");
-    w.tap(Key::Escape);
+    // A press on the bar below it closes the menu, and does not leave it behind.
+    let bar = w.find(tr("Expand player")).unwrap();
+    w.press(bar);
+    w.wait().await;
+    assert!(!w.host.ctx.any_popup_open());
+    w.events(&[E::Back]);
+    w.wait().await;
     w.click(tr("Expand player"));
     w.wait().await;
     assert!(w.desk().v.expanded);

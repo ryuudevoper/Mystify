@@ -125,7 +125,8 @@ pub fn popup_at(ctx: &mut Context, id: Id, anchor: Rect, at: Option<Vec2>, width
     let young = ctx.frame <= s.born + 1;
     ctx.set(key, s);
     if open && !young {
-        let outside = ctx.pressed_outside(shape.union(anchor));
+        // What lies between the two is neither.
+        let outside = ctx.pressed_outside(shape) && ctx.pressed_outside(anchor);
         if outside || ctx.input.take_key(Key::Escape) {
             ctx.set_popup(id, false);
         }
