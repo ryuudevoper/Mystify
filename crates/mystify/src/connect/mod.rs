@@ -1380,6 +1380,7 @@ impl Link {
                             self.client.request(reqwest::Method::PUT, &format!("devices/{}/inactive?notify=false",id), vec![]).await?;
                         } else {
                             let cluster = self.put(&state.request).await?;
+                            state.delivered();
                             remote_active = publish_cluster(view, &cluster, &id, None);
                             if state.observe(&cluster) {
                                 diagnostic("Handoff after state update", 0);

@@ -157,14 +157,13 @@ pub(super) struct Publisher {
     needs_state_updates: bool,
     /// What played before a command to start something, until the player has taken that up.
     before: Option<(Arc<PlayerState>, Instant)>,
-    /// When this device took over. Spotify may still name the one before for a moment.
-    claimed: Option<Instant>,
+    /// This device takes over, and Spotify has not heard of that yet. Until then it still names
+    /// the one before.
+    claiming: bool,
 }
 
 /// How long the player may take to begin what another device asked for.
 const TAKES_UP: Duration = Duration::from_secs(2);
-/// How long Spotify may go on naming the device that played before.
-const SETTLES: Duration = Duration::from_secs(5);
 
 impl Publisher {
     pub fn new(id: &str, s: Arc<PlayerState>) -> Self {
@@ -178,7 +177,7 @@ impl Publisher {
             revision: 0,
             needs_state_updates: false,
             before: None,
-            claimed: None,
+            claiming: false,
         }
     }
 
@@ -193,7 +192,12 @@ impl Publisher {
         self.yielding = false;
         self.activating = true;
         self.before = Some((before, Instant::now()));
-        self.claimed = Some(Instant::now());
+        self.claiming = true;
+    }
+
+    /// Spotify took what was sent. Whoever it names from here on really plays.
+    pub fn delivered(&mut self) {
+        self.claiming &= !self.request.is_active;
     }
 
     // Keep ownership across transport failures only. Registration is always
@@ -202,6 +206,7 @@ impl Publisher {
         self.request.last_command_sent_by_device_id.clear();
         self.request.last_command_message_id = 0;
         self.revision = i64::MIN;
+        self.claiming = false;
         self.dirty = self.request.is_active;
         self.observe(cluster)
     }
@@ -211,10 +216,7 @@ impl Publisher {
             return false;
         }
         let own = cluster.active_device_id == self.request.device.device_info.device_id;
-        if own {
-            self.claimed = None;
-        } else if self.request.is_active && self.claimed.is_some_and(|at| at.elapsed() < SETTLES) {
-            // News from before this device took over. Asked again later if it stays that way.
+        if !own && self.claiming {
             return false;
         }
         self.revision = cluster.changed_timestamp_ms;
@@ -494,13 +496,16 @@ mod tests {
         assert!(state.update(new.clone()));
         assert!(state.request.is_active);
         assert!(state.request.device.player_state.track.uri.ends_with("I1y2"));
-        // Spotify still names the phone for a moment. That does not pause what just began.
+        // Spotify names the phone until it hears of that. That does not pause what just began.
         let mut cluster = Cluster { active_device_id: "phone".into(), changed_timestamp_ms: 10, ..Default::default() };
         assert!(!state.observe(&cluster));
-        // Once this device was named, the phone can take over again at once.
+        state.delivered();
         (cluster.active_device_id, cluster.changed_timestamp_ms) = ("desk".into(), 11);
         assert!(!state.observe(&cluster));
-        (cluster.active_device_id, cluster.changed_timestamp_ms) = ("phone".into(), 12);
+        // From then on, the phone can take over again at once, and old news does not count.
+        (cluster.active_device_id, cluster.changed_timestamp_ms) = ("phone".into(), 10);
+        assert!(!state.observe(&cluster));
+        cluster.changed_timestamp_ms = 12;
         assert!(state.observe(&cluster));
     }
 
