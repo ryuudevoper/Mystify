@@ -117,6 +117,15 @@ pub struct Pulse {
     bass: mystify_player::Bass,
     at: f64,
     follow: Follow,
+    /// The strongest voice of the last seconds, and how strong it is next to that, from 0 to 1.
+    loudest: f32,
+    voice: f32,
+}
+impl Pulse {
+    /// How loud someone sings right now, from 0 to 1. One half where that is not known.
+    pub fn voice(&self, now: f64) -> f32 {
+        if self.loudest > 0. && now - self.at < 0.5 { self.voice } else { 0.5 }
+    }
 }
 
 /// Turns the strength of the bass into beats from 0 to 1.
@@ -162,6 +171,15 @@ pub struct Wash {
     pub turn: f32,
     /// Whether nobody sings.
     pub solo: bool,
+    pub reach: Reach,
+}
+
+/// How someone touches the colors, in parts of the area they fill.
+#[derive(Clone, Copy, Default)]
+pub struct Reach {
+    pub pointer: Option<Vec2>,
+    pub pressed: bool,
+    pub tilt: Vec2,
 }
 
 /// What of the moving colors is kept from frame to frame. All places that show them share it.
@@ -177,10 +195,18 @@ struct Flow {
     at: f64,
     /// Seconds the cover of the next song has been waited for.
     waited: f32,
+    /// Where the pointer is, a little behind it as in water, and how much the colors give way.
+    push: [Spring; 2],
+    pushed: Spring,
+    pointer: Vec2,
+    moved: f64,
+    ripple: Vec2,
+    rippled: f32,
+    tilt: [Spring; 2],
 }
 impl Flow {
     fn new(w: &Wash, now: f64) -> Self {
-        Self { song: w.song, before: w.goal, tones: w.goal, spread: 1., open: 0., time: 0., at: now, waited: 0. }
+        Self { song: w.song, before: w.goal, tones: w.goal, spread: 1., open: 0., time: 0., at: now, waited: 0., push: Default::default(), pushed: Spring::new(0.), pointer: Vec2::ZERO, moved: f64::NEG_INFINITY, ripple: Vec2::ZERO, rippled: 1., tilt: Default::default() }
     }
 
     /// Moves on to `now` and tells whether anything is still on its way.
@@ -216,7 +242,45 @@ impl Flow {
         if w.playing && !w.still {
             self.time += passed * (1. + 0.5 * self.open)
         }
-        moving
+        self.touch(w, now, passed) || moving
+    }
+}
+
+impl Flow {
+    /// Seconds a wave runs, and until a resting pointer is forgotten.
+    const RIPPLE: f32 = 1.5;
+    const RESTS: f64 = 1.6;
+
+    fn touch(&mut self, w: &Wash, now: f64, passed: f32) -> bool {
+        if w.still {
+            (self.pushed, self.rippled, self.tilt) = (Spring::new(0.), 1., Default::default());
+            return false;
+        }
+        if let Some(p) = w.reach.pointer {
+            if (p - self.pointer).length() > 0.002 {
+                if self.pushed.value < 0.02 {
+                    // It comes in where the pointer is, not from where it last was.
+                    self.push = [Spring::new(p.x), Spring::new(p.y)]
+                }
+                (self.pointer, self.moved) = (p, now)
+            }
+            if w.reach.pressed {
+                (self.ripple, self.rippled) = (p, 0.)
+            }
+        }
+        let there = w.reach.pointer.is_some() && now - self.moved < Self::RESTS;
+        let mut moving = self.pushed.step(there as u32 as f32, Tuning::new(if there { 0.5 } else { 1.4 }, 1.), passed);
+        for (s, to) in self.push.iter_mut().zip([self.pointer.x, self.pointer.y]) {
+            moving |= s.step(to, Tuning::new(0.55, 1.), passed)
+        }
+        for (s, to) in self.tilt.iter_mut().zip([w.reach.tilt.x, w.reach.tilt.y]) {
+            moving |= s.step(to, Tuning::new(0.7, 1.), passed)
+        }
+        if self.rippled < 1. {
+            self.rippled = (self.rippled + passed / Self::RIPPLE).min(1.);
+            moving = true
+        }
+        moving || there
     }
 }
 
@@ -233,6 +297,12 @@ impl Desk {
             pulse.follow = Follow::default();
         }
         let level = pulse.bass.read(self.player.equalizer());
+        if level.is_some() {
+            let heard = pulse.bass.voice();
+            pulse.loudest = heard.max(pulse.loudest * (-dt / 5.).exp()).max(0.01);
+            let goal = (heard / pulse.loudest).clamp(0., 1.);
+            pulse.voice += (goal - pulse.voice) * (1. - (-dt / if goal > pulse.voice { 0.05 } else { 0.22 }).exp())
+        }
         pulse.follow.step(level, dt.min(0.1))
     }
 
@@ -262,7 +332,7 @@ impl Desk {
         let beat = if heard { self.beat(now) } else { 0. };
         let eco = self.extra.eco;
         let blur = !eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
-        Wash { goal, playing, still, beat, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false }
+        Wash { goal, playing, still, beat, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false, reach: Default::default() }
     }
 
     /// Whether lyrics that fill the page are drawn in this style.
@@ -277,8 +347,23 @@ impl Desk {
             let (solo, at) = self.v.solo;
             // The lyrics are drawn after this and speak of the last frame, unless they are gone.
             wash.solo = solo && !wash.still && !self.extra.no_lyric_solo && (!wash.playing || ui.ctx.time - at < 0.5);
+            if self.extra.lively(self.extra.no_lyric_touch) {
+                let input = &ui.ctx.input;
+                let pointer = input.pointer.filter(|p| input.focused && a.contains(*p));
+                // A finger that only rests or scrolls leaves its wave and nothing more.
+                wash.reach = Reach {
+                    pointer: pointer.map(|p| vec2((p.x - a.left()) / a.width().max(1.), (p.y - a.top()) / a.height().max(1.))),
+                    pressed: input.pressed,
+                    tilt: phone::tilt(),
+                }
+            }
             paint(ui, a, corner, behind, shown, &wash)
         }
+    }
+
+    /// Whether the colors move behind the big player as well when it shows no lyrics.
+    pub fn living_player(&self) -> bool {
+        self.living() && self.extra.lively(self.extra.no_player_live)
     }
 }
 
@@ -294,7 +379,12 @@ pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: 
     // Square corners need none, and it would be looked at for every pixel.
     let mask = if corner > 0. { p.add_mask(a, corner, false, Default::default()) } else { 0 };
     p.with_mask(mask, |p| {
-        let look = Liquid { colors: flow.tones, time: flow.time, beat: wash.beat, open: flow.open, spread: 1., corner: 0 };
+        let look = Liquid {
+            colors: flow.tones, time: flow.time, beat: wash.beat, open: flow.open, spread: 1., corner: 0,
+            push: vec2(flow.push[0].value, flow.push[1].value), pushed: flow.pushed.value,
+            ripple: flow.ripple, rippled: flow.rippled,
+            tilt: vec2(flow.tilt[0].value, flow.tilt[1].value),
+        };
         if flow.spread < 1. {
             p.liquid(a, &Liquid { colors: flow.before, ..look });
         }
@@ -384,7 +474,7 @@ mod tests {
         for (name, goal) in songs {
             let mut host = rust_glass::headless::Headless::new(1343, 818, 1.).unwrap();
             for (step, beat) in [(0, 0.), (12, 0.), (12, 1.)].into_iter().enumerate().map(|(n, (more, beat))| ((n, more), beat)) {
-                let mut app = Demo(Wash { goal, playing: true, still: false, beat, blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false });
+                let mut app = Demo(Wash { goal, playing: true, still: false, beat, blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() });
                 for _ in 0..2 + step.1 * 4 {
                     host.step(&mut app, 0.25, &[])
                 }
@@ -397,7 +487,7 @@ mod tests {
     #[test]
     fn the_next_song_waits_for_its_cover_and_runs_in() {
         let (red, blue) = (from_one(Color::hex(0xa02020)), from_one(Color::hex(0x2040a0)));
-        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false };
+        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() };
         let mut f = Flow::new(&w, 0.);
         let mut now = 0.;
         let mut run = |f: &mut Flow, w: &Wash, seconds: f64| {

@@ -65,19 +65,44 @@ fn waves(uv: vec2f, dark: f32, m: vec4f, pixel: vec2f) -> vec3f {
 
 // Four lights over black that wander about. Their edges bend like a liquid, and between them the
 // black stays.
+// Two values that `both` in `paint.rs` put into one number.
+fn apart(x: f32) -> vec2f {
+    let a = floor(x / 4096.);
+    return vec2f(a, x - a * 4096.) / 4095.;
+}
+
 fn liquid(p: vec2f, s: Shape) -> vec4f {
     let size = max(s.rect.zw - s.rect.xy, vec2f(1.));
     let uv = (p - s.rect.xy) / size;
     let t = s.soft;
-    let beat = s.color2.a;
-    let open = s.uv.w;
+    let beating = apart(s.color2.a);
+    let opening = apart(s.uv.w);
+    let beat = beating.x;
+    let open = opening.x;
+    let red = apart(s.radius.x);
+    let green = apart(s.radius.y);
+    let blue = apart(s.stroke);
+    let spreading = apart(s.power);
+    let tilt = vec2f(red.y, green.y) * 2. - 1.;
+    let places = u32(s.pad);
+    let push = vec2f(f32((places >> 2u) & 1023u), f32(places >> 12u)) / 1023.;
     // Bent twice, the second time finer. Not so far that a light would fold over itself.
     var q = uv * vec2f(clamp(size.x / size.y, 0.6, 2.2), 1.);
     var bend = 0.075 * vec2f(sin(q.y * 4.3 + t * 0.23 + 1.7), cos(q.x * 3.7 - t * 0.19 + 2.9));
     q += bend * 2.;
     bend += 0.035 * vec2f(sin(q.y * 7.9 - t * 0.27 + 0.6), cos(q.x * 7.1 + t * 0.31 + 4.4));
-    let at = uv + bend;
-    let colors = array<vec3f, 4>(s.color.rgb, s.color2.rgb, s.uv.xyz, vec3f(s.radius, s.stroke));
+    var at = uv + bend;
+    // The lights give way to a finger, and a touch sends a ring through them.
+    let shape = vec2f(size.x / size.y, 1.) / max(1., size.x / size.y);
+    let away = (uv - push) * shape;
+    let near = exp(-dot(away, away) / 0.055) * beating.y;
+    at -= away * near * 0.95;
+    let ringed = (uv - vec2f(blue.y, spreading.y)) * shape;
+    let far = length(ringed);
+    let fading = (1. - opening.y) * (1. - opening.y);
+    let ring = exp(-pow((far - opening.y * 1.15) / (0.06 + 0.10 * opening.y), 2.)) * fading;
+    at -= ringed / max(far, 0.02) * ring * 0.075;
+    let colors = array<vec3f, 4>(s.color.rgb, s.color2.rgb, s.uv.xyz, vec3f(red.x, green.x, blue.x));
     // Where each light is, how far it goes, how fast, and how large it is.
     let mid = array<vec2f, 4>(vec2f(0.72, 0.30), vec2f(0.22, 0.78), vec2f(0.60, 0.92), vec2f(0.12, 0.12));
     let way = array<vec2f, 4>(vec2f(0.20, 0.22), vec2f(0.18, 0.18), vec2f(0.28, 0.14), vec2f(0.16, 0.20));
@@ -89,23 +114,25 @@ fn liquid(p: vec2f, s: Shape) -> vec4f {
     var c = s.color.rgb * 0.08;
     for (var i = 3; i >= 0; i--) {
         let phase = f32(i) * 1.9;
-        let o = mid[i] + way[i] * vec2f(sin(t * pace[i].x + phase), cos(t * pace[i].y + phase * 1.3));
+        // The near ones move further when the device is tilted.
+        let o = mid[i] + tilt * (0.10 - 0.022 * f32(i)) + way[i] * vec2f(sin(t * pace[i].x + phase), cos(t * pace[i].y + phase * 1.3));
         let reach = side * 0.5 * large[i] * (1. + 0.1 * sin(t * 0.21 + phase))
             * (1. + 0.20 * open) * (1. + beat * swell[i] * (1. + 0.9 * open));
         let r = clamp(1. - length((at - o) * size / reach), 0., 1.);
         c = mix(c, mix(colors[i], vec3f(1.), beat * 0.07), r * r * (3. - 2. * r) * (0.90 + beat * (0.08 + 0.02 * open)));
     }
+    c *= 1. + 0.16 * near + 0.55 * ring;
     // Words start on the left, so it stays calmer there.
     c *= mix(mix(0.66, 0.88, open), 0.94, uv.x);
     // New colors run in from a corner like ink. The front carries the strongest of them, or black
     // would come first where no light is.
     var cover = 1.;
-    if (s.power < 1.) {
-        let far = abs(at - vec2f(f32(u32(s.pad) & 1u), f32(u32(s.pad) >> 1u)));
-        let front = s.power * 1.75 - length(far) / 1.4142;
+    if (spreading.x < 1.) {
+        let corner = abs(at - vec2f(f32(places & 1u), f32((places >> 1u) & 1u)));
+        let front = spreading.x * 1.75 - length(corner) / 1.4142;
         cover = smoothstep(0., 0.45, front);
         let crest = smoothstep(0.05, 0.35, front) * (1. - smoothstep(0.35, 0.80, front));
-        c = mix(c, s.color.rgb, crest * 0.60 * (1. - s.power * s.power));
+        c = mix(c, s.color.rgb, crest * 0.60 * (1. - spreading.x * spreading.x));
     }
     return vec4f(clamp(c, vec3f(0.), vec3f(1.)), 1.) * cover;
 }

@@ -3,11 +3,11 @@ use super::*;
 use rust_glass::{
     paint::Sung,
     text::TextLayout,
-    widgets::scroll::{scroll_to, set_scroll_offset},
+    widgets::scroll::{scroll_position, scroll_to, set_scroll_offset},
 };
 use mystify_core::readings::{self, LineReading};
 use std::rc::Rc;
-use sung::{alone, attached_supporting_words, focused_row, is_row_active, look_of, looks, next_lyric_transition, next_supporting_transition, rest, rows, Row};
+use sung::{alone, attached_supporting_words, focused_row, is_row_active, look_of, looks, next_lyric_transition, next_supporting_transition, rest, rest_voiced, rows, swept, voiced, Cascade, Row};
 
 /// Computes the repaint delay for synced lyrics so unfocused visible windows stay
 /// in sync with lyric transitions instead of stalling for 1000 ms, while capping
@@ -38,6 +38,9 @@ const RUBY_LEADING: f32 = 1.5;
 
 /// The player tells its position 40 times a second, which light that moves over a letter shows.
 /// This goes on evenly in between.
+/// A line comes into place this long before it is sung.
+const ARRIVES: u64 = 260;
+
 fn clock(ui: &mut Ui, pos: u64, playing: bool) -> u64 {
     let (id, time) = (ui.make_id("clock"), ui.ctx.time);
     let ms = match ui.ctx.try_get::<(f64, f64)>(id) {
@@ -640,7 +643,15 @@ impl Desk {
             if laid.0.is_empty() {
                 return false;
             }
-            let active = if synced { focused_row(&laid.0, l, now) } else { None };
+            let voice = live && self.extra.lively(self.extra.no_lyric_voice) && !self.extra.reduce;
+            let mut active = if synced { focused_row(&laid.0, l, now) } else { None };
+            if let Some(next) = active.filter(|_| voice).and_then(|_| focused_row(&laid.0, l, now + ARRIVES)) {
+                // The next line comes into place just before it is sung, unless the last word still sounds.
+                if active.is_some_and(|n| laid.0[n].words.last().is_none_or(|w| w.until <= now + 40)) {
+                    active = Some(next)
+                }
+            }
+            let loud = self.v.pulse.voice(ui.ctx.time);
             // Ends a little early, so that the page is itself again when the voice comes back.
             let solo = live && active.is_some_and(|n| alone(&laid.0, n, now, song.duration_ms));
             self.v.solo = (solo, ui.ctx.time);
@@ -663,6 +674,18 @@ impl Desk {
             if let Some(ms) = next_supporting_transition(l, now) {
                 wake(ms);
             }
+            if voice {
+                if let Some(r) = laid.0.get(laid.0.partition_point(|r| r.from <= now + ARRIVES)) {
+                    wake(r.from - ARRIVES - now)
+                }
+            }
+            let cascade = id.with("cascade");
+            let mut fall: Cascade = ui.ctx.try_get(cascade).unwrap_or_default();
+            if voice && fall.step(ui.ctx.time, ui.ctx.dt) {
+                wake(0);
+                ui.ctx.request_repaint();
+                ui.ctx.set(cascade, fall.clone())
+            }
             let blur = !self.extra.eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
             let reading_ahead = ui.ctx.time < resume;
             if live && reading_ahead {
@@ -671,7 +694,10 @@ impl Desk {
             let fade = (b.height() * 0.22).min(size * 2.7);
             let solo = solo && !reading_ahead && !self.extra.no_lyric_solo;
             let faint = 1. - 0.55 * ui.ctx.animate_bool(id.with("solo"), solo, Tuning::new(0.9, 1.)).clamp(0., 1.);
-            ScrollArea::new().id("lines").height(b.height()).fade(fade, fade).show(ui, |ui| {
+            // It moves by itself there, and the bar would lie over the buttons of the page.
+            let bars = ui.ctx.theme.scroll_bars;
+            ui.ctx.theme.scroll_bars = bars && !(big && synced);
+            ScrollArea::new().id("lines").height(b.height()).fade(fade, fade).bar_top(if big { 44. } else { 0. }).show(ui, |ui| {
                 ui.spacing = 0.;
                 ui.space(lead);
                 let opacity = ui.opacity;
@@ -680,7 +706,7 @@ impl Desk {
                     let standalone_bg = line.line.is_some_and(|i| l.lines[i].is_background);
                     let on = synced && is_row_active(&laid.0, l, n, active, now);
                     let lit = ui.ctx.animate_bool(id.with(("focus", n)), on, Tuning::new(0.42, 0.86)).clamp(0., 1.);
-                    let r = row(ui, if line.line.is_some() { *full } else { full * lit });
+                    let r = row(ui, if line.line.is_some() { *full } else { full * lit }).translate(vec2(0., if voice { fall.shift(n) } else { 0. }));
                     if !ui.clip.intersects(&r) {
                         continue;
                     }
@@ -754,13 +780,24 @@ impl Desk {
                     // The last letters settle while the next line begins.
                     if synced && mode != LyricMode::Line && (on || lit > 0.01) {
                         let glow = peak.fade(if on { 1. } else { lit });
-                        let mut looks = looks(&line.words, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow);
+                        let sung;
+                        let timed = if voice && lyric.syllables.is_empty() {
+                            sung = swept(&line.words, line.from);
+                            &sung
+                        } else {
+                            &line.words
+                        };
+                        let mut looks = if voice {
+                            voiced(timed, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow, loud)
+                        } else {
+                            looks(timed, words, &main, now, l.is_rtl, mode == LyricMode::Word, glow)
+                        };
                         if !on {
                             for l in &mut looks {
                                 (l.1.lift, l.1.grow) = (l.1.lift * lit, l.1.grow * lit)
                             }
                         }
-                        if live {
+                        if live && !voice {
                             for l in &mut looks {
                                 (l.1.lift, l.1.grow, l.1.reach) = (l.1.lift * 0.8, l.1.grow * 2., l.1.reach * 1.35)
                             }
@@ -780,7 +817,7 @@ impl Desk {
                             ui.painter().text_sung(at + *to, kana, [dim, bright], scale, origin, |byte| look_of(&looks, below(byte)).beside(to.x, RUBY));
                             soften(ui, at + *to, kana, base_bright, scale, origin, soft, reach)
                         }
-                        if let Some(ms) = rest(&line.words, now).filter(|_| on) {
+                        if let Some(ms) = if voice { rest_voiced(timed, now) } else { rest(timed, now) }.filter(|_| on) {
                             wake(ms)
                         }
                     } else {
@@ -806,14 +843,18 @@ impl Desk {
                         let bg_bright = bg_dim.lerp(bg_peak, bg_lit);
                         if synced && mode != LyricMode::Line && !bg_words.is_empty() && (on || lit > 0.01 || bg_sounding) {
                             let bg_glow = bg_peak.fade(if bg_sounding || on { 0.85 } else { lit * 0.7 });
-                            let mut bg_looks = looks(&bg_words, bg_text, &bg_layout, now, l.is_rtl, mode == LyricMode::Word, bg_glow);
+                            let mut bg_looks = if voice {
+                                voiced(&bg_words, bg_text, &bg_layout, now, l.is_rtl, mode == LyricMode::Word, bg_glow, loud * 0.6)
+                            } else {
+                                looks(&bg_words, bg_text, &bg_layout, now, l.is_rtl, mode == LyricMode::Word, bg_glow)
+                            };
                             if !bg_sounding && !on {
                                 for l in &mut bg_looks {
                                     (l.1.lift, l.1.grow) = (l.1.lift * lit, l.1.grow * lit)
                                 }
                             }
                             ui.painter().text_sung(bg_at, &bg_layout, [bg_dim, bg_bright], scale, origin, |byte| look_of(&bg_looks, byte));
-                            if let Some(ms) = rest(&bg_words, now).filter(|_| bg_sounding || on) {
+                            if let Some(ms) = if voice { rest_voiced(&bg_words, now) } else { rest(&bg_words, now) }.filter(|_| bg_sounding || on) {
                                 wake(ms);
                             }
                         } else {
@@ -827,6 +868,7 @@ impl Desk {
                 ui.opacity = opacity;
                 ui.space(tail);
             });
+            ui.ctx.theme.scroll_bars = bars;
             if let Some(ms) = next.filter(|_| synced && playing) {
                 match lyric_repaint_delay(ms, ui.ctx.input.focused, self.extra.eco, ui.ctx.quality) {
                     None => ui.ctx.request_repaint(),
@@ -836,6 +878,13 @@ impl Desk {
             if follow {
                 let y = (lead + (0..n).map(height).sum::<f32>() + (height(n) - b.height()) * 0.5).max(0.);
                 if last.is_none() {
+                    set_scroll_offset(ui, "lines", vec2(0., y));
+                    ui.ctx.request_repaint()
+                } else if voice && (y - scroll_position(ui, "lines").y).abs() < b.height() * 1.1 {
+                    // The page is there at once, and the lines follow from where they were.
+                    let by = y - scroll_position(ui, "lines").y;
+                    fall.go(laid.0.len(), n, by, ui.ctx.time);
+                    ui.ctx.set(cascade, fall);
                     set_scroll_offset(ui, "lines", vec2(0., y));
                     ui.ctx.request_repaint()
                 } else {

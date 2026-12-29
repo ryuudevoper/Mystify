@@ -1331,7 +1331,7 @@ mod tests {
         }}
         i18n::set(i18n::Language::English);
         let orange=living::from_one(Color::hex(0xd8743a));
-        let wash=living::Wash{goal:orange,playing:true,still:false,beat:0.5,blur:true,eco:false,song:0,sure:true,spread:true,turn:2.2,solo:false};
+        let wash=living::Wash{goal:orange,playing:true,still:false,beat:0.5,blur:true,eco:false,song:0,sure:true,spread:true,turn:2.2,reach:Default::default(),solo:false};
         for (w,h,dpi,live) in [(320,388,1.,None),(400,485,1.25,None),(640,776,2.,None),(472,388,1.,None),(944,776,2.,None),
             (320,388,1.,Some(wash)),(944,776,2.,Some(wash))]{
             let mut host=Headless::new(w,h,dpi).unwrap();

@@ -32,6 +32,20 @@ pub fn narrow(ctx: &Context) -> bool {
     ctx.screen.width() < WIDEST
 }
 
+static TILT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// How far the device is tilted from how it is usually held, from -1 to 1.
+pub fn tilt() -> Vec2 {
+    let [x, y] = [0, 1].map(|n: usize| f32::from_bits(TILT[n].load(Ordering::Relaxed)));
+    vec2(x, y)
+}
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_tilt(x: f32, y: f32) {
+    for (to, v) in TILT.iter().zip([x, y]) {
+        to.store(if v.is_finite() { v.clamp(-1., 1.) } else { 0. }.to_bits(), Ordering::Relaxed)
+    }
+}
+
 /// Whether this runs on something held in the hand, where there are no windows, keys or folders.
 pub fn handheld() -> bool {
     cfg!(target_os = "android") || HANDHELD.load(Ordering::Relaxed)
@@ -357,7 +371,7 @@ impl Desk {
             ui.clip = all;
             let dark = css::active().bg_top.unwrap_or(Color::BLACK);
             ui.painter().gradient(all, 0., color.lerp(dark, 0.30), color.lerp(dark, 0.88), vec2(0., 1.));
-            let wash = ui.ctx.animate_bool(Id::new("living-stage"), words && self.living(), Tuning::SMOOTH).clamp(0., 1.);
+            let wash = ui.ctx.animate_bool(Id::new("living-stage"), if words { self.living() } else { self.living_player() && !film }, Tuning::SMOOTH).clamp(0., 1.);
             if wash > 0.002 {
                 ui.painter().fill(all, 0., Color::black(wash));
                 self.living_wash(ui, all, 0., false, wash)

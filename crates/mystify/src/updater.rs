@@ -118,7 +118,7 @@ fn http_client(seconds: u64) -> Result<reqwest::blocking::Client, String> {
 
 fn fetch_latest() -> Result<Option<UpdateRelease>, String> {
     adapted::prune();
-    adapted::latest(&http_client(18)?)
+    adapted::latest(&http_client(18)?, false)
 }
 
 fn update_dir() -> PathBuf {
@@ -930,17 +930,10 @@ impl Updater {
         let p = progress.clone();
         let r = release.clone();
         std::thread::spawn(move || {
-            let result = download_update(&r, &p).or_else(|e| {
-                // Another version may have come out since the list was read, and taken its place.
-                let newest = http_client(18).and_then(|c| adapted::latest(&c)).ok().flatten();
-                match newest.filter(|n| !p.cancel.load(Ordering::Relaxed) && n.named() != r.named()) {
-                    Some(newest) => {
-                        p.bytes.store(0, Ordering::Relaxed);
-                        download_update(&newest, &p)
-                    }
-                    None => Err(e),
-                }
-            });
+            // The list was read when the app started. Go to the last version at once, not to the
+            // one that was the last then, whose files may even be gone.
+            let newest = http_client(18).and_then(|c| adapted::latest(&c, true)).ok().flatten();
+            let result = download_update(newest.as_ref().unwrap_or(&r), &p);
             let _ = tx.send(result);
         });
         self.transfer = Some(Transfer { progress, rx });

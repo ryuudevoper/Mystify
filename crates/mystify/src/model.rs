@@ -1121,6 +1121,12 @@ pub struct Extras {
     /// Those of the next song fade in everywhere at once.
     #[serde(default)]
     pub no_lyric_spread: bool,
+    /// The colors do not give way to the pointer, a finger or a tilted phone.
+    pub no_lyric_touch: bool,
+    /// Nothing moves behind the big player unless it shows lyrics.
+    pub no_player_live: bool,
+    /// Words move as in the official app.
+    pub no_lyric_voice: bool,
     /// Seconds for the colors behind lyrics to turn into those of the next song.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyric_turn: Option<u8>,

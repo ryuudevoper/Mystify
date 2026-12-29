@@ -28,6 +28,7 @@ pub struct ScrollArea {
     inset_top: f32,
     inset_bottom: f32,
     bar_inset: f32,
+    bar_top: f32,
     follow: Option<(f32, bool)>,
     id: &'static str,
 }
@@ -70,6 +71,7 @@ impl ScrollArea {
             inset_top: 0.0,
             inset_bottom: 0.0,
             bar_inset: 0.0,
+            bar_top: 0.0,
             follow: None,
             id: "scroll",
         }
@@ -114,6 +116,11 @@ impl ScrollArea {
     /// For [`Self::both`] it is the width of the content.
     pub fn content_width(mut self, w: f32) -> Self {
         self.content_width = Some(w);
+        self
+    }
+    /// Keeps the vertical bar this far below the top of the area, where something else lies.
+    pub fn bar_top(mut self, top: f32) -> Self {
+        self.bar_top = top.max(0.0);
         self
     }
     /// Distance of the scroll bars from the edges of the area, in points.
@@ -393,7 +400,7 @@ pub(crate) fn autoscroll_velocity(delta: f32) -> f32 {
                 continue;
             }
             let (t0, t1) = if a == 1 {
-                (view.min.y + self.inset_top.max(6.0), view.max.y - self.inset_bottom.max(6.0))
+                (view.min.y + self.inset_top.max(6.0).max(self.bar_top), view.max.y - self.inset_bottom.max(6.0))
             } else {
                 (view.min.x + 6.0, view.max.x - if on[1] && max[1] > 1.0 { 14.0 } else { 6.0 })
             };

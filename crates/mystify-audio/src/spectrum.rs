@@ -96,8 +96,15 @@ impl Spectrum {
 pub struct Bass {
     last: usize,
     low: [f32; 2],
+    mid: [f32; 2],
+    voice: f32,
 }
 impl Bass {
+    /// How strong the tones were in which people sing, at the last [`Self::read`] that heard something.
+    pub fn voice(&self) -> f32 {
+        self.voice
+    }
+
     /// `None` while no new samples have come.
     pub fn read(&mut self, eq: &EqShared) -> Option<f32> {
         const CUTOFF: f32 = 110.;
@@ -110,15 +117,21 @@ impl Bass {
         if count == 0 {
             return None;
         }
-        let part = 1. - (-std::f32::consts::TAU * CUTOFF / eq.sample_rate().max(8000) as f32).exp();
-        let mut power = 0.;
+        let below = |hz: f32| 1. - (-std::f32::consts::TAU * hz / eq.sample_rate().max(8000) as f32).exp();
+        let (part, floor, ceiling) = (below(CUTOFF), below(300.), below(3000.));
+        let (mut power, mut voice) = (0., 0.);
         for i in 0..count {
             let bits = tap.ring[h.wrapping_sub(count).wrapping_add(i) % CAP].load(Ordering::Relaxed);
             let x = (f32::from_bits(bits as u32) + f32::from_bits((bits >> 32) as u32)) * 0.5;
-            self.low[0] += (if x.is_finite() { x } else { 0. } - self.low[0]) * part;
+            let x = if x.is_finite() { x } else { 0. };
+            self.low[0] += (x - self.low[0]) * part;
+            self.mid[0] += (x - self.mid[0]) * ceiling;
+            self.mid[1] += (self.mid[0] - self.mid[1]) * floor;
+            voice += (self.mid[0] - self.mid[1]).powi(2);
             self.low[1] += (self.low[0] - self.low[1]) * part;
             power += self.low[1] * self.low[1];
         }
+        self.voice = (voice / count as f32).sqrt();
         Some((power / count as f32).sqrt())
     }
 }

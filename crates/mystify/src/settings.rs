@@ -840,6 +840,8 @@ impl Desk {
                 switch(ui, tr("More color while nobody sings"), |e| &mut e.no_lyric_solo);
                 switch(ui, tr("Colors spread into the next song"), |e| &mut e.no_lyric_spread);
                 switch(ui, tr("Colors follow the video"), |e| &mut e.no_lyric_film);
+                switch(ui, tr(if phone::handheld() { "Colors react to touch and tilt" } else { "Colors react to the pointer" }), |e| &mut e.no_lyric_touch);
+                switch(ui, tr("Colors behind the big player"), |e| &mut e.no_player_live);
                 switch(ui, tr("Blur lines that aren't sung"), |e| &mut e.no_lyric_blur);
                 switch(ui, tr("Colors in the mini player"), |e| &mut e.no_lyric_mini);
                 this.color_turn(ui);
@@ -851,6 +853,8 @@ impl Desk {
                     this.save()
                 }
             };
+            switch(ui, tr("Words move with the voice"), |e| &mut e.no_lyric_voice);
+            setting_hint(ui, tr("Held notes move more than quick words, and lines arrive just before they are sung."));
             switch(ui, tr("Song next to the lyrics"), |e| &mut e.lyrics_alone);
             switch(ui, tr("Video fills the side panel"), |e| &mut e.no_side_video);
             switch(ui, tr("Translation below each line"), |e| &mut e.no_lyric_translation);

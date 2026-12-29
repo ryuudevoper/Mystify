@@ -8,6 +8,9 @@ pub const TAG: &str = "living-lyrics/1.3.1";
 /// The version of what is added to the official app.
 pub const VERSION: &str = TAG.split_at(14).1;
 
+/// The same list without the copy that [`SOURCE`] hands out for some minutes. It answers only so
+/// often in an hour, so it is asked when it matters.
+const FRESH: &str = "https://api.github.com/repos/ryuudevoper/mystify-letras-vivas/contents/versoes.json";
 const SOURCE: &str = "https://raw.githubusercontent.com/ryuudevoper/mystify-letras-vivas/main";
 
 #[derive(serde::Deserialize)]
@@ -77,20 +80,20 @@ fn notes(e: &Entry, language: &str) -> Vec<String> {
     e.novidades.get(language).or_else(|| e.novidades.get("en")).or_else(|| e.novidades.get("pt")).cloned().unwrap_or_default()
 }
 
-pub fn latest(client: &reqwest::blocking::Client) -> Result<Option<updater::UpdateRelease>, String> {
+pub fn latest(client: &reqwest::blocking::Client, fresh: bool) -> Result<Option<updater::UpdateRelease>, String> {
     // Other systems have no difference to download yet.
     let android = cfg!(target_os = "android");
     if !cfg!(windows) && !android {
         return Ok(None);
     }
-    let failed = |e: reqwest::Error| format!("update check: {e}");
-    let list: List = client
-        .get(format!("{SOURCE}/versoes.json"))
-        .header("Cache-Control", "no-cache")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
-        .map_err(failed)?;
+    let read = |url: &str| -> reqwest::Result<List> {
+        let ask = client.get(url).header("Cache-Control", "no-cache").header("Accept", "application/vnd.github.raw+json, */*");
+        ask.send()?.error_for_status()?.json()
+    };
+    let list = match fresh.then(|| read(FRESH)) {
+        Some(Ok(list)) => list,
+        _ => read(&format!("{SOURCE}/versoes.json")).map_err(|e| format!("update check: {e}"))?,
+    };
     Ok(pick(list, updater::CURRENT_VERSION, VERSION, android).map(|e| {
         let version = &e.versao;
         if android {

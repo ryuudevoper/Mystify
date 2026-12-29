@@ -616,7 +616,7 @@ impl Desk {
             .unwrap_or_else(accent_color);
         region(ctx, "stage", area.translate(vec2(0., 12. * (1. - t))), |ui| {
             ui.opacity = t;
-            let wash = ui.ctx.animate_bool(Id::new("living-stage"), words && self.living(), Tuning::SMOOTH).clamp(0., 1.);
+            let wash = ui.ctx.animate_bool(Id::new("living-stage"), if words { self.living() } else { self.living_player() && !self.video_behind() }, Tuning::SMOOTH).clamp(0., 1.);
             let screen = ui.ctx.screen;
             self.living_wash(ui, screen, 0., true, wash * t);
             let a = ui.available();

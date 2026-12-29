@@ -196,6 +196,162 @@ pub fn looks(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, wh
     }
     out
 }
+/// A word begins to rise this long before it is sung, so that it is up when the voice comes.
+const AHEAD: u64 = 90;
+/// Lines without word timings light up within this.
+const SWEEP: u64 = 1100;
+/// How far sung words stay up until their line is over, in em.
+const UP: f32 = 0.045;
+
+/// How much the singer makes of a word: 0 for one that flies by, 1 for a long note.
+fn weight(w: &Word) -> f32 {
+    let time = (w.until - w.from) as f32;
+    // Long words take longer without being held.
+    let per = time / (w.letters.max(1) as f32).sqrt();
+    smooth((per - 110.) / 620.)
+}
+/// A word is still settling for this long after it was sung.
+fn settles(w: &Word) -> u64 {
+    320 + (420. * weight(w)) as u64
+}
+/// The words of a line whose words nobody has timed. The light runs over all of it as it begins,
+/// as anything finer would only be a guess that is seen to be wrong.
+pub fn swept(words: &[Word], from: u64) -> Vec<Word> {
+    let end = words.last().map_or(from, |w| w.until);
+    let whole = (end - from.min(end)).max(1);
+    let part = ((whole / 2).min(SWEEP)) as f64 / whole as f64;
+    let at = |t: u64| from + (t.saturating_sub(from) as f64 * part) as u64;
+    words.iter().map(|w| Word { from: at(w.from), until: at(w.until).max(at(w.from) + 1), cues: w.cues.iter().map(|c| (c.0, at(c.1))).collect(), ..w.clone() }).collect()
+}
+/// [`rest`] for [`voiced`].
+pub fn rest_voiced(words: &[Word], now: u64) -> Option<u64> {
+    if words.iter().any(|w| w.from.saturating_sub(AHEAD) <= now && now < w.until + settles(w)) {
+        return Some(0);
+    }
+    words.iter().find(|w| w.from > now).map(|w| w.from - AHEAD - now)
+}
+/// Like [`looks`], but every word moves as it is sung. It rises just before the voice, swells with
+/// the length of the note and with `loud`, how strong the voice is, and stays up until the line is
+/// over. In long notes the letters follow one another.
+#[allow(clippy::too_many_arguments)]
+pub fn voiced(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, whole: bool, glow: Color, loud: f32) -> Vec<(usize, Sung)> {
+    let mut out = Vec::with_capacity(words.len() + 8);
+    let em = l.font_size;
+    let force = 0.70 + 0.60 * loud.clamp(0., 1.);
+    let now = now as f32;
+    for w in words {
+        let (from, until) = (w.from as f32, w.until as f32);
+        if now < from - AHEAD as f32 {
+            out.push((w.start, Sung::default()));
+            continue;
+        }
+        let time = until - from;
+        let heavy = weight(w);
+        if now >= until + settles(w) as f32 {
+            out.push((w.start, Sung { lit: Lit::Part(1.), lift: UP, ..Default::default() }));
+            continue;
+        }
+        let Some((left, right)) = l.span(w.start, w.end) else { continue };
+        let width = (right - left).max(1.);
+        let place = |at: usize| {
+            let part = if at <= w.start { None } else { l.span(w.start, at) };
+            part.map_or(0., |(a, b)| (b - a) / width)
+        };
+        // Wide enough to flow through the letters instead of cutting them.
+        let soft = (width * 0.24).clamp(em * 0.20, em * 0.70);
+        let lit = if now < from {
+            Lit::Part(0.)
+        } else if now >= until {
+            Lit::Part(1.)
+        } else if whole {
+            Lit::Part(smooth((now - from) / RISE as f32))
+        } else {
+            let on = progress(w, now as u64, place) * (width + 2. * soft) - soft;
+            if rtl { Lit::Edge { at: right - on, soft: -soft } } else { Lit::Edge { at: left + on, soft } }
+        };
+        // Up fast, down slowly, and both without a corner.
+        let swell = |at: f32, up: f32, end: f32, down: f32| smooth((now - at + AHEAD as f32) / up) * (1. - smooth((now - end) / down));
+        let down = settles(w) as f32;
+        let stay = |at: f32| UP * smooth((now - at + AHEAD as f32) / (200. + time.min(500.) * 0.4));
+        if heavy < 0.35 || w.letters < 3 || whole {
+            // Words that fly by would only tremble.
+            let calm = (time / 240.).min(1.);
+            let up = swell(from, 170., until - 60., down) * calm * (0.45 + 0.55 * heavy);
+            out.push((w.start, Sung {
+                lit,
+                lift: stay(from) + 0.030 * up * force,
+                grow: (0.016 + 0.045 * heavy) * up * force,
+                center: (left + right) * 0.5,
+                glow: glow.fade((0.42 * up * force).min(1.)),
+                reach: 0.28 + 0.10 * heavy,
+            }));
+            continue;
+        }
+        for (at, c) in text[w.start..w.end].char_indices() {
+            let at = w.start + at;
+            let Some((a, b)) = l.span(at, at + c.len_utf8()) else { continue };
+            let center = (a + b) * 0.5;
+            let x = if rtl { right - center } else { center - left } / width;
+            let t = moment(w, x, place);
+            // Each letter comes up with the light and holds on while the note does.
+            let up = swell(t - 60., 260., t.max(until - time * 0.35), down);
+            out.push((at, Sung {
+                lit,
+                lift: stay(t) + 0.060 * up * heavy * force,
+                grow: 0.070 * up * heavy * force,
+                center,
+                glow: glow.fade((0.85 * up * heavy * force).min(1.)),
+                reach: 0.40,
+            }))
+        }
+    }
+    out
+}
+
+/// How the lines go on to the next one: the sung line leads, and those behind it follow a little
+/// later, the further away the later. Each keeps its own spring, so nothing ever jumps.
+#[derive(Clone, Default)]
+pub struct Cascade {
+    shifts: Vec<Spring>,
+    focus: usize,
+    at: f64,
+    down: bool,
+}
+impl Cascade {
+    /// Seconds between one line and the next.
+    const STEP: f64 = 0.040;
+    const MOST: usize = 7;
+
+    /// The page has moved by `by` points and now shows line `focus`. The lines stay where they were seen.
+    pub fn go(&mut self, lines: usize, focus: usize, by: f32, now: f64) {
+        self.shifts.resize(lines, Spring::new(0.));
+        for s in &mut self.shifts {
+            s.value += by
+        }
+        (self.focus, self.at, self.down) = (focus, now, by < 0.)
+    }
+    /// Lets them follow, and tells whether any still does.
+    pub fn step(&mut self, now: f64, dt: f32) -> bool {
+        let (focus, since, down) = (self.focus, now - self.at, self.down);
+        let mut moving = false;
+        for (n, s) in self.shifts.iter_mut().enumerate() {
+            if s.value == 0. && s.velocity == 0. {
+                continue;
+            }
+            // Those in the way go first.
+            let behind = if down { focus.saturating_sub(n) } else { n.saturating_sub(focus) };
+            moving = true;
+            if since >= behind.min(Self::MOST) as f64 * Self::STEP && !s.step_within(0., Tuning::new(0.60, 0.94), dt, 0.05) {
+                *s = Spring::new(0.)
+            }
+        }
+        moving
+    }
+    pub fn shift(&self, n: usize) -> f32 {
+        self.shifts.get(n).map_or(0., |s| s.value)
+    }
+}
+
 /// The entry of [`looks`] a byte belongs to.
 pub fn look_of(looks: &[(usize, Sung)], byte: usize) -> Sung {
     looks[..looks.partition_point(|l| l.0 <= byte)].last().or(looks.first()).map_or(Sung::default(), |l| l.1)
@@ -405,6 +561,59 @@ mod tests {
     }
     fn times(w: &[Word]) -> Vec<(usize, usize, u64, u64)> {
         w.iter().map(|w| (w.start, w.end, w.from, w.until)).collect()
+    }
+
+    #[test]
+    fn words_move_as_they_are_sung() {
+        let mut ctx = Context::new();
+        let l = ctx.text.layout("go hooold", &TextStyle::new(40.));
+        // A word that flies by, then a long note.
+        let line = line("go hooold", 1000, vec![cue(0, 1000, Some(1160)), cue(3, 1200, Some(3200))]);
+        let words = words(&line, 3000);
+        let look = |now: u64, byte: usize| look_of(&voiced(&words, "go hooold", &l, now, false, false, WHITE, 0.5), byte);
+        assert_eq!(look(800, 0), Sung::default());
+        // It is on its way up when the voice comes.
+        assert!(look(1000, 0).lift > 0. && matches!(look(1000, 0).lit, Lit::Edge { .. }));
+        let most = |byte: usize| (900..4400).step_by(10).map(|t| look(t, byte).grow).fold(0f32, f32::max);
+        assert!(most(4) > most(0) * 3., "{} {}", most(4), most(0));
+        // Sung words stay up, and nothing jumps on the way.
+        assert!(look(2000, 0).lift == UP && look(6000, 5).lift == UP);
+        for byte in [0, 3, 6, 8] {
+            for t in 850..4400 {
+                let (a, b) = (look(t, byte), look(t + 1, byte));
+                assert!((a.lift - b.lift).abs() < 0.004 && (a.grow - b.grow).abs() < 0.004, "{t} {byte} {a:?} {b:?}");
+            }
+        }
+        assert_eq!(rest_voiced(&words, 1500), Some(0));
+        assert_eq!(rest_voiced(&words, 6000), None);
+    }
+
+    #[test]
+    fn a_line_that_nobody_timed_lights_up_as_it_begins() {
+        let line = line("one two three four", 2000, vec![]);
+        let words = swept(&words(&line, 6000), 2000);
+        assert!(words[0].from == 2000 && words.last().unwrap().until <= 2000 + SWEEP + 1);
+        assert!(words.windows(2).all(|w| w[0].until <= w[1].from + 1));
+    }
+
+    #[test]
+    fn lines_follow_one_after_the_other() {
+        let mut c = Cascade::default();
+        c.go(12, 3, 80., 10.);
+        let mut now = 10.;
+        let mut before = 80.;
+        assert_eq!(c.shift(3), 80.);
+        let mut frames = 0;
+        while c.step(now, 1. / 120.) {
+            now += 1. / 120.;
+            frames += 1;
+            // The one that is sung is ahead of those below it, which never run into it.
+            assert!(c.shift(3) <= c.shift(4) + 0.6 && c.shift(4) <= c.shift(9) + 0.6, "{} {} {}", c.shift(3), c.shift(4), c.shift(9));
+            assert!((c.shift(3) - before).abs() < 8.);
+            before = c.shift(3);
+        }
+        assert!((40..220).contains(&frames), "{frames}");
+        assert!((0..12).all(|n| c.shift(n) == 0.));
     }
 
     #[test]

@@ -290,6 +290,21 @@ pub struct Liquid {
     pub spread: f32,
     /// 0 to 3: top left, top right, bottom left, bottom right.
     pub corner: u32,
+    /// A finger or pointer they give way to, from 0 to 1 over `rect`.
+    pub push: Vec2,
+    /// How much they give way to `push`, from 0 to 1.
+    pub pushed: f32,
+    /// Where a wave began, from 0 to 1 over `rect`.
+    pub ripple: Vec2,
+    /// How far the wave from `ripple` has run, from 0 to 1. At 1 there is none.
+    pub rippled: f32,
+    /// How far the device is tilted, from -1 to 1.
+    pub tilt: Vec2,
+}
+/// Two values from 0 to 1 in one number, in steps of 1/4095.
+fn both(a: f32, b: f32) -> f32 {
+    let step = |x: f32| (x.clamp(0., 1.) * 4095.).round();
+    step(a) * 4096. + step(b)
 }
 
 /// Draws shapes, text, images and glass into one layer. Get one from
@@ -530,13 +545,14 @@ impl Painter<'_> {
         let [a, b, c, d] = look.colors;
         let mut s = self.base(rect, a.alpha(1.));
         s.kind = LIQUID;
-        s.color2 = [b.r, b.g, b.b, look.beat];
-        s.uv = [c.r, c.g, c.b, look.open];
-        s.radius = [d.r, d.g];
-        s.stroke = d.b;
+        s.color2 = [b.r, b.g, b.b, both(look.beat, look.pushed)];
+        s.uv = [c.r, c.g, c.b, both(look.open, look.rippled)];
+        s.radius = [both(d.r, look.tilt.x * 0.5 + 0.5), both(d.g, look.tilt.y * 0.5 + 0.5)];
+        s.stroke = both(d.b, look.ripple.x);
         s.soft = look.time;
-        s.power = look.spread;
-        s.pad = look.corner as f32;
+        s.power = both(look.spread, look.ripple.y);
+        let place = |x: f32| (x.clamp(0., 1.) * 1023.).round();
+        s.pad = look.corner as f32 + 4. * place(look.push.x) + 4096. * place(look.push.y);
         self.push(s, LIQUID_IMAGE);
     }
 
