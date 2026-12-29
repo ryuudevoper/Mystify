@@ -29,7 +29,8 @@
 What this fork adds. All of it is optional: **Settings > Audio > Living lyrics** has one switch that brings back the official lyrics, and one for each part.
 
 - **Moving colors** from the cover or the video, with the dark of the app between them. They pulse with the bass, take more room while nobody sings and spread into the next song.
-- **Focus on the sung line:** the others are blurred until you scroll.
+- **Depth:** the sung line is in front, and the others are smaller, fainter and blurred until you scroll. Words come forward with the voice, and the next line glides in just before it is sung.
+- **Colors that react** to the pointer, to touch and to how a phone is tilted, also behind the big player.
 - **Translation below each line**, in the language of the app, where the Musixmatch community wrote one. The title, artist, length and Spotify ID of the song are sent there. This access is unofficial and may stop working.
 - **The song next to the lyrics**, with its video behind the panel.
 - **The same colors in the mini player.**
@@ -37,7 +38,7 @@ What this fork adds. All of it is optional: **Settings > Audio > Living lyrics**
 ## Updates and Android
 
 - **Updates:** an icon tells when there is a version of Mystify that living lyrics were adapted to, or a new version of living lyrics. It explains what is new and asks before it installs anything. The app reads the [list of versions](https://github.com/ryuudevoper/mystify-letras-vivas/blob/main/versoes.json) for this. It can be turned off under **Settings > System > Updates**.
-- **Android:** the same app with a layout of its own for telephones, controls in the notifications and music that goes on in the background. See [docs/android.md](docs/android.md) to build it.
+- **Android:** the same app with a layout of its own for telephones, controls in the notifications and music that goes on in the background, a widget for the home screen and lyrics on the whole screen when the phone lies on its side. See [docs/android.md](docs/android.md) to build it.
 - **Devices:** a song chosen while another device plays starts on that one, moving playback is asked for again until the device takes it up, and media keys and notifications control what plays.
 - **Portuguese:** the texts that were still in English are translated.
 
