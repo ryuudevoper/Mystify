@@ -563,6 +563,9 @@ impl Graphics {
 }
 
 impl Extras {
+    pub fn lyric_turn(&self) -> u8 {
+        self.lyric_turn.unwrap_or(living::TURN).clamp(1, living::LONGEST_TURN)
+    }
     pub fn lighter_animations(&self) -> bool {
         self.eco || self.graphics == Graphics::Medium
     }
@@ -1118,6 +1121,9 @@ pub struct Extras {
     /// Those of the next song fade in everywhere at once.
     #[serde(default)]
     pub no_lyric_spread: bool,
+    /// Seconds for the colors behind lyrics to turn into those of the next song.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyric_turn: Option<u8>,
     /// Lines that aren't sung stay sharp.
     #[serde(default)]
     pub no_lyric_blur: bool,

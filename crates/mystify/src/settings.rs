@@ -842,7 +842,15 @@ impl Desk {
                 switch(ui, tr("Colors follow the video"), |e| &mut e.no_lyric_film);
                 switch(ui, tr("Blur lines that aren't sung"), |e| &mut e.no_lyric_blur);
                 switch(ui, tr("Colors in the mini player"), |e| &mut e.no_lyric_mini);
+                this.color_turn(ui);
             }
+            let mut switch = |ui: &mut Ui, label: &str, pick: Pick| {
+                let off = *pick(&mut this.extra);
+                if this.setting_switch(ui, label, !off) {
+                    *pick(&mut this.extra) = !off;
+                    this.save()
+                }
+            };
             switch(ui, tr("Song next to the lyrics"), |e| &mut e.lyrics_alone);
             switch(ui, tr("Video fills the side panel"), |e| &mut e.no_side_video);
             switch(ui, tr("Translation below each line"), |e| &mut e.no_lyric_translation);
@@ -1201,6 +1209,24 @@ impl Desk {
                 }
             },
         );
+    }
+
+    /// How long the colors behind lyrics take to turn into those of the next song.
+    fn color_turn(&mut self, ui: &mut Ui) {
+        let label = tr("Color change between songs");
+        let b = self.setting(ui, label);
+        let mut secs = self.extra.lyric_turn() as f32;
+        let track = sub(b, 0., 1., b.width() - 48., 32.);
+        let r = ui.in_rect("color-turn", track, |ui| {
+            ui.add(Slider::new(&mut secs, 1.0..=living::LONGEST_TURN as f32).step(1.).width(track.width()).scale(0.72).tint(accent_color()))
+        });
+        ui.ctx.access_label(r.id, label);
+        right(ui, sub(b, b.width() - 46., 0., 46., 34.), &tf("{n} s", &[("n", &format!("{secs:.0}"))]), 14., Weight::Semibold, WHITE);
+        if r.changed() {
+            self.extra.lyric_turn = Some(secs.round() as u8);
+            self.save()
+        }
+        setting_hint(ui, tr("Longer is calmer. It counts for the next song that starts."));
     }
 
     fn crossfade_length(&mut self, ui: &mut Ui) {

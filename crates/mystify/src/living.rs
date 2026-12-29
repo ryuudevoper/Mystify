@@ -8,10 +8,9 @@ pub type Tones = [Color; 4];
 const HUES: usize = 12;
 /// A cover is judged by about this many of its pixels.
 const SAMPLES: usize = 4096;
-/// Seconds for the colors of one song to turn into those of the next.
-const TURN: f32 = 1.4;
-/// Seconds until the colors of the next song have reached the far corner.
-const SPREAD: f32 = 2.2;
+/// Seconds until the colors of the next song are everywhere, if the listener has not chosen.
+pub const TURN: u8 = 5;
+pub const LONGEST_TURN: u8 = 10;
 /// Lines blur by one of these, in em, so that the atlas holds few versions of a letter.
 const SOFT: [f32; 3] = [0.07, 0.11, 0.15];
 
@@ -159,6 +158,8 @@ pub struct Wash {
     pub sure: bool,
     /// Whether the next song runs in from a corner.
     pub spread: bool,
+    /// Seconds until the colors of the next song are everywhere.
+    pub turn: f32,
     /// Whether nobody sings.
     pub solo: bool,
 }
@@ -199,13 +200,13 @@ impl Flow {
             }
             (self.song, self.waited) = (w.song, 0.);
             for (c, to) in self.tones.iter_mut().zip(w.goal) {
-                *c = c.lerp(to, near(TURN));
+                *c = c.lerp(to, near(w.turn));
                 let off = (c.r - to.r).abs().max((c.g - to.g).abs()).max((c.b - to.b).abs());
                 if off < 0.004 { *c = to } else { moving = true }
             }
         }
         if self.spread < 1. {
-            self.spread = if w.still { 1. } else { (self.spread + passed / SPREAD).min(1.) };
+            self.spread = if w.still { 1. } else { (self.spread + passed / w.turn).min(1.) };
             moving = true
         }
         let open = if w.solo { 1. } else { 0. };
@@ -261,7 +262,7 @@ impl Desk {
         let beat = if heard { self.beat(now) } else { 0. };
         let eco = self.extra.eco;
         let blur = !eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
-        Wash { goal, playing, still, beat, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, solo: false }
+        Wash { goal, playing, still, beat, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false }
     }
 
     /// Whether lyrics that fill the page are drawn in this style.
@@ -383,7 +384,7 @@ mod tests {
         for (name, goal) in songs {
             let mut host = rust_glass::headless::Headless::new(1343, 818, 1.).unwrap();
             for (step, beat) in [(0, 0.), (12, 0.), (12, 1.)].into_iter().enumerate().map(|(n, (more, beat))| ((n, more), beat)) {
-                let mut app = Demo(Wash { goal, playing: true, still: false, beat, blur: true, eco: false, song: 0, sure: true, spread: true, solo: false });
+                let mut app = Demo(Wash { goal, playing: true, still: false, beat, blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false });
                 for _ in 0..2 + step.1 * 4 {
                     host.step(&mut app, 0.25, &[])
                 }
@@ -396,7 +397,7 @@ mod tests {
     #[test]
     fn the_next_song_waits_for_its_cover_and_runs_in() {
         let (red, blue) = (from_one(Color::hex(0xa02020)), from_one(Color::hex(0x2040a0)));
-        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., blur: true, eco: false, song: 1, sure: true, spread: true, solo: false };
+        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false };
         let mut f = Flow::new(&w, 0.);
         let mut now = 0.;
         let mut run = |f: &mut Flow, w: &Wash, seconds: f64| {
