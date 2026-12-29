@@ -28,6 +28,41 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 use wire::*;
 
+/// The time at Spotify, and when it was that here. Clocks of two devices can differ by many
+/// seconds, and the position of a song is told with the time it was measured at.
+static SERVER_TIME: std::sync::Mutex<Option<(i64, Instant)>> = std::sync::Mutex::new(None);
+
+fn note_server_time(ms: i64) {
+    if ms <= 0 {
+        return;
+    }
+    let mut known = SERVER_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // It is on its way for a while, so the latest time is the closest one.
+    if known.is_none_or(|(then, at)| ms > then + at.elapsed().as_millis() as i64) {
+        *known = Some((ms, Instant::now()))
+    }
+}
+
+/// The `Date` of an answer in milliseconds, such as `Tue, 29 Dec 2026 10:41:47 GMT`.
+fn http_date(text: &str) -> Option<i64> {
+    let mut rest = text.split_once(", ")?.1.split(' ');
+    let day = rest.next()?.parse::<i64>().ok()?;
+    let month = "JanFebMarAprMayJunJulAugSepOctNovDec".find(rest.next()?)? as i64 / 3 + 1;
+    let year = rest.next()?.parse::<i64>().ok()?;
+    let mut clock = rest.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    // Days since 1970, with years that begin in March.
+    let (y, m0) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m0 + 2) / 5 + day - 1 - 719_468;
+    Some((days * 86400 + h * 3600 + m * 60 + s) * 1000)
+}
+
+/// Milliseconds since 1970 as Spotify counts them, or by the clock of this device until that is known.
+pub fn server_ms() -> u64 {
+    let known = *SERVER_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    known.map_or_else(now_ms, |(then, at)| then as u64 + at.elapsed().as_millis() as u64)
+}
+
 const BASE: &str = "https://spclient.wg.spotify.com/connect-state/v1";
 type Socket = WebSocketStream<reqwest::Upgraded>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -588,6 +623,9 @@ impl Client {
                     "Connect unavailable"
                 }
             })?;
+        if let Some(ms) = resp.headers().get("date").and_then(|d| http_date(d.to_str().ok()?)) {
+            note_server_time(ms)
+        }
         if !resp.status().is_success() {
             diagnostic(kind, resp.status().as_u16() as u64);
         }
@@ -752,7 +790,7 @@ fn initial(id: &str, volume: f32) -> PutStateRequest {
     PutStateRequest {
         member_type: MemberType::CONNECT_STATE.into(),
         put_state_reason: PutStateReason::NEW_CONNECTION.into(),
-        client_side_timestamp: now_ms(),
+        client_side_timestamp: server_ms(),
         message_id: 1,
         device: MessageField::some(Device {
             device_info: MessageField::some(device(id, volume)),
@@ -814,6 +852,7 @@ fn publish_cluster(
     local_id: &str,
     status: Option<&str>,
 ) -> bool {
+    note_server_time(cluster.server_timestamp_ms);
     let view = cluster_view(cluster, local_id);
     let remote = view.active_is_remote(local_id);
     tx.send_modify(|s| {
@@ -830,7 +869,7 @@ fn publish_cluster(
 
 fn optimistic_command(tx: &watch::Sender<ConnectState>, target: &str, cmd: &Value) {
     let endpoint = cmd["endpoint"].as_str().unwrap_or_default();
-    let now = now_ms();
+    let now = server_ms();
     tx.send_modify(|s| {
         let Some(cluster) = s.cluster.as_mut() else {
             return;
@@ -1561,6 +1600,14 @@ mod tests {
     use mystify_core::proxy::{ProxyMode, ProxySettings};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn the_time_of_spotify_is_read() {
+        assert_eq!(http_date("Tue, 29 Dec 2026 10:41:47 GMT"), Some(1_798_540_907_000));
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(http_date("Thu, 29 Feb 2024 23:59:59 GMT"), Some(1_709_251_199_000));
+        assert_eq!(http_date("yesterday"), None);
+    }
 
     #[test]
     fn dealer_gzip_and_invalid_request() {

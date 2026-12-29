@@ -1288,7 +1288,7 @@ impl Desk {
             state.cluster.as_ref().filter(|c| c.active_is_remote(&self.extra.connect_id))
                 .map(|c| c.active_device_id.as_str())
         } else { None };
-        if let Some((key, ms)) = self.v.remote_ab.tick(&state, device, now_ms(), Instant::now()) {
+        if let Some((key, ms)) = self.v.remote_ab.tick(&state, device, connect::server_ms(), Instant::now()) {
             let receipt = self.connect.seek_ab(key, ms);
             self.v.remote_ab.requested(receipt, Instant::now(), ms);
         }
@@ -1338,7 +1338,7 @@ impl Desk {
         let id = self.active_remote_id(local);
         self.v.connect_remote = id.unwrap_or_default();
         match &self.v.connect.cluster {
-            Some(cluster) if !self.v.connect_remote.is_empty() => Arc::new(self.build_remote_state(cluster, local, now_ms())),
+            Some(cluster) if !self.v.connect_remote.is_empty() => Arc::new(self.build_remote_state(cluster, local, connect::server_ms())),
             _ => local.clone(),
         }
     }
@@ -2071,13 +2071,13 @@ impl Desk {
         let ab_device = if self.v.connect_pending.is_none() && !self.v.connect_remote.is_empty() {
             Some(self.v.connect_remote.as_str())
         } else { None };
-        if let Some((key, ms)) = self.v.remote_ab.tick(&self.v.connect, ab_device, now_ms(), Instant::now()) {
+        if let Some((key, ms)) = self.v.remote_ab.tick(&self.v.connect, ab_device, connect::server_ms(), Instant::now()) {
             let receipt = self.connect.seek_ab(key, ms);
             self.v.remote_ab.requested(receipt, Instant::now(), ms);
         }
         let display = match self.v.connect.cluster.as_ref() {
             Some(cluster) if !self.v.connect_remote.is_empty() => {
-                Arc::new(self.build_remote_state(cluster, local.as_ref(), now_ms()))
+                Arc::new(self.build_remote_state(cluster, local.as_ref(), connect::server_ms()))
             }
             _ => local,
         };

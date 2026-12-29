@@ -389,7 +389,7 @@ pub(super) async fn apply(
     match endpoint {
         "transfer" | "play" => {
             let sel = if endpoint == "transfer" {
-                match Selection::transfer(c, now_ms()) {
+                match Selection::transfer(c, server_ms()) {
                     Some(sel) => sel,
                     None if state::controllable(&s) => {
                         if text(&c["options"]["restore_paused"]).eq_ignore_ascii_case("resume") {
