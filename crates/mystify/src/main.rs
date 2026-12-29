@@ -845,6 +845,8 @@ impl App for Mystify {
             d.history_log.close();
             d.connect.close()
         }
+        crash::record("shutdown", "app closed cleanly");
+        crash::flush_session_log();
     }
 
     fn setup(&mut self, ctx: &mut Context) {

@@ -61,7 +61,7 @@ Everything you expect from a daily music player lives in one native window: your
 1. Download **`Mystify-*-Setup.exe`** (Windows installer) or **`Mystify-*-Portable.exe`** (standalone, no install required) from [GitHub Releases](https://github.com/Angelydapeely56/Mystify/releases/latest).
 2. *(Optional)* Windows builds are currently unsigned. You can verify your download against **`SHA256SUMS.txt`** on the release page:
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mystify-0.9.6-Setup.exe'
+   Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mystify-0.9.7-Setup.exe'
    ```
 3. Launch Mystify, sign in with your Spotify account, and pick **This computer** in **Devices** to play audio natively. *(Features like Lossless/FLAC audio require a compatible Spotify Premium plan.)*
 
@@ -141,12 +141,11 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 
 ---
 
-## What's New in 0.9.6
+## What's New in 0.9.7
 
-- **Lower GPU usage & 35% smaller binary:** Hardware trilinear blur on Medium/Auto quality, zero-`pow` corner fast paths, unfocused desktop-dim storm fix, 30 fps desktop capture, copy-on-write PlayPlay memory, and release build optimizations cutting `Mystify.exe` from ~51.6 MB down to ~33.3 MB.
-- **Real-time Pitch & Musical Key Shifter:** New **Pitch & Key Shifter** section under **Settings → Audio** with a 12-key piano UI, Camelot/Musical Key readout (`5A / C Min`, `8B / C Maj`), `-12` to `+12` semitone controls, and All tracks / Current song scope.
-- **DLNA / Sonos MP3 streaming & Samsung TV fixes:** On-the-fly 192 kbps MP3 streaming (passthrough for compatible local MP3s), reliable Samsung D-series track switching, and multi-interface LAN discovery.
-- **Local files & Spotify Connect fixes:** Fixed Windows SMTC / Fluent Flyouts local cover art, remote local track metadata, Liked Songs heart toggle, fast cached Liked Songs Connect selection, and **Go to track radio** playing the selected track first.
+- **Major Desktop Glass & Liquid Glass GPU cuts:** DXGI dirty-rect and move-rect filtering skips Windows desktop captures whenever updates happen outside Mystify's window, removes expensive dispersion/light-spill from the full-window desktop glass sheet, and cuts **Maximum** glass shader fetches by 8x–12x in blurred interiors and rainbow rims.
+- **Overhauled crash reports & live debug logs:** Added a Windows native fatal exception handler (`SetUnhandledExceptionFilter`), `wgpu` GPU error/device-lost capture, global `log` capture, continuous rotating `logs/session.log` files, automatic cleanup of old corrupted crash logs, and a **Performance Profile** section with rolling rendered FPS, redraw drivers, desktop capture counts, and settings/audio/window transition history.
+- **Track Radio seed retention:** Preserves an owned snapshot of the selected track when starting **Go to track radio** from Home cards or queues so the chosen track plays first even if metadata fetching fails.
 
 Read [RELEASE_NOTES.md](RELEASE_NOTES.md) for the full version history.
 

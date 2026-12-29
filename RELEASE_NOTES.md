@@ -1,33 +1,25 @@
-# Mystify 0.9.6
+# Mystify 0.9.7
 
 ## What's new
 
-- **Lower GPU usage and smoother performance:**
-  - Switched **Maximum** graphics quality to automatic quality scaling so frames stay full quality under budget and step down only when large frames take longer.
-  - Defaulted **Graphics Off** to a 60 fps cap instead of uncapped refresh rates on high-Hz displays, and throttled focused **Desktop behind the glass** capture to 30 fps.
-  - Switched **Medium** (and automatic step-down) glass blur to hardware trilinear filtering (4x-8x fewer texture fetches), added zero-`pow` fast paths for sharp rectangles and circular corners, and stopped unfocused desktop brightness springs from triggering 60 fps full-window redraws.
-- **35% smaller Windows download and lower RAM usage:**
-  - Optimized the release build profile (`opt-level = "s"`, full LTO, single codegen unit, symbol stripping) while keeping audio DSP, codecs, crypto, image, and GPU crates at maximum speed — cutting `Mystify.exe` from ~51.6 MB down to ~33.3 MB with no features removed.
-  - Added copy-on-write PlayPlay memory sharing and cached import tables (cutting per-track PlayPlay RAM from ~44 MiB to a few hundred KiB) plus zero-allocation cover mipmap generation.
-- **Real-time Pitch & Musical Key Shifter (Piano UI):**
-  - Added a **Pitch & Key Shifter** section under **Settings → Audio** with a stereo-linked real-time pitch shifter (`-12` to `+12` semitones, bit-transparent zero-CPU bypass at `0 st`).
-  - Includes an interactive 12-key piano keyboard with **Camelot + Musical Key** labels (`8B / C Maj`, `5A / C Min`, Major/Minor toggle), `-1` / `+1` step buttons, slider, Reset, and an **All tracks / Current song** scope toggle.
-- **DLNA / Sonos MP3 streaming & Samsung TV fixes:**
-  - Converts local audio, cached Spotify tracks, and in-progress downloads on the fly to 192 kbps MP3 for DLNA/UPnP and Sonos receivers (passing compatible local MP3 files through unchanged).
-  - Fixes Samsung D-series TV track handoffs, automatic queue advance, multi-interface LAN discovery, and device availability when Spotify Connect is off or offline.
-- **Local files in Windows media controls, Spotify Connect & Liked Songs:**
-  - Fixed local file cover art in Windows SMTC / Fluent Flyouts, resolved remote `spotify:local:` metadata instead of showing `"Loading track…"`, fixed the Liked Songs heart toggle for local tracks, allowed Connect transfer of local files into Mystify, and added a clear notice when attempting to transfer a local file to another device.
-- **Spotify Connect Liked Songs, Track Radio & Unfocused Lyrics fixes:**
-  - Fixed Spotify Connect Liked Songs track selection (decoding `playlist/v2` `itemId` UIDs), added cache-first lookup for instant mobile taps in large Liked Songs libraries, and improved cold-start transfer.
-  - Fixed **Go to track radio** so the selected song plays first before advancing into recommended radio tracks.
-  - Fixed synced lyrics desyncing and stuttering at 1 fps whenever another window had focus (and added next-line wakeups for Mini Player lyrics while unfocused).
+- **Major Desktop Glass & Liquid Glass GPU reductions:**
+  - Added DXGI dirty-rect and move-rect filtering to Windows **Desktop behind the glass** capture so animations outside Mystify's window (other apps, taskbar updates, browsers) no longer trigger D3D11 copies, mip generation, staging readbacks, or full-window redraws; cached mipmap validity so window moves don't regenerate unchanged mips.
+  - Removed expensive chromatic dispersion and light spill from the full-window desktop background glass sheet while keeping frosted blur, refraction, and dim intact, and tuned stationary desktop capture cadence to 20 fps focused / 1 fps unfocused (dragging stays 60 fps).
+  - Optimized the **Maximum** Liquid Glass shader: eliminated dead `lod < 1` bicubic fetches, switched blurred half-resolution glass interiors to single-tap hardware trilinear filtering (8x fewer fetches), cut rainbow rim supersampling fetches by up to 12x, and tightened automatic quality step-down budget to `10 ms`.
+- **Overhauled crash reports & live debug logs:**
+  - Added a Windows native fatal exception handler (`SetUnhandledExceptionFilter`) for access violations, stack overflows, and driver faults alongside Rust panics, plus `wgpu` uncaptured error and device-lost logging.
+  - Wired up a global logger (`log::Log`) and continuous rotating live session logs (`logs/session.log` and `logs/session-prev.log`) so warnings, errors, and events are never lost on freezes or hard crashes.
+  - Fixed an older CSS template bug that could corrupt `last-crash.log` (automatically cleans invalid crash logs on launch, guards `open_file` to `.css`, and opens the logs folder directly).
+  - Added a **Performance Profile** section to `debug.log` with rolling 10-second rendered FPS, presented vs. skipped frames, full vs. partial redraws, DXGI desktop capture counts, active redraw drivers, and automatic logging of settings, focus, window, audio, and Spotify Connect transitions.
+- **Track Radio seed retention:**
+  - Preserves an owned snapshot of the selected track when starting **Go to track radio** from Home cards, queues, or playlists so the selected song still plays first even if Spotify omits it and the follow-up metadata request fails.
 
 ## Downloads
 
 | File | Use it to |
 | --- | --- |
-| `Mystify-0.9.6-Setup.exe` | Install Mystify on Windows 10 or 11 |
-| `Mystify-0.9.6-Portable.exe` | Run Mystify without installing |
+| `Mystify-0.9.7-Setup.exe` | Install Mystify on Windows 10 or 11 |
+| `Mystify-0.9.7-Portable.exe` | Run Mystify without installing |
 | `SHA256SUMS.txt` | Check the SHA-256 hash of each download |
 
 The Windows builds are unsigned. Compare the SHA-256 hash of your download with its entry in `SHA256SUMS.txt` before running it.

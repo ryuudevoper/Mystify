@@ -166,6 +166,12 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("wgpu uncaptured error: {err}");
+        }));
+        device.set_device_lost_callback(|reason, msg| {
+            log::error!("wgpu device lost ({reason:?}): {msg}");
+        });
         Ok(Self { instance, adapter, device, queue })
     }
 
@@ -213,7 +219,7 @@ pub enum Quality {
 
 impl Quality {
     /// GPU time per frame above which [`Quality::Auto`] steps down.
-    pub const AUTO_BUDGET_MS: f32 = 14.0;
+    pub const AUTO_BUDGET_MS: f32 = 10.0;
 
     fn step(self) -> u32 {
         match self {
@@ -1947,7 +1953,7 @@ impl Renderer {
                 // A frame that redrew a small part says little about the rest.
                 if self.quality == Quality::Auto && t.large && self.auto.feed(ms) {
                     self.damage.valid = false;
-                    log::debug!("quality step {} after a frame of {ms:.1} ms", self.auto.step);
+                    log::info!("gpu quality step {} after {:.1} ms frame", self.auto.step, ms);
                 }
             }
             t.read.unmap();

@@ -1597,6 +1597,7 @@ pub struct View {
     pub open_logs_folder: bool,
     pub last_perf_log: f64,
     pub last_snapshot_at: f64,
+    pub telemetry: crate::debug_info::Telemetry,
     pub cache_bytes: Option<u64>,
     /// When the cache was last measured for Settings, in `Context::time`.
     pub cache_at: f64,
