@@ -820,7 +820,7 @@ impl Desk {
                         let glow = peak.fade(if on { 1. } else { lit });
                         let sung;
                         let timed = if voice && lyric.syllables.is_empty() {
-                            sung = swept(&line.words, line.from);
+                            sung = swept(&line.words, line.from, lyric.end_ms.is_some_and(|e| e > lyric.start_ms));
                             &sung
                         } else {
                             &line.words

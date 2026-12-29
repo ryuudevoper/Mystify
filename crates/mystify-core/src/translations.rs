@@ -3,7 +3,7 @@
 use crate::catalog::Track;
 use crate::client::ApiClient;
 use crate::error::SpotifyError;
-use crate::lyrics::{clean_search_title, letters, likeness, pairs};
+use crate::lyrics::{artists_compatible, clean_search_title, letters, likeness, pairs, titles_compatible, LyricLine, Lyrics, Syllable};
 use crate::user_data::data_dir;
 use crate::util::replace_file;
 use serde_json::Value;
@@ -182,13 +182,8 @@ fn keep(file: &std::path::Path, known: &Pairs) {
 async fn fetch_known(api: &ApiClient, track: &Track, language: &str, enough: impl Fn(&Pairs) -> bool) -> Option<Pairs> {
     let title = clean_search_title(&track.title);
     let artist = track.artists.first().map_or(&track.artist_names, |a| &a.name);
-    let seconds = (track.duration_ms as f64 / 1000.).round().to_string();
-    let mut query = vec![("q_track", title.as_str()), ("q_artist", artist), ("q_duration", &seconds)];
-    if let Some(id) = track.uri.strip_prefix("spotify:track:") {
-        query.push(("track_spotify_id", id))
-    }
-    let found = ask_known(api, "matcher.track.get", &query).await?;
-    let Some(id) = found["track"]["track_id"].as_u64() else { return Some(Vec::new()) };
+    let found = find_track(api, track).await?;
+    let Some(id) = found["track_id"].as_u64() else { return Some(Vec::new()) };
     let mut known = fetch_edition(api, id, language).await?;
     if enough(&known) {
         return Some(known);
@@ -216,6 +211,60 @@ async fn fetch_edition(api: &ApiClient, id: u64, language: &str) -> Option<Pairs
         // The two can differ by a word, and either may be how the line is written here.
         ["matched_line", "snippet"].into_iter().filter_map(|k| Some((t[k].as_str()?.to_owned(), t["description"].as_str()?.trim().to_owned())))
     }).collect())
+}
+
+/// The number a song has there, and what tells whether it is the right one.
+async fn find_track(api: &ApiClient, track: &Track) -> Option<Value> {
+    // Lyrics and their translation are asked for one after the other.
+    static LAST: Mutex<Option<(String, Value)>> = Mutex::new(None);
+    if let Some((_, found)) = LAST.lock().ok()?.as_ref().filter(|(uri, _)| *uri == track.uri && !uri.is_empty()) {
+        return Some(found.clone());
+    }
+    let title = clean_search_title(&track.title);
+    let artist = track.artists.first().map_or(&track.artist_names, |a| &a.name);
+    let seconds = (track.duration_ms as f64 / 1000.).round().to_string();
+    let mut query = vec![("q_track", title.as_str()), ("q_artist", artist), ("q_duration", &seconds)];
+    if let Some(id) = track.uri.strip_prefix("spotify:track:") {
+        query.push(("track_spotify_id", id))
+    }
+    let found = ask_known(api, "matcher.track.get", &query).await?["track"].take();
+    *LAST.lock().ok()? = Some((track.uri.clone(), found.clone()));
+    Some(found)
+}
+
+/// Lyrics with a time for every word, which people have tapped along with the song.
+pub(crate) async fn load_word_times(api: &ApiClient, track: &Track) -> Option<Lyrics> {
+    let found = find_track(api, track).await?;
+    let same = titles_compatible(&track.title, found["track_name"].as_str()?) && artists_compatible(&track.artist_names, found["artist_name"].as_str()?);
+    let length = found["track_length"].as_f64()?;
+    if !same || (length - track.duration_ms as f64 / 1000.).abs() > 4. || found["has_richsync"].as_u64() != Some(1) {
+        return None;
+    }
+    let id = found["track_id"].as_u64()?.to_string();
+    let body = ask_known(api, "track.richsync.get", &[("track_id", &id)]).await?;
+    word_times(body["richsync"]["richsync_body"].as_str()?)
+}
+
+fn word_times(body: &str) -> Option<Lyrics> {
+    let lines: Vec<Value> = serde_json::from_str(body).ok()?;
+    let ms = |seconds: f64| (seconds.max(0.) * 1000.).round() as u64;
+    let lines: Vec<LyricLine> = lines.iter().filter_map(|line| {
+        let (from, until) = (line["ts"].as_f64()?, line["te"].as_f64()?);
+        let parts = line["l"].as_array()?;
+        let (mut words, mut syllables) = (String::new(), Vec::<Syllable>::new());
+        for (n, part) in parts.iter().enumerate() {
+            let (text, at) = (part["c"].as_str()?, part["o"].as_f64()?);
+            if !text.trim().is_empty() {
+                let end = parts.get(n + 1).and_then(|p| p["o"].as_f64()).map_or(until, |o| from + o);
+                syllables.push(Syllable { start: words.len(), start_ms: ms(from + at), end_ms: Some(ms(end.max(from + at))) });
+            }
+            words.push_str(text);
+        }
+        words.truncate(words.trim_end().len());
+        (!syllables.is_empty() && !words.starts_with(char::is_whitespace)).then(|| LyricLine { start_ms: ms(from), end_ms: Some(ms(until)), words, syllables, ..Default::default() })
+    }).collect();
+    let ordered = lines.windows(2).all(|l| l[0].start_ms <= l[1].start_ms);
+    (!lines.is_empty() && ordered).then(|| Lyrics { sync_type: "SYLLABLE_SYNCED".into(), lines, provider: Some("musixmatch".into()), provider_display_name: Some("Musixmatch".into()), ..Default::default() })
 }
 
 type Song = (Vec<char>, Vec<char>);
@@ -540,6 +589,17 @@ mod tests {
     }
 
     #[test]
+    fn words_tapped_along_have_their_times() {
+        let l = word_times(r#"[{"ts":11.17,"te":13.0,"l":[{"c":"Row","o":0},{"c":" ","o":0.25},{"c":"é","o":0.45},{"c":" ","o":0.6},{"c":"on","o":0.9}],"x":"Row é on"},{"ts":14,"te":15,"l":[{"c":" ","o":0}],"x":""}]"#).unwrap();
+        assert_eq!(l.lines.len(), 1);
+        let line = &l.lines[0];
+        assert_eq!((line.words.as_str(), line.start_ms, line.end_ms), ("Row é on", 11_170, Some(13_000)));
+        let times: Vec<_> = line.syllables.iter().map(|s| (&line.words[s.start..], s.start_ms, s.end_ms.unwrap())).collect();
+        assert_eq!(times, [("Row é on", 11_170, 11_420), ("é on", 11_620, 11_770), ("on", 12_070, 13_000)]);
+        assert!(word_times("[]").is_none() && word_times("{").is_none());
+    }
+
+    #[test]
     fn other_editions_fill_what_is_missing() {
         let t = |id: u64, recording: u64, name: &str, artist: &str| serde_json::json!({ "track": { "track_id": id, "commontrack_id": recording, "track_name": name, "artist_name": artist } });
         let found = serde_json::json!({ "track_list": [
@@ -709,6 +769,20 @@ mod tests {
             ("Reme até de manhã,", Some("reme comigo")),
             ("O porto está fechado", Some("(O porto está fechado)")),
         ]);
+    }
+
+    #[tokio::test]
+    #[ignore = "asks Musixmatch"]
+    async fn a_song_with_line_times_elsewhere_has_word_times() {
+        let track = Track {
+            uri: "spotify:track:0Sn0hAaE5yQxyduDZuqWoY".into(),
+            title: "Your Guilty Pleasure".into(),
+            artist_names: "Henry Verus".into(),
+            duration_ms: 174_149,
+            ..Default::default()
+        };
+        let lyrics = load_word_times(&ApiClient::new(""), &track).await.unwrap();
+        assert!(lyrics.lines.len() > 15 && lyrics.lines.iter().all(|l| l.syllables.len() > 1));
     }
 
     #[tokio::test]

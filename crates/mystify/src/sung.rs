@@ -198,8 +198,9 @@ pub fn looks(words: &[Word], text: &str, l: &TextLayout, now: u64, rtl: bool, wh
 }
 /// A word begins to rise this long before it is sung, so that it is up when the voice comes.
 const AHEAD: u64 = 90;
-/// Lines without word timings light up within this.
-const SWEEP: u64 = 1100;
+/// Lines without word timings take at least this, and about as long as singing a letter takes.
+const SWEEP: u64 = 700;
+const LETTER: u64 = 85;
 /// How far sung words stay up until their line is over, and how far below the others wait, in em.
 const UP: f32 = 0.03;
 const LOW: f32 = 0.035;
@@ -244,12 +245,13 @@ fn weight(w: &Word) -> f32 {
 fn settles(w: &Word) -> u64 {
     260 + (240. * weight(w)) as u64
 }
-/// The words of a line whose words nobody has timed. The light runs over all of it as it begins,
-/// as anything finer would only be a guess that is seen to be wrong.
-pub fn swept(words: &[Word], from: u64) -> Vec<Word> {
+/// The words of a line whose words nobody has timed. The light runs over it as fast as people sing,
+/// or until it ends where that is known, and waits for the next line then.
+pub fn swept(words: &[Word], from: u64, ends: bool) -> Vec<Word> {
     let end = words.last().map_or(from, |w| w.until);
     let whole = (end - from.min(end)).max(1);
-    let part = ((whole / 2).min(SWEEP)) as f64 / whole as f64;
+    let sung = LETTER * words.iter().map(|w| w.letters as u64).sum::<u64>();
+    let part = if ends { 1. } else { sung.max(SWEEP).min(whole) as f64 / whole as f64 };
     let at = |t: u64| from + (t.saturating_sub(from) as f64 * part) as u64;
     words.iter().map(|w| Word { from: at(w.from), until: at(w.until).max(at(w.from) + 1), cues: w.cues.iter().map(|c| (c.0, at(c.1))).collect(), ..w.clone() }).collect()
 }
@@ -665,9 +667,15 @@ mod tests {
     #[test]
     fn a_line_that_nobody_timed_lights_up_as_it_begins() {
         let line = line("one two three four", 2000, vec![]);
-        let words = swept(&words(&line, 6000), 2000);
-        assert!(words[0].from == 2000 && words.last().unwrap().until <= 2000 + SWEEP + 1);
+        let all = words(&line, 6000);
+        let letters: u64 = all.iter().map(|w| w.letters as u64).sum();
+        let words = swept(&all, 2000, false);
+        // About as fast as people sing, not all at once and not until the next line.
+        let took = words.last().unwrap().until - 2000;
+        assert!(words[0].from == 2000 && took.abs_diff((letters * LETTER).max(SWEEP)) < 3, "{took}");
         assert!(words.windows(2).all(|w| w[0].until <= w[1].from + 1));
+        // The end is known, so it goes on until then.
+        assert_eq!(swept(&all, 2000, true).last().unwrap().until, all.last().unwrap().until);
     }
 
     #[test]

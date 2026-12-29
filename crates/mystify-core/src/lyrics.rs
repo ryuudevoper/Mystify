@@ -16,7 +16,7 @@ const LRCLIB_AGENT: &str = concat!("Mystify/", env!("CARGO_PKG_VERSION"));
 /// `[word-synced, line-synced, unsynced-or-empty, spotify-errored]`.
 const COMMUNITY_WAIT: [Duration; 4] = [
     Duration::from_millis(350),
-    Duration::from_millis(800),
+    Duration::from_millis(2200),
     Duration::from_millis(1800),
     Duration::from_millis(3500),
 ];
@@ -1148,7 +1148,7 @@ fn has_version_mismatch(wanted_title: &str, candidate_title: &str) -> bool {
     version_tags(wanted_title) != version_tags(candidate_title)
 }
 
-fn titles_compatible(wanted_title: &str, candidate_title: &str) -> bool {
+pub(crate) fn titles_compatible(wanted_title: &str, candidate_title: &str) -> bool {
     let want = normalize_match_name(&clean_search_title(wanted_title));
     let got = normalize_match_name(&clean_search_title(candidate_title));
     !want.is_empty() && want == got && !has_version_mismatch(wanted_title, candidate_title)
@@ -1204,7 +1204,7 @@ fn artist_names_set(raw: &str) -> Vec<String> {
     out
 }
 
-fn artists_compatible(wanted_artist: &str, candidate_artist: &str) -> bool {
+pub(crate) fn artists_compatible(wanted_artist: &str, candidate_artist: &str) -> bool {
     let want_set = artist_names_set(&clean_search_artist(wanted_artist));
     if want_set.is_empty() {
         return true;
@@ -2089,6 +2089,7 @@ async fn fetch_community_into(
     let lrc = load_lrclib(api, &t.title, artist, match_artists, album, t.duration_ms);
     tokio::pin!(lp, bini, lrc);
     let (mut lp_done, mut bini_done, mut lrc_done) = (false, false, false);
+    let mut words = false;
     let deadline = tokio::time::sleep(Duration::from_secs(4));
     tokio::pin!(deadline);
     while !(lp_done && bini_done && lrc_done) {
@@ -2099,8 +2100,19 @@ async fn fetch_community_into(
             _ = &mut deadline => break,
         };
         if let Some(c) = cand {
+            words |= precision(&c.lyrics) >= 3;
             if tx.send(c).is_err() {
-                break;
+                return;
+            }
+        }
+        // Few questions are answered there, so only when nobody else knows the words' times.
+        if lp_done && bini_done && !words {
+            words = true;
+            let found = tokio::time::timeout(Duration::from_secs(3), crate::translations::load_word_times(api, &t)).await;
+            if let Ok(Some(lyrics)) = found {
+                if tx.send(CommunityCandidate { lyrics, metadata_verified: true }).is_err() {
+                    return;
+                }
             }
         }
     }
