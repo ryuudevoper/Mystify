@@ -31,6 +31,9 @@ What this fork adds. All of it is optional: **Settings > Audio > Living lyrics**
 - **Moving colors** from the cover or the video, with the dark of the app between them. They pulse with the bass, take more room while nobody sings and spread into the next song.
 - **Depth:** the sung line is in front, and the others are smaller, fainter and blurred until you scroll. Words come forward with the voice, and the next line glides in just before it is sung.
 - **Colors that react** to the pointer, to touch and to how a phone is tilted, also behind the big player.
+- **Calls on Discord (Windows):** the music goes down when someone talks, not for the noise of an open microphone, with an amount for each person. Only for invited people so far.
+- **A small player on the taskbar (Windows)** while the window is minimized.
+- **A clean uninstall** that removes everything the app has kept.
 - **Translation below each line**, in the language of the app, where the Musixmatch community wrote one. The title, artist, length and Spotify ID of the song are sent there. This access is unofficial and may stop working.
 - **The song next to the lyrics**, with its video behind the panel.
 - **The same colors in the mini player.**
