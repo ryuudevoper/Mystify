@@ -738,9 +738,12 @@ impl Default for Fades {
 fn songs_fade_into_each_other_unless_turned_off() {
     let new = Extras::default();
     assert!(new.crossfade.0 && new.crossfade_secs() == 6);
-    // Whoever has chosen keeps that.
-    let old: Extras = serde_json::from_str(r#"{"crossfade": false}"#).unwrap();
-    assert!(!old.crossfade.0);
+    // Everyone gets it once, and whoever turns it off after that keeps it off.
+    let mut old: Extras = serde_json::from_str(r#"{"crossfade": false, "crossfade_length": 9}"#).unwrap();
+    assert!(old.begin_fades() && old.crossfade.0 && old.crossfade_secs() == 6);
+    (old.crossfade, old.crossfade_length) = (Fades(false), 3);
+    let mut again: Extras = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+    assert!(!again.begin_fades() && !again.crossfade.0 && again.crossfade_secs() == 3);
     assert!(serde_json::from_str::<Extras>("{}").unwrap().crossfade.0);
 }
 
@@ -1027,6 +1030,8 @@ pub struct Extras {
     /// A search in a playlist only filters the view, and the rest still plays.
     pub search_plays_all: bool,
     pub crossfade: Fades,
+    /// Everyone began with six seconds of it once, see [`Extras::begin_fades`].
+    pub fades_begun: bool,
     /// 0 is the usual length, see [`Extras::crossfade_secs`].
     pub crossfade_length: u8,
     pub canvas: bool,
@@ -1267,6 +1272,14 @@ pub const EQ_PRESETS: &[(&str, [f32; EQ_BANDS])] = &[
     ("Vocal Booster", [-1.0, -2.0, 0.0, 3.0, 3.0, 2.0]),
 ];
 impl Extras {
+    /// Turns the fade on for everyone, once. What is chosen after that stays. Returns whether it did.
+    pub fn begin_fades(&mut self) -> bool {
+        let first = !std::mem::replace(&mut self.fades_begun, true);
+        if first {
+            (self.crossfade, self.crossfade_length) = (Fades(true), 6)
+        }
+        first
+    }
     pub fn crossfade_secs(&self) -> u8 {
         if self.crossfade_length == 0 { 6 } else { self.crossfade_length.min(MAX_CROSSFADE) }
     }
@@ -1562,6 +1575,12 @@ pub struct View {
     pub sung_word: (Vec2, f32, u64, f64),
     /// How far the lines still have to go, in parts of the page, and when that was seen.
     pub lyric_drift: (f32, f64),
+    /// Lyrics without anything around them, on a phone that lies on its side.
+    pub bare_lyrics: bool,
+    pub lying_closed: bool,
+    pub lying_touched: f64,
+    /// When the moving colors were last drawn.
+    pub washed: f64,
     /// Available displays (`(id, label)`) populated from the host window for Settings → General.
     pub monitors: Vec<(String, String)>,
     /// What the sidebar showed last, and what fades out of it since `pane_at`.

@@ -21,7 +21,7 @@ async fn everything_fits_a_phone() {
     let mut w = Walk::scaled((PHONE.0 * 2, PHONE.1 * 2), 2.).await;
     w.app.0.set_skin(&mut w.host.ctx, Skin::Spotify);
     i18n::set(i18n::Language::Portuguese);
-    super::super::super::phone::set_insets(74, 40, 0);
+    super::super::super::phone::set_insets([74, 40, 0, 0, 0]);
     super::super::super::phone::HANDHELD.store(true, std::sync::atomic::Ordering::Relaxed);
     w.wait().await;
     w.save("phone-00-home-empty");
@@ -134,4 +134,20 @@ async fn everything_fits_a_phone() {
     w.events(&[E::Back]);
     w.wait().await;
     assert!(!w.desk().updater.visible());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn a_phone_on_its_side_shows_large_lyrics() {
+    let mut w = Walk::scaled((PHONE.1 * 2, PHONE.0 * 2), 2.).await;
+    w.app.0.set_skin(&mut w.host.ctx, Skin::Spotify);
+    i18n::set(i18n::Language::Portuguese);
+    super::super::super::phone::set_insets([48, 0, 0, 60, 90]);
+    super::super::super::phone::HANDHELD.store(true, std::sync::atomic::Ordering::Relaxed);
+    w.play("water", 1, 74_000, true).await;
+    w.save("lying-1-controls");
+    assert!(w.find(tr("Close player")).is_some());
+    w.click(tr("Close player"));
+    w.frames(3);
+    assert!(w.desk().v.lying_closed);
 }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_name">Mystify</string>
+    <string name="widget_about">A música, com os controles</string>
+    <string name="widget_cover">Capa</string>
+    <string name="widget_play">Tocar ou pausar</string>
+    <string name="widget_next">Próxima</string>
+    <string name="widget_previous">Anterior</string>
+    <string name="widget_like">Curtir</string>
+    <string name="widget_empty">Nada tocando</string>
+    <string name="widget_open">Toque para abrir</string>
+</resources>

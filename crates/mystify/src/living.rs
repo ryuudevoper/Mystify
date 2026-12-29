@@ -367,6 +367,7 @@ impl Desk {
     pub fn living_wash(&mut self, ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32) {
         if shown > 0.002 {
             let mut wash = self.wash(ui.ctx.time, ui.ctx.theme.reduce_motion);
+            self.v.washed = ui.ctx.time;
             let (solo, at) = self.v.solo;
             // The lyrics are drawn after this and speak of the last frame, unless they are gone.
             wash.solo = solo && !wash.still && !self.extra.no_lyric_solo && (!wash.playing || ui.ctx.time - at < 0.5);

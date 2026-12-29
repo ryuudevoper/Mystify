@@ -19,6 +19,7 @@ doctest = false
 lab = ["mystify-player/lab"]
 
 [target.'cfg(target_os = "android")'.dependencies]
+log = "0.4"
 rust-glass = { path = "../../vendor/rust-glass" }
 mystify-core = { path = "../mystify-core" }
 mystify-player = { path = "../mystify-player" }

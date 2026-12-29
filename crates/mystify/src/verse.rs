@@ -586,7 +586,9 @@ impl Desk {
         let flat = big && !live && css::spotify();
         // Black text needs a cover that is bright enough, and the big player is dark at the bottom.
         let dark = self.v.expanded || self.cover_color(Some((&song.art, song.color))).luma() < 0.36;
-        let size = if flat {
+        let size = if self.v.bare_lyrics {
+            (a.height() * 0.118).clamp(28., 60.)
+        } else if flat {
             (width * 0.034).clamp(18., 48.)
         } else if live {
             (width * 0.043).clamp(if phone::narrow(ui.ctx) { 25. } else { 20. }, 60.)
@@ -605,8 +607,8 @@ impl Desk {
             TextAlign::Left
         });
         let (furigana, latin) = readings::wanted(l.lines.iter().map(|l| l.words.as_str()));
-        let b = rect(a.center().x - width * 0.5, a.top(), width, (a.height() - 40.).max(1.));
-        if !l.lines.is_empty() && self.find_lyrics(ui, b, song, l, synced) { return; }
+        let b = rect(a.center().x - width * 0.5, a.top(), width, (a.height() - if self.v.bare_lyrics { 0. } else { 40. }).max(1.));
+        if !self.v.bare_lyrics && !l.lines.is_empty() && self.find_lyrics(ui, b, song, l, synced) { return; }
         let done = ui.in_rect(("verse", &song.uri, big), b, |ui| {
             let offset = self.extra.effective_lyric_offset(&song.uri);
             let now = clock(ui, pos, playing).saturating_add_signed(offset);
@@ -953,6 +955,9 @@ impl Desk {
         });
         if !done {
             center(ui, a, tr("Instrumental"), 22., Weight::Bold, MUTED);
+            return;
+        }
+        if self.v.bare_lyrics {
             return;
         }
         let foot = &self.v.collection_tools.lyrics;

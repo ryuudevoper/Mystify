@@ -173,6 +173,27 @@ pub fn taken_over() -> Option<PlayerCommand> {
     })
 }
 
+/// Turns the screen on its side, or lets it be as the phone is held.
+pub fn rotate(side: bool) {
+    ask(json!({ "rotate": side }))
+}
+
+/// Whether the screen has to stay on, and whether anyone looks at how the phone is tilted.
+pub fn needs(awake: bool, tilt: bool) {
+    static LAST: Mutex<Option<(bool, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if *last != Some((awake, tilt)) {
+        *last = Some((awake, tilt));
+        ask(json!({ "needs": { "awake": awake, "tilt": tilt } }))
+    }
+}
+
+/// Play was pressed on the home screen before there was a player.
+static RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn resumes() -> bool {
+    RESUME.swap(false, Relaxed)
+}
+
 /// Sends it to the device that plays.
 fn control(cmd: PlayerCommand) -> Option<()> {
     if !connect::control_away(&cmd) {
@@ -194,7 +215,7 @@ fn told(message: &Value) -> Option<()> {
     match kind.as_str() {
         "insets" => {
             let px = |n: usize| value.get(n).and_then(Value::as_u64).unwrap_or(0) as u32;
-            phone::set_insets(px(0), px(1), px(2));
+            phone::set_insets([px(0), px(1), px(2), px(3), px(4)]);
             send(Input::Focus(true))
         }
         "text" => send(Input::Text(value.as_str()?.into())),
@@ -236,6 +257,10 @@ fn told(message: &Value) -> Option<()> {
             rust_glass::android::end(goes_on)
         }
         "hand_over" => hand_over()?,
+        "resume" => {
+            RESUME.store(true, Relaxed);
+            tray::wake()
+        }
         "music" => drop(MUSIC.lock().unwrap().take()?.send(value.as_bool()?)),
         "install_failed" => {
             *REFUSED.lock().unwrap() = Some(value.as_str()?.into());
@@ -329,4 +354,10 @@ extern "system" fn Java_vip_nyxz_mystify_Bridge_next(env: *mut JNIEnv, _: jclass
     let Ok(text) = queue().lock().unwrap().recv() else { return std::ptr::null_mut() };
     let text: Vec<u16> = text.encode_utf16().collect();
     unsafe { ((**env).v1_1.NewString)(env, text.as_ptr(), text.len() as i32) }
+}
+
+
+#[no_mangle]
+extern "system" fn Java_vip_nyxz_mystify_Bridge_tilt(_: *mut JNIEnv, _: jclass, x: f32, y: f32) {
+    phone::set_tilt(x, y)
 }

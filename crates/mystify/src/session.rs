@@ -313,6 +313,7 @@ impl PreloadedDesk {
             }
             extra.quality_split = true;
         }
+        let fades_migrated = extra.begin_fades();
         let close_migrated = !extra.close_behavior_v2;
         if close_migrated {
             extra.close_behavior = CloseBehavior::Quit;
@@ -482,7 +483,7 @@ impl PreloadedDesk {
             loading,
             serial,
             restore,
-            needs_save: language_first || new_id || search_history_migrated || close_migrated,
+            needs_save: language_first || new_id || search_history_migrated || fades_migrated || close_migrated,
             net_ctl,
         }
     }
@@ -2281,6 +2282,9 @@ impl Desk {
         let stops = self.extra.stop_when_closed;
         if let Some(m) = &mut self.media {
             (m.liked, m.stops) = (liked, stops)
+        }
+        if self.audio.now_playing.is_some() && android::resumes() && !self.audio.is_playing() {
+            self.toggle()
         }
         android::sleep_at(match &self.v.sleep {
             Some(SleepTimer::Minutes { until, .. }) => Some(*until),

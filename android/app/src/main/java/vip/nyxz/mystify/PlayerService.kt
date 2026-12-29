@@ -122,6 +122,8 @@ class PlayerService : Service() {
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
         if (awake.isHeld) awake.release()
         session.release()
+        // Its buttons start the app from here on.
+        PlayerWidget.refresh(applicationContext)
         super.onDestroy()
     }
 
@@ -211,6 +213,7 @@ class PlayerService : Service() {
             .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
             .build()
         startForeground(NOTE, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        PlayerWidget.show(applicationContext, s, picture)
     }
 
     private fun fetch(url: String) {

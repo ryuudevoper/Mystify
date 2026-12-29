@@ -466,6 +466,12 @@ impl Desk {
             }
         }
         phone::cover_edges(ctx);
+        #[cfg(target_os = "android")]
+        {
+            let lying = phone::lying(ctx) && !self.v.lying_closed && self.audio.is_playing();
+            let tilt = self.living() && self.extra.lively(self.extra.no_lyric_touch) && ctx.time - self.v.washed < 1.;
+            android::needs(lying, tilt)
+        }
         let desktop = self.desktop_background(ctx, true);
         if css::spotify() {
             let all = ctx.screen;
@@ -477,7 +483,7 @@ impl Desk {
                     self.backdrop(ctx, g);
                 }
             }
-            if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.spotify_layout(ctx) }
+            if self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.spotify_layout(ctx) }
         } else {
             if desktop {
                 // It is painted already.
@@ -499,7 +505,7 @@ impl Desk {
             } else {
                 self.backdrop(ctx, g);
             }
-            if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.layout(ctx) }
+            if self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.layout(ctx) }
         }
         self.overlays(ctx, show_news);
         if let Some(input) = preview_input {

@@ -12,13 +12,13 @@ const TABS: f32 = 54.;
 const BAR: f32 = 56.;
 pub const SIDE: f32 = 16.;
 
-/// What the system draws over the top and the bottom of the screen, and the height of the
-/// keyboard, in pixels.
-static INSETS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// What the system draws over the top and the bottom of the screen, the height of the keyboard,
+/// and what it draws over the left and the right, in pixels.
+static INSETS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn set_insets(top: u32, bottom: u32, keyboard: u32) {
-    for (to, px) in INSETS.iter().zip([top, bottom, keyboard]) {
+pub fn set_insets(all: [u32; 5]) {
+    for (to, px) in INSETS.iter().zip(all) {
         to.store(px, Ordering::Relaxed)
     }
 }
@@ -30,6 +30,11 @@ fn keyboard(ctx: &Context) -> f32 {
 
 pub fn narrow(ctx: &Context) -> bool {
     ctx.screen.width() < WIDEST
+}
+
+/// Whether this is a telephone that lies on its side.
+pub fn lying(ctx: &Context) -> bool {
+    handheld() && ctx.screen.width() > ctx.screen.height() && ctx.screen.height() < WIDEST
 }
 
 static TILT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
@@ -161,6 +166,89 @@ impl Desk {
             #[cfg(target_os = "android")]
             android::leave()
         }
+    }
+
+    /// Large lyrics over the whole screen of a telephone that lies on its side, for a desk or a
+    /// stand. The controls come with a touch and go again. `false` where there is nothing to show.
+    pub fn phone_lying(&mut self, ctx: &mut Context) -> bool {
+        if !lying(ctx) {
+            self.v.lying_closed = false;
+            return false
+        }
+        let Some(song) = self.audio.now_playing.clone().filter(|_| !self.v.lying_closed) else { return false };
+        if std::mem::take(&mut ctx.input.back) {
+            self.stand_up();
+            return true
+        }
+        let all = ctx.screen;
+        let px = |n: usize| INSETS[n].load(Ordering::Relaxed) as f32 / ctx.pixels_per_point.max(0.1);
+        let s = Rect { min: all.min + vec2(px(3), px(0).min(12.)), max: all.max - vec2(px(4), px(1).min(12.)) };
+        let words = self.stage_has_lyrics(&song);
+        self.dj_button(rect(-99., -99., 32., 32.));
+        let color = self.cover_color(Some((&song.art, song.color)));
+        let playing = self.audio.is_playing();
+        let shown = ctx.time - self.v.lying_touched < 4. || !playing || !words;
+        if ctx.input.pressed {
+            self.v.lying_touched = ctx.time
+        } else if shown && playing && words {
+            ctx.request_repaint_after(Duration::from_millis(200))
+        }
+        let t = ctx.animate_bool(Id::new("lying-tools"), shown, Tuning::new(0.34, 1.)).clamp(0., 1.);
+        region(ctx, "lying", all, |ui| {
+            ui.clip = all;
+            ui.painter().fill(all, 0., Color::BLACK);
+            if self.living() {
+                self.living_wash(ui, all, 0., false, 1.)
+            } else {
+                ui.painter().gradient(all, 0., color.lerp(Color::BLACK, 0.45), color.lerp(Color::BLACK, 0.85), vec2(0., 1.))
+            }
+            let a = s.shrink2(vec2(34., 8.));
+            if words {
+                self.v.bare_lyrics = true;
+                self.verse(ui, a, &song, self.audio.position_ms, true);
+                self.v.bare_lyrics = false
+            } else {
+                let z = (a.height() - 120.).max(80.);
+                let art = sub(a, 0., 14., z, z);
+                ui.painter().shadow(art, 8., 26., Color::black(0.45));
+                self.now_cover(ui, art);
+                let left = z + 32.;
+                text(ui, sub(a, left, 14. + z * 0.5 - 40., a.width() - left - 60., 40.), item_title(&song.uri, &song.title), 30., Weight::Bold, WHITE);
+                text(ui, sub(a, left, 14. + z * 0.5 + 6., a.width() - left - 60., 26.), &song.artist_names, 18., Weight::Medium, Color::white(0.72))
+            }
+            if !shown {
+                // The first touch only brings the controls, and does not jump to a line.
+                let veil = ui.make_id("lying-veil");
+                ui.ctx.interact(veil, all, all, ui.layer, Sense::Click);
+            }
+            if t < 0.01 {
+                return
+            }
+            ui.opacity *= t;
+            ui.enabled &= shown;
+            let foot = sub(all, 0., all.height() - 150., all.width(), 150.);
+            ui.painter().gradient(foot, 0., Color::black(0.), Color::black(0.86), vec2(0., 1.));
+            ui.painter().gradient(sub(all, 0., 0., all.width(), 70.), 0., Color::black(0.45), Color::black(0.), vec2(0., 1.));
+            if icon(ui, "lying-close", sub(a, a.width() - 34., 2., 40., 40.), Icon::Close, tr("Close player"), false) {
+                self.stand_up()
+            }
+            let row = sub(a, 0., a.height() - 62. + (1. - t) * 10., a.width(), 50.);
+            let side = (row.width() * 0.5 - 150.).max(60.);
+            if words {
+                self.now_cover(ui, sub(row, 0., 2., 46., 46.));
+                text(ui, sub(row, 58., 4., side - 100., 22.), item_title(&song.uri, &song.title), 15., Weight::Semibold, WHITE);
+                text(ui, sub(row, 58., 25., side - 100., 20.), &song.artist_names, 13., Weight::Regular, Color::white(0.7));
+            }
+            self.transport(ui, row.center(), 1.);
+            self.heart(ui, "lying-like", sub(row, row.width() - 40., 5., 40., 40.), &song, 1.1);
+            self.phone_progress(ui, sub(row, 0., -40., row.width(), 40.))
+        });
+        true
+    }
+    fn stand_up(&mut self) {
+        self.v.lying_closed = true;
+        #[cfg(target_os = "android")]
+        android::rotate(false)
     }
 
     pub fn phone_layout(&mut self, ctx: &mut Context) {
@@ -448,7 +536,8 @@ impl Desk {
                 self.phone_progress(ui, line)
             }
             self.transport(ui, vec2(a.center().x, mid), (a.width() / 268.).clamp(1., 1.45));
-            let n = 4.;
+            let turns = words && cfg!(target_os = "android");
+            let n = if turns { 5. } else { 4. };
             let step = (tools.width() - 40.) / (n - 1.);
             let at = |i: f32| rect(tools.left() - 8. + i * (step + 16. / (n - 1.)), tools.top(), 40., 40.);
             let away = self.away_name();
@@ -464,6 +553,10 @@ impl Desk {
             }
             if icon(ui, "stage-words", at(2.), Icon::Lyrics, tr("Lyrics"), self.v.stage.mode == 1) {
                 self.show_mode(1 - self.v.stage.mode.min(1))
+            }
+            #[cfg(target_os = "android")]
+            if turns && icon(ui, "stage-turn", at(4.), Icon::Expand, tr("Lyrics on the whole screen"), false) {
+                android::rotate(true)
             }
             if icon(ui, "stage-next", at(3.), Icon::MusicQueue, tr("Queue"), self.v.pane == Pane::Queue) {
                 self.flip(Pane::Queue)

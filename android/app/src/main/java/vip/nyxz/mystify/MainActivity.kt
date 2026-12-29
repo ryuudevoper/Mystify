@@ -7,8 +7,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -19,9 +24,11 @@ import android.provider.Settings
 import android.system.Os
 import android.text.InputType
 import android.view.KeyEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -66,6 +73,7 @@ class MainActivity : NativeActivity() {
         }
         Bridge.listen()
         watchNetwork()
+        playIfAsked(intent)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
@@ -95,9 +103,60 @@ class MainActivity : NativeActivity() {
         })
     }
 
+    /** Play was pressed on the home screen while there was no player. */
+    private fun playIfAsked(from: Intent?) {
+        if (from?.getBooleanExtra("play", false) != true) return
+        from.removeExtra("play")
+        Bridge.send("resume")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        playIfAsked(intent)
+    }
+
+    /** Tells the program how the phone is tilted, next to how it was held over the last seconds. */
+    private val tilt = object : SensorEventListener {
+        private var rest: FloatArray? = null
+
+        override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) = Unit
+
+        @Suppress("DEPRECATION")
+        override fun onSensorChanged(e: SensorEvent) {
+            val (x, y) = when (windowManager.defaultDisplay.rotation) {
+                Surface.ROTATION_90 -> -e.values[1] to e.values[0]
+                Surface.ROTATION_180 -> -e.values[0] to -e.values[1]
+                Surface.ROTATION_270 -> e.values[1] to -e.values[0]
+                else -> e.values[0] to e.values[1]
+            }
+            val usual = rest ?: floatArrayOf(x, y).also { rest = it }
+            usual[0] += (x - usual[0]) * 0.008f
+            usual[1] += (y - usual[1]) * 0.008f
+            Bridge.tilt((usual[0] - x) / 4.5f, (y - usual[1]) / 4.5f)
+        }
+
+        fun forget() {
+            rest = null
+            Bridge.tilt(0f, 0f)
+        }
+    }
+    private var tilting = false
+
+    private fun watchTilt(on: Boolean) {
+        val sensors = getSystemService(SensorManager::class.java) ?: return
+        sensors.unregisterListener(tilt)
+        if (on && seen) {
+            sensors.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let { sensors.registerListener(tilt, it, SensorManager.SENSOR_DELAY_GAME) }
+        } else {
+            tilt.forget()
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         seen = true
+        if (tilting) watchTilt(true)
     }
 
     override fun onResume() {
@@ -109,6 +168,7 @@ class MainActivity : NativeActivity() {
 
     override fun onStop() {
         seen = false
+        if (tilting) watchTilt(false)
         super.onStop()
     }
 
@@ -128,13 +188,13 @@ class MainActivity : NativeActivity() {
 
     @Suppress("DEPRECATION")
     private fun tellInsets(insets: WindowInsets) {
-        val (top, bottom, keyboard) = if (Build.VERSION.SDK_INT >= 30) {
+        val all = if (Build.VERSION.SDK_INT >= 30) {
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            Triple(bars.top, bars.bottom, insets.getInsets(WindowInsets.Type.ime()).bottom)
+            listOf(bars.top, bars.bottom, insets.getInsets(WindowInsets.Type.ime()).bottom, bars.left, bars.right)
         } else {
-            Triple(insets.systemWindowInsetTop, insets.stableInsetBottom, insets.systemWindowInsetBottom)
+            listOf(insets.systemWindowInsetTop, insets.stableInsetBottom, insets.systemWindowInsetBottom, insets.systemWindowInsetLeft, insets.systemWindowInsetRight)
         }
-        Bridge.send("insets", JSONArray(listOf(top, bottom, keyboard)))
+        Bridge.send("insets", JSONArray(all))
     }
 
     fun handle(m: JSONObject) {
@@ -144,6 +204,15 @@ class MainActivity : NativeActivity() {
             m.has("paste") -> clipboard().primaryClip?.getItemAt(0)?.coerceToText(this)?.let { Bridge.send("pasted", it.toString()) }
             m.has("open") -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.getString("open"))))
             m.has("share") -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.getString("share")), null))
+            m.has("rotate") -> requestedOrientation = if (m.getBoolean("rotate")) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            m.has("needs") -> {
+                val needs = m.getJSONObject("needs")
+                if (needs.getBoolean("awake")) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (needs.getBoolean("tilt") != tilting) {
+                    tilting = !tilting
+                    watchTilt(tilting)
+                }
+            }
             m.has("leave") -> moveTaskToBack(true)
             m.has("music") -> if (checkSelfPermission(MUSIC) == PackageManager.PERMISSION_GRANTED) Bridge.send("music") else requestPermissions(arrayOf(MUSIC), 2)
             m.has("install") -> install(File(m.getString("install")))

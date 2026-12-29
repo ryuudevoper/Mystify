@@ -19,6 +19,10 @@ object Bridge {
     @JvmStatic
     private external fun tell(message: String)
 
+    /** How the phone is tilted, which comes too often for a message each time. */
+    @JvmStatic
+    external fun tilt(x: Float, y: Float)
+
     private val main = Handler(Looper.getMainLooper())
     var activity: MainActivity? = null
     private var listening = false
