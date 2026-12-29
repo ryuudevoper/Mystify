@@ -41,6 +41,12 @@ pub fn toggle() {
     imp::push(Command::Toggle)
 }
 
+/// Does what a button of the tray menu does.
+#[cfg(windows)]
+pub fn push(command: Command) {
+    imp::push(command)
+}
+
 pub fn next() -> Option<Command> {
     imp::next()
 }
@@ -952,7 +958,7 @@ mod imp {
         }
     }
 
-    fn push(command: Command) {
+    pub fn push(command: Command) {
         if let Ok(mut queue) = QUEUE.lock() {
             if queue.len() < 8 {
                 queue.push_back(command);

@@ -999,6 +999,8 @@ pub struct Extras {
     pub no_local_history: bool,
     /// Whether the last song goes on when Windows starts Mystify.
     pub play_on_startup: bool,
+    /// Whether a small player is on the taskbar while the window is away.
+    pub taskbar_player: bool,
     pub bar_tools: BarTools,
     pub track_columns: TrackColumns,
     pub open_pane: Pane,
@@ -1477,6 +1479,8 @@ pub struct View {
     pub everyday: everyday::View,
     #[cfg(windows)]
     pub call: Option<duck::call::Call>,
+    #[cfg(windows)]
+    pub taskbar: Option<taskbar::Bar>,
     pub device_profiles: device_profiles::Monitor,
     pub collection_tools: collection_tools::View,
     pub listening: listening::Listening,

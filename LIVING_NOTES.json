@@ -1,6 +1,8 @@
 {
   "pt": [
     "Chamadas no Discord (PC): a música baixa quando alguém fala, e não com o barulho de um microfone aberto. Cada pessoa tem o próprio ajuste. Fica em Configurações, Áudio.",
+    "Player pequeno na barra de tarefas do Windows quando o app está minimizado. Ligue em Configurações, Geral.",
+    "A letra acompanha melhor a voz: mais músicas têm agora o tempo de cada palavra.",
     "Notas longas na letra ficam elásticas ou líquidas enquanto o cantor segura a voz.",
     "Mais versos traduzidos: o app junta as traduções de outras edições da mesma música.",
     "PC: a última música pode começar a tocar sozinha quando o Windows inicia. Ligue em Configurações, Geral.",
@@ -8,6 +10,8 @@
   ],
   "en": [
     "Discord calls (PC): the music goes down when someone talks, not for the noise of an open microphone. Everyone has their own amount, in Settings, Audio.",
+    "A small player on the Windows taskbar while the app is minimized. Turn it on in Settings, General.",
+    "Lyrics follow the voice more closely: more songs know the time of every word now.",
     "Long notes in the lyrics bend like rubber or liquid while the singer holds them.",
     "More translated lines: translations of other editions of a song are used as well.",
     "PC: the last song can go on by itself when Windows starts. Turn it on in Settings, General.",

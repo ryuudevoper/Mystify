@@ -1793,6 +1793,26 @@ impl Desk {
         }
         self.scan()
     }
+    /// The small player on the taskbar, while the window is away.
+    #[cfg(windows)]
+    pub fn sync_taskbar(&mut self, away: bool) {
+        if !self.extra.taskbar_player {
+            self.v.taskbar = None;
+            return;
+        }
+        let a = &self.audio;
+        let song = a.now_playing.as_ref().filter(|_| away).map(|t| taskbar::Song {
+            title: t.title.clone(),
+            artist: t.artist_names.clone(),
+            art: t.art.pick(128).filter(|u| !u.is_empty()).map(|u| u.to_string()),
+            playing: a.is_playing(),
+            position_ms: a.position_ms,
+            duration_ms: a.duration_ms.max(t.duration_ms),
+        });
+        if song.is_some() || self.v.taskbar.is_some() {
+            self.v.taskbar.get_or_insert_with(taskbar::Bar::new).show(song)
+        }
+    }
     pub fn sync_tray(&mut self) {
         let a = &self.audio;
         let tip = match a.now_playing.as_ref().filter(|_| a.playing || a.paused) {
@@ -2144,6 +2164,8 @@ impl Desk {
             self.v.seek = None
         }
         self.sync_tray();
+        #[cfg(windows)]
+        self.sync_taskbar(false);
         if ctx.time > 0.25 {
             self.extensions_step(Some(ctx));
         } else if !self.v.hotkeys_tried || !self.v.media_tried || !self.extra.extensions.is_empty() || self.themes.find(self.effective_theme()).is_some_and(|t| t.script.is_some()) {

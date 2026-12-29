@@ -74,6 +74,8 @@ mod skin;
 mod smoke;
 mod spotify;
 mod themes;
+#[cfg(windows)]
+mod taskbar;
 mod tray;
 mod page_cache;
 mod ui_kit;
@@ -793,6 +795,8 @@ impl App for Mystify {
             d.tick_output_profile();
             d.sleep_poll(None);
             d.sync_tray();
+            #[cfg(windows)]
+            d.sync_taskbar(true);
             d.extensions_step(None);
         }
         if std::mem::take(&mut self.idle_trimmed) {

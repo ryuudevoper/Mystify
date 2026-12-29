@@ -60,7 +60,7 @@ impl Call {
         Self { prefs: tx, link, view, task }
     }
     /// A call that is only shown, for pictures of the settings.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "lab"))]
     pub fn pretend(view: View) -> Self {
         Self { prefs: watch::channel(Preferences::default()).0, link: Arc::default(), view: Arc::new(Mutex::new(view)), task: tokio::spawn(async {}) }
     }

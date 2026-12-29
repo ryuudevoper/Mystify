@@ -1265,7 +1265,7 @@ fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn fetch_art_bytes(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>> {
+pub(crate) fn fetch_art_bytes(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>> {
     if let Some(uri) = url.strip_prefix(mystify_core::local_files::LOCAL_ART_PREFIX) {
         let path = mystify_core::local_files::path_for_uri(uri)?;
         let bytes = mystify_core::local_files::cover_art_for_path(&path)?;

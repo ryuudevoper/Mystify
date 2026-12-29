@@ -447,6 +447,15 @@ impl Desk {
                         tr("Choose which monitor Mystify opens on, or remember the last window position."),
                     );
                 }
+                #[cfg(windows)]
+                {
+                    let on = this.extra.taskbar_player;
+                    if this.setting_switch(ui, tr("Small player on the taskbar"), on) {
+                        this.extra.taskbar_player = !on;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Appears on the free part of the taskbar while Mystify is minimized, and takes the size that fits."));
+                }
                 let minimize = this.extra.close_behavior == CloseBehavior::MinimizeToTray;
                 if this.setting_switch(ui, tr("Close button should minimize the Mystify window"), minimize) {
                     this.extra.close_behavior = if minimize { CloseBehavior::Quit } else { CloseBehavior::MinimizeToTray };
