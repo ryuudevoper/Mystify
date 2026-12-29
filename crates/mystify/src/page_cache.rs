@@ -31,6 +31,8 @@ fn file(user: &str, r: &Route) -> Option<PathBuf> {
         Route::Item(u, 0) if ["album", "artist", "playlist", "show", "collection"].iter().any(|k| u.split(':').any(|p| p == *k)) => u.clone(),
         Route::Profile => "profile".into(),
         Route::Releases => "releases".into(),
+        // Only read without a connection, for the songs that were downloaded.
+        Route::Lyrics(u) if u.starts_with("spotify:track:") => format!("lyrics {u}"),
         _ => return None,
     };
     // Titles by Spotify are in the language of the app.

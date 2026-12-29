@@ -303,7 +303,7 @@ impl Jobs {
         if known {
             let (j, r) = (self.clone(), r.clone());
             tokio::task::spawn_blocking(move || {
-                if let Some(page) = page_cache::load(&j.user, &r) {
+                if let Some(page) = page_cache::load(&j.user, &r).filter(|_| !matches!(r, Route::Lyrics(_))) {
                     j.send(Event::Known(r, id, page))
                 }
             });
@@ -386,6 +386,7 @@ impl Jobs {
                 }
                 let offline = OfflineManifest::load_default();
                 match r {
+                    Route::Lyrics(_) if e.is_network() => self.cached_page(r).await.ok_or(e),
                     Route::Item(u, _) => offline
                         .get(u)
                         .map(|p| Page::List(p.to_page()))
