@@ -517,6 +517,11 @@ impl Desk {
                         this.extra.stop_when_closed ^= true;
                         this.save();
                     }
+                    if this.setting_switch(ui, tr("Headphone button controls the music"), !this.extra.no_headset_button) {
+                        this.extra.no_headset_button ^= true;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("One click pauses or plays, two skip and three go back. When this is off, buttons on headphones and other Bluetooth remotes do nothing."));
                 }
                 // Always reserve the status row height so skipping songs never shifts the page layout.
                 let a = row(ui, 26.);

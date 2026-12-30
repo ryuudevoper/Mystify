@@ -403,6 +403,22 @@ fn zoom_leaves_room_for_the_smallest_window() {
     assert_eq!(ppp(400, 300, 1.0, 0.5), 0.5);
 }
 
+/// The number that Android has for a key that controls music.
+#[cfg(target_os = "android")]
+fn media_key(key: &WKey) -> Option<u32> {
+    let WKey::Named(key) = key else { return None };
+    Some(match key {
+        NamedKey::HeadsetHook => 79,
+        NamedKey::MediaPlayPause => 85,
+        NamedKey::MediaStop => 86,
+        NamedKey::MediaTrackNext => 87,
+        NamedKey::MediaTrackPrevious => 88,
+        NamedKey::MediaPlay => 126,
+        NamedKey::MediaPause => 127,
+        _ => return None,
+    })
+}
+
 fn numpad_digit(physical: PhysicalKey) -> Option<char> {
     match physical {
         PhysicalKey::Code(KeyCode::Numpad0) => Some('0'),
@@ -1360,6 +1376,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             WindowEvent::KeyboardInput { event, .. } if event.logical_key == WKey::Named(NamedKey::BrowserBack) => {
                 if event.state == ElementState::Pressed && !event.repeat {
                     self.events.push(Event::Back)
+                }
+            }
+            #[cfg(target_os = "android")]
+            WindowEvent::KeyboardInput { event, .. } if media_key(&event.logical_key).is_some() => {
+                if let Some(key) = media_key(&event.logical_key).filter(|_| event.state == ElementState::Pressed && !event.repeat) {
+                    crate::android::ask(crate::android::Request::MediaKey(key))
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {

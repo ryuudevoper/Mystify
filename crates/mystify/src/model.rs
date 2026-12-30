@@ -1107,6 +1107,8 @@ pub struct Extras {
     pub mobile_quality: Option<AudioQuality>,
     /// Closing the app on a phone ends the music.
     pub stop_when_closed: bool,
+    /// The button on headphones does nothing.
+    pub no_headset_button: bool,
     pub download_quality: AudioQuality,
     pub quality_split: bool,
     /// Change it with [`Desk::set_artwork`].

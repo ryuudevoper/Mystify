@@ -100,6 +100,7 @@ fn android_main(app: AndroidApp) {
             Request::Paste => json!({ "paste": true }),
             Request::Open(url) => json!({ "open": url }),
             Request::Leave => json!({ "leave": true }),
+            Request::MediaKey(key) => return headset::pressed(key, headset_does),
         })
     });
     main()
@@ -207,6 +208,24 @@ fn control(cmd: PlayerCommand) -> Option<()> {
     Some(())
 }
 
+/// What the button on headphones asks for.
+fn headset_does(does: headset::Does) {
+    use headset::Does;
+    let paused = match does {
+        Does::Next => return drop(control(PlayerCommand::Next)),
+        Does::Previous => return drop(control(PlayerCommand::Previous)),
+        Does::Play => false,
+        Does::Pause => true,
+        Does::Toggle => connect::away_plays().unwrap_or_else(|| {
+            PLAYER.lock().unwrap().as_ref().is_some_and(|p| {
+                let a = p.snapshot();
+                a.is_playing() || a.audio_loading
+            })
+        }),
+    };
+    control(PlayerCommand::SetPaused(paused));
+}
+
 /// Whether the heart in the notification was pressed since the last call.
 pub fn like_pressed() -> bool {
     LIKED.swap(false, Relaxed)
@@ -250,6 +269,7 @@ fn told(message: &Value) -> Option<()> {
             "hush" if connect::away_plays().is_none() => control(PlayerCommand::SetPaused(true))?,
             _ => return None,
         },
+        "headset" => headset::pressed(value.as_u64()? as u32, headset_does),
         "seek" => control(PlayerCommand::SeekMs(value.as_u64()?))?,
         // The keys on the side of the phone, while another device plays.
         "volume" => control(PlayerCommand::SetVolume(value.as_u64()? as f32 / 100.))?,

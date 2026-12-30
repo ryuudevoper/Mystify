@@ -28,6 +28,8 @@ mod duck;
 mod equalizer;
 mod extensions;
 mod friends_panel;
+#[cfg(any(test, target_os = "android"))]
+mod headset;
 mod home;
 mod hotkeys;
 mod i18n;

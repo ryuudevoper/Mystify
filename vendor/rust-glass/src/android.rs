@@ -20,6 +20,10 @@ pub enum Request {
     Paste,
     /// Open this address.
     Open(String),
+    /// A key for music was pressed, for instance on headphones. This is its number in Android.
+    ///
+    /// Android gives them to the app that is seen, and to nobody else then.
+    MediaKey(u32),
     /// Show what was there before the app. The app goes on.
     Leave,
 }
