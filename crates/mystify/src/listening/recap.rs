@@ -3,7 +3,7 @@
 
 use super::{civil_from_days, days_from_civil, Play};
 use super::page::{duration, weekday, Period, RankedItem, Stats};
-use crate::i18n::{format_count, tr};
+use crate::i18n::{self, format_count, tr, Language};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 
@@ -98,6 +98,10 @@ pub(super) fn short_month(m: i64) -> &'static str {
 pub(super) fn format_week_range(start_day: i64, end_day_inclusive: i64) -> String {
     let (y1, m1, d1) = civil_from_days(start_day);
     let (y2, m2, d2) = civil_from_days(end_day_inclusive);
+    if i18n::current() != Language::English {
+        let year = |y| Some(y).filter(|_| y1 != y2);
+        return format!("{} – {}", i18n::numeric_date(year(y1), m1 as u32, d1 as u32), i18n::numeric_date(year(y2), m2 as u32, d2 as u32));
+    }
     let sm1 = tr(short_month(m1));
     let sm2 = tr(short_month(m2));
     if y1 == y2 && m1 == m2 {

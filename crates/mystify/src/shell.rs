@@ -356,6 +356,10 @@ impl Desk {
                     && !self.updater.visible()
                     && !ctx.any_active())
         });
+        // What lies above everything closes by itself with this key, and back is the same on a telephone.
+        if (show_news || self.v.menu.is_some()) && phone::narrow(ctx) && std::mem::take(&mut ctx.input.back) {
+            ctx.input.keys.push((Key::Escape, Default::default()))
+        }
         if show_news {
             ctx.set_focus(None);
         } else if self.v.menu.is_none() {

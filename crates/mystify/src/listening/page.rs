@@ -747,7 +747,13 @@ impl Desk {
             }
 
             let text_x = 80.;
-            let count_w = 54.;
+            let unit = if matches!(kind, RankKind::Skipped) {
+                tr("skips")
+            } else {
+                tr("plays")
+            };
+            // Longer in some languages.
+            let count_w = (ui.ctx.measure(unit, 11., Weight::Regular).x + 2.).clamp(54., 90.);
             let text_w = (row_rect.width() - text_x - count_w - 8.).max(20.);
             text(ui, sub(row_rect, text_x, 7., text_w, 20.), &item.title, 14., Weight::Semibold, text_color());
             let sub_text = match kind {
@@ -774,11 +780,6 @@ impl Desk {
 
             let count_text = format_count(item.count);
             right(ui, sub(row_rect, row_rect.width() - count_w - 4., 10., count_w, 20.), &count_text, 13.5, Weight::Semibold, text_color());
-            let unit = if matches!(kind, RankKind::Skipped) {
-                tr("skips")
-            } else {
-                tr("plays")
-            };
             right(ui, sub(row_rect, row_rect.width() - count_w - 4., 27., count_w, 16.), unit, 11., Weight::Regular, muted_color());
 
             if let Some(t) = &item.track {

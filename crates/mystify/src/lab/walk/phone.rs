@@ -52,8 +52,9 @@ async fn everything_fits_a_phone() {
     w.save("phone-13-menu");
     let last = w.find(tr("Share")).unwrap();
     assert!(last.y < PHONE.1 as f32 - 20. - 8. - 23., "{last:?}");
-    w.tap(Key::Escape);
+    w.events(&[E::Back]);
     w.wait().await;
+    assert!(w.desk().v.menu.is_none() && w.find(tr("Share")).is_none());
     // Thrown to the left, the bar goes on to the next song. Up, it opens the player.
     let before = w.desk().player.snapshot().now_playing.clone().unwrap().uri;
     let bar = w.find(tr("Expand player")).unwrap();
