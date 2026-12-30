@@ -21,15 +21,17 @@ pub enum Language {
     Hindi,
     Chinese,
     Japanese,
+    Arabic,
 }
 
 impl Language {
     /// The most widely spoken ones first.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::English,
         Self::Chinese,
         Self::Hindi,
         Self::Spanish,
+        Self::Arabic,
         Self::French,
         Self::Portuguese,
         Self::Russian,
@@ -57,6 +59,7 @@ impl Language {
             Self::Hindi => "hi",
             Self::Chinese => "zh",
             Self::Japanese => "ja",
+            Self::Arabic => "ar",
         }
     }
     /// Name shown in the language picker, always in that language.
@@ -75,6 +78,7 @@ impl Language {
             Self::Hindi => "हिन्दी",
             Self::Chinese => "简体中文",
             Self::Japanese => "日本語",
+            Self::Arabic => "العربية",
         }
     }
 
@@ -107,6 +111,7 @@ impl Language {
             "hi" => Self::Hindi,
             "zh" => Self::Chinese,
             "ja" => Self::Japanese,
+            "ar" => Self::Arabic,
             _ => Self::English,
         }
     }
@@ -136,6 +141,7 @@ impl Language {
                 0x39 => Self::Hindi,
                 0x04 => Self::Chinese,
                 0x11 => Self::Japanese,
+                0x01 => Self::Arabic,
                 _ => Self::English,
             };
         }
@@ -183,6 +189,7 @@ fn catalog(lang: Language) -> Option<&'static Catalog> {
         Language::Hindi => include_str!("hi.json"),
         Language::Chinese => include_str!("zh.json"),
         Language::Japanese => include_str!("ja.json"),
+        Language::Arabic => include_str!("ar.json"),
     };
     Some(OPEN[lang.index()].get_or_init(|| serde_json::from_str(json).expect("language catalog")))
 }
@@ -209,6 +216,7 @@ pub fn set(language: Language) {
         Language::Hindi => "hi-IN,hi;q=0.9,en;q=0.8",
         Language::Chinese => "zh-CN,zh;q=0.9,en;q=0.8",
         Language::Japanese => "ja-JP,ja;q=0.9,en;q=0.8",
+        Language::Arabic => "ar-SA,ar;q=0.9,en;q=0.8",
     };
     mystify_core::client::set_accept_language(Some(tag.to_string()));
 }
@@ -275,7 +283,7 @@ pub fn subtitle(text: &str) -> String {
 pub fn format_count(n: u64) -> String {
     let text = mystify_core::catalog::format_count(n);
     match current() {
-        Language::English | Language::Hindi | Language::Chinese | Language::Japanese => text,
+        Language::English | Language::Hindi | Language::Chinese | Language::Japanese | Language::Arabic => text,
         // Spanish and Polish leave four-digit numbers ungrouped.
         Language::Spanish | Language::Polish if n < 10_000 => n.to_string(),
         Language::German | Language::Spanish | Language::Indonesian | Language::Portuguese
@@ -287,7 +295,7 @@ pub fn format_count(n: u64) -> String {
 /// The mark between whole numbers and tenths.
 pub fn decimal_mark() -> char {
     match current() {
-        Language::English | Language::Hindi | Language::Chinese | Language::Japanese => '.',
+        Language::English | Language::Hindi | Language::Chinese | Language::Japanese | Language::Arabic => '.',
         _ => ',',
     }
 }
@@ -424,6 +432,7 @@ mod tests {
         assert_eq!(Language::from_locale("ja_JP"), Language::Japanese);
         assert_eq!(Language::from_locale("pt-BR"), Language::Portuguese);
         assert_eq!(Language::from_locale("zh_CN.UTF-8"), Language::Chinese);
+        assert_eq!(Language::from_locale("ar_SA.UTF-8"), Language::Arabic);
         assert_eq!(Language::from_locale("sv_SE"), Language::English);
     }
 

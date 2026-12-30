@@ -149,6 +149,118 @@ fn blocked_artists_are_skipped_everywhere() {
     assert_eq!(q.next_track(true).unwrap().title, "2");
 }
 
+fn hidden_in(context: &str, tracks: &[&str]) -> HashMap<String, HashSet<String>> {
+    HashMap::from([(context.into(), tracks.iter().map(|id| track(id).uri).collect())])
+}
+
+#[test]
+fn hidden_tracks_filter_the_active_playlist_and_can_be_restored() {
+    let mut q = QueueModel::new();
+    let songs = vec![track("a"), track("b"), track("c")];
+    q.set_context("Weekly".into(), "weekly".into(), songs.clone(), 0);
+    let revision = q.revision;
+    q.set_hidden_tracks(hidden_in("weekly", &["b"]));
+    assert_ne!(q.revision, revision);
+    q.add_to_queue(track("b"));
+    q.add_to_queue(track("queued"));
+    assert_eq!(q.peek_next().unwrap().title, "queued");
+    let titles: Vec<_> = q.upcoming(10).into_iter().map(|item| item.track.title).collect();
+    assert_eq!(titles, ["queued", "c"]);
+    assert_eq!(q.next_track(true).unwrap().title, "queued");
+    assert_eq!(q.next_track(true).unwrap().title, "c");
+    assert!(q.next_track(true).is_none());
+    assert_eq!(q.previous_track().unwrap().title, "a");
+
+    q.set_context("Other".into(), "other".into(), songs.clone(), 0);
+    assert_eq!(q.next_track(true).unwrap().title, "b");
+    q.set_context("Weekly".into(), "weekly".into(), songs, 0);
+    q.set_hidden_tracks(HashMap::new());
+    assert_eq!(q.peek_next().unwrap().title, "b");
+    assert_eq!(q.next_track(true).unwrap().title, "b");
+}
+
+#[test]
+fn hidden_tracks_stay_out_of_shuffle_and_repeat_even_when_every_song_is_hidden() {
+    for smart in [false, true] {
+        let mut q = QueueModel::new();
+        q.set_shuffle(true);
+        q.repeat = RepeatMode::Context;
+        q.set_context("Weekly".into(), "weekly".into(), vec![track("a"), track("b"), track("c")], 0);
+        if smart {
+            q.set_shuffle_mode(ShuffleMode::Smart);
+            q.apply_smart_tracks(vec![track("smart")]);
+        }
+        q.set_hidden_tracks(hidden_in("weekly", &["b", "smart"]));
+        for _ in 0..10 {
+            assert!(!q.upcoming(10).iter().any(|item| ["b", "smart"].contains(&item.track.title.as_str())));
+            let next = q.next_track(true).unwrap();
+            assert!(["a", "c"].contains(&next.title.as_str()));
+        }
+        q.set_hidden_tracks(hidden_in("weekly", &["a", "b", "c", "smart"]));
+        assert!(q.peek_next().is_none());
+        assert!(q.upcoming(10).is_empty());
+        assert!(q.next_track(true).is_none());
+    }
+}
+
+#[test]
+fn hiding_a_prepared_song_cancels_its_handover_and_updates_the_live_queue() {
+    let mut e = casting_album();
+    e.coming = Some(ComingSong { track: track("B"), blend: Blend::default(), stage: ComingStage::Fetching });
+    let revision = e.state.context_revision;
+    assert!(!e.apply_meta_command(PlayerCommand::SetHiddenTracks(hidden_in("album", &["B"]))));
+    assert!(e.coming.is_none());
+    assert_ne!(e.state.context_revision, revision);
+    assert_eq!(e.state.upcoming.len(), 1);
+    assert_eq!(e.state.upcoming[0].track.title, "C");
+    assert!(e.cast_finished(e.state.playback_generation));
+    assert_eq!(e.state.now_playing.as_ref().unwrap().title, "C");
+}
+
+#[test]
+fn hiding_a_playing_context_song_skips_it_but_does_not_interrupt_manual_playback() {
+    let mut e = casting_album();
+    e.state.playing = true;
+    e.state.paused = false;
+    e.queue.repeat = RepeatMode::Track;
+    assert!(e.apply_meta_command(PlayerCommand::SetHiddenTracks(hidden_in("album", &["A"]))));
+    assert_eq!(e.pending.as_ref().unwrap().title, "B");
+    assert_eq!(e.state.skip_serial, 1);
+
+    let mut e = casting_album();
+    e.state.playing = true;
+    e.state.from_context = false;
+    assert!(!e.apply_meta_command(PlayerCommand::SetHiddenTracks(hidden_in("album", &["A"]))));
+    assert!(e.pending.is_none());
+    assert_eq!(e.state.now_playing.as_ref().unwrap().title, "A");
+
+    let mut e = casting_album();
+    e.queue.repeat = RepeatMode::Track;
+    assert!(!e.apply_meta_command(PlayerCommand::SetHiddenTracks(hidden_in("album", &["A"]))));
+    assert!(e.cast_finished(e.state.playback_generation));
+    assert_eq!(e.state.now_playing.as_ref().unwrap().title, "B", "a paused hidden selection cannot repeat");
+}
+
+#[test]
+fn filtered_playlist_playback_keeps_its_source_playlists_hidden_tracks() {
+    for (source, affected) in [("album", true), ("other", false)] {
+        let mut e = casting_album();
+        e.queue.context_uri = format!("mystify:found:{source}?song?query");
+        e.sync_queue_state();
+        e.state.playing = true;
+        e.state.paused = false;
+        let hidden = hidden_in("album", &["A", "B"]);
+        assert_eq!(e.apply_meta_command(PlayerCommand::SetHiddenTracks(hidden)), affected);
+        if affected {
+            assert_eq!(e.pending.as_ref().unwrap().title, "C");
+            assert!(e.state.upcoming.iter().all(|item| !["A", "B"].contains(&item.track.title.as_str())));
+        } else {
+            assert!(e.pending.is_none());
+            assert_eq!(e.state.upcoming[0].track.title, "B");
+        }
+    }
+}
+
 #[test]
 fn dj_auto_skip_applies_to_start_paging_and_rewind() {
     let mut q = QueueModel::new();

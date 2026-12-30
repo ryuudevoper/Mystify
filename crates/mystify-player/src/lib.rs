@@ -128,8 +128,10 @@ async fn resolve_track_uri(sp: &SpClient, uri: &str) -> String {
 }
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) type PlayerWaker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RepeatMode {
@@ -299,8 +301,12 @@ pub enum PlayerCommand {
     SleepAtEnd(bool),
     /// Track URI to expiration in Unix seconds.
     SetSnoozes(HashMap<String, u64>),
+    /// Playlist URI to hidden track URIs. Also suppresses queued copies while that context plays.
+    SetHiddenTracks(HashMap<String, HashSet<String>>),
     /// Most recent first.
     SetRecentTracks(Vec<String>),
+    /// Whether local recency tracking (used by Fresh shuffle) is enabled.
+    SetLocalHistory(bool),
     /// Index from UpcomingSource::UserQueue, including hidden entries.
     RemoveQueued(usize),
     Undo,
@@ -397,6 +403,7 @@ pub struct Player {
     eq: Arc<EqShared>,
     tx: Sender<PlayerCommand>,
     shared: Arc<Mutex<Arc<PlayerState>>>,
+    waker: PlayerWaker,
 }
 
 impl Player {
@@ -413,6 +420,8 @@ impl Player {
         let shared2 = shared.clone();
         let eq = Arc::new(EqShared::new());
         let output_eq = eq.clone();
+        let waker: PlayerWaker = Arc::new(OnceLock::new());
+        let engine_waker = waker.clone();
         std::thread::spawn(move || {
             // The formats an account may play say nothing about the next one.
             mystify_core::spclient::reset_format_access();
@@ -425,10 +434,20 @@ impl Player {
             };
             let sp = loader.sp.clone();
             loader.spawn(async move { sp.warm_up().await });
-            let engine = Engine::new(shared2, rx, loader, cache, output_eq);
+            let engine = Engine::new(shared2, rx, loader, cache, output_eq, engine_waker);
             engine.run();
         });
-        Self { tx, shared, eq }
+        Self { tx, shared, eq, waker }
+    }
+
+    /// Registers a wake callback invoked when non-playhead state changes
+    /// (such as queue/shuffle updates, track changes, or transport changes).
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.waker.set(Box::new(wake));
+    }
+
+    pub fn has_waker(&self) -> bool {
+        self.waker.get().is_some()
     }
 
     /// Brings every song to this loudness in LUFS. `None` plays them as they are.

@@ -24,6 +24,26 @@ impl Desk {
             Event::SearchMore(r, group, offset, result) => self.search_more_loaded(ctx, r, group, offset, result),
             Event::Known(r, id, page) => self.page_known(ctx, r, id, page),
             Event::Page(r, id, result) => self.page_loaded(ctx, r, id, result),
+            Event::PlaylistSignal(uri, id, result) => {
+                let route = Route::item(&uri);
+                if self.v.weekly.accepts(&uri, id) {
+                    if self.loading.get(&route) == Some(&id) {
+                        self.v.weekly.finish(&uri, id, result.as_ref().err());
+                        if result.is_ok() {
+                            self.weekly_rows_changed(&uri);
+                        }
+                        self.page_loaded(ctx, route, id, result.map_err(|e| e.message));
+                    } else {
+                        // Language/cover changes can invalidate page requests. Release
+                        // the signal too, without installing its now-outdated page.
+                        self.v.weekly.finish(&uri, id, None);
+                        if self.route == route && !self.v.offline && !self.loading.contains_key(&route) {
+                            self.reload(route);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
             Event::Tags(tags, last) => self.v.moods.loaded(tags, last),
             Event::Art(u, img, cached) => self.art.insert_with(ctx, u, img, cached),
             Event::Canvas(u, token, result) => self.canvas_found(ctx, &u, token, result),
@@ -137,6 +157,144 @@ impl Desk {
             Event::PickedBackground(None) => (),
             Event::PickedTheme(Some(path)) => self.install_theme(ctx, std::path::Path::new(&path)),
             Event::PickedTheme(None) => (),
+            Event::ImportTooManyFiles => {
+                ctx.toast(
+                    Some(Icon::Warning),
+                    tr("You can only import up to 10 files at a time."),
+                );
+                ctx.request_repaint();
+            }
+            Event::PickedImportAudio(drafts) => {
+                if !drafts.is_empty() {
+                    if let Some(menus::Menu::ImportModal { items, index }) = &mut self.v.menu {
+                        if items.len() + drafts.len() > crate::session::MAX_IMPORT_BATCH {
+                            ctx.toast(
+                                Some(Icon::Warning),
+                                tr("You can only import up to 10 files at a time."),
+                            );
+                        } else {
+                            let was_empty = items.is_empty();
+                            items.extend(drafts);
+                            if was_empty && !items.is_empty() {
+                                *index = 0;
+                            }
+                        }
+                    } else {
+                        self.open_import_modal(ctx, drafts);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            Event::PickedImportCover(idx, picked) => {
+                if let (Some((bytes, art)), Some(menus::Menu::ImportModal { items, .. })) =
+                    (picked, &mut self.v.menu)
+                {
+                    if let Some(item) = items.get_mut(idx) {
+                        item.cover_bytes = Some(bytes);
+                        item.cover_art = art;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            Event::ImportQuota(q) => {
+                self.v.import_quota_loading = false;
+                if q.is_some() {
+                    self.v.import_quota = q;
+                }
+                ctx.request_repaint();
+            }
+            Event::ImportProgress(status) => {
+                self.v.import_status = status;
+                ctx.request_repaint();
+            }
+            Event::ImportBatchDone(succeeded, total, last_err) => {
+                self.v.importing_local = false;
+                self.v.import_status.clear();
+                if succeeded > 0 {
+                    let msg = if total == 1 {
+                        tr("Imported to Spotify").to_string()
+                    } else if succeeded == total {
+                        tf(
+                            "Imported {count} files to Spotify",
+                            &[("count", &succeeded.to_string())],
+                        )
+                    } else {
+                        tf(
+                            "Imported {done} of {total} files to Spotify",
+                            &[
+                                ("done", &succeeded.to_string()),
+                                ("total", &total.to_string()),
+                            ],
+                        )
+                    };
+                    ctx.toast(Some(Icon::Check), &msg);
+                    self.reload(Route::library());
+                    let cloud_uri = self
+                        .extra
+                        .cloud_local_playlist
+                        .as_ref()
+                        .map(|c| c.uri.as_str())
+                        .unwrap_or(mystify_core::cloud_import::CLOUD_LOCAL_FILES_PLAYLIST_URI)
+                        .to_string();
+                    self.reload(Route::item(&cloud_uri));
+                } else if let Some(err) = last_err {
+                    ctx.toast(
+                        Some(Icon::Warning),
+                        &tf("Import failed: {err}", &[("err", &err)]),
+                    );
+                }
+                ctx.request_repaint();
+            }
+            Event::ImportDeleted(uri, title, result) => {
+                match result {
+                    Ok(()) => {
+                        ctx.toast(
+                            Some(Icon::Check),
+                            &tf("Deleted {name}", &[("name", &title)]),
+                        );
+                        let cloud_uri = self
+                            .extra
+                            .cloud_local_playlist
+                            .as_ref()
+                            .map(|c| c.uri.as_str())
+                            .unwrap_or(mystify_core::cloud_import::CLOUD_LOCAL_FILES_PLAYLIST_URI)
+                            .to_string();
+                        let route = Route::item(&cloud_uri);
+                        if let Some(page) = self.pages.get_mut(&route) {
+                            if let Page::List(l) = Arc::make_mut(page) {
+                                if let Some(idx) = l.tracks.iter().position(|t| t.uri == uri) {
+                                    let removed = l.tracks.remove(idx);
+                                    if idx < l.uids.len() {
+                                        l.uids.remove(idx);
+                                    }
+                                    l.total_ms = l.total_ms.saturating_sub(removed.duration_ms);
+                                    l.total_tracks = l.tracks.len() as u64;
+                                }
+                            }
+                        }
+                        self.reload(route);
+                    }
+                    Err(err) => {
+                        ctx.toast(
+                            Some(Icon::Warning),
+                            &tf("Could not delete {name}: {err}", &[("name", &title), ("err", &err)]),
+                        );
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Event::ImportRefresh => {
+                if !self.v.offline {
+                    let cloud_uri = self
+                        .extra
+                        .cloud_local_playlist
+                        .as_ref()
+                        .map(|c| c.uri.as_str())
+                        .unwrap_or(mystify_core::cloud_import::CLOUD_LOCAL_FILES_PLAYLIST_URI)
+                        .to_string();
+                    self.reload(Route::item(&cloud_uri));
+                }
+            }
             Event::Speakers(found) => self.v.casting.speakers = found,
             Event::CastStarted(id, result) => self.cast_started(ctx, &id, result),
             Event::UpnpDevices(found) => self.v.casting.upnp.devices = found,
@@ -163,6 +321,16 @@ impl Desk {
                 ctx.request_repaint();
             }
             Event::Connectivity(online) => self.set_connectivity(ctx, online),
+            Event::JamPush(update) => self.on_jam_push(ctx, update),
+            Event::JamCurrent(res) => self.on_jam_current(ctx, res),
+            Event::JamStarted(res) => self.on_jam_started(ctx, res),
+            Event::JamPreview(token, res) => self.on_jam_preview(ctx, token, res),
+            Event::JamJoined(res) => self.on_jam_joined(ctx, res),
+            Event::JamEnded(res) => self.on_jam_ended(ctx, res),
+            Event::JamLeft(res) => self.on_jam_left(ctx, res),
+            Event::JamKicked(member_id, res) => self.on_jam_kicked(ctx, member_id, res),
+            Event::JamQueueOnly(queue_only, res) => self.on_jam_queue_only(ctx, queue_only, res),
+            Event::JamInviteLink(link) => self.on_jam_invite_link(link),
         }
     }
 
@@ -261,7 +429,20 @@ impl Desk {
         }
         match &page {
             Page::Profile(user) => self.art.preload_avatar(ctx, &self.jobs, &user.avatar, self.extra.artwork),
-            Page::List(l) if r.uri() == LIKED => self.remember_likes(l),
+            Page::Home(home) => self.detect_cloud_local_from_home(home),
+            Page::List(l) => {
+                if r.uri() == LIKED {
+                    self.remember_likes(l);
+                }
+                self.detect_cloud_local_from_playlist(l);
+                if !self.v.offline
+                    && l.uri.starts_with("spotify:playlist:37i9dQZE")
+                    && l.title.eq_ignore_ascii_case("Local Files")
+                    && self.v.import_quota.is_none()
+                {
+                    self.ensure_import_quota();
+                }
+            }
             _ => (),
         }
         self.v.stale.insert(r.clone());
@@ -294,7 +475,17 @@ impl Desk {
     fn page_ready(&mut self, ctx: &mut Context, r: Route, page: Arc<Page>) {
         match page.as_ref() {
             Page::Artist(_) | Page::Album(_) | Page::Show(..) | Page::Episode(_) => self.check_saved(r.uri()),
+            Page::Library(_) => {
+                if r == Route::library()
+                    && !self.v.offline
+                    && self.extra.cloud_local_playlist.is_none()
+                {
+                    self.ensure(&Route::home());
+                }
+            }
+            Page::Home(home) => self.detect_cloud_local_from_home(home),
             Page::List(l) => {
+                self.v.weekly.refreshed(&l.uri);
                 if is_refreshable_playlist(&r) {
                     self.v.playlist_refreshed.insert(r.clone(), Instant::now());
                 }
@@ -304,11 +495,24 @@ impl Desk {
                 if r.uri() == LIKED {
                     self.remember_likes(l)
                 }
+                self.detect_cloud_local_from_playlist(l);
+                if !self.v.offline
+                    && l.uri.starts_with("spotify:playlist:37i9dQZE")
+                    && l.title.eq_ignore_ascii_case("Local Files")
+                    && self.v.import_quota.is_none()
+                {
+                    self.ensure_import_quota();
+                }
+                if !self.v.offline && self.is_downloaded(&l.uri) {
+                    self.sync_download_page(ctx, l, false);
+                }
             }
             Page::Profile(user) => {
                 self.art.preload_avatar(ctx, &self.jobs, &user.avatar, self.extra.artwork);
                 if self.jobs.user != user.username && !user.username.is_empty() {
                     self.jobs.user = user.username.clone();
+                    self.v.list_order = None;
+                    self.extra.hidden_tracks.configure_player(&self.player, &self.jobs.user);
                     self.reload(Route::library())
                 }
             }
@@ -452,9 +656,73 @@ impl Desk {
             likes.insert(t.uri.clone());
             if local_files::is_local_uri(&t.uri) {
                 likes.insert(local_files::spotify_playlist_uri(t));
+                if let Some(file) = local_files::file_for_uri(&t.uri) {
+                    likes.insert(file.uri);
+                }
             }
         }
         self.likes = likes;
+    }
+
+    fn remember_cloud_local_playlist(&mut self, item: LibraryItem) {
+        let unchanged = self.extra.cloud_local_playlist.as_ref().is_some_and(|cur| {
+            cur.uri == item.uri
+                && cur.name == item.name
+                && cur.art.sources.len() == item.art.sources.len()
+                && cur.count == item.count
+        });
+        if unchanged {
+            return;
+        }
+        self.extra.cloud_local_playlist = Some(item);
+        self.v.found = Default::default();
+        self.save();
+    }
+
+    fn detect_cloud_local_from_home(&mut self, home: &HomeData) {
+        for section in &home.sections {
+            for card in &section.cards {
+                if card.kind == EntityKind::Playlist
+                    && card.uri.starts_with("spotify:playlist:37i9dQZE")
+                    && card.title.eq_ignore_ascii_case("Local Files")
+                {
+                    let count = self
+                        .extra
+                        .cloud_local_playlist
+                        .as_ref()
+                        .filter(|c| c.uri == card.uri)
+                        .and_then(|c| c.count);
+                    self.remember_cloud_local_playlist(LibraryItem {
+                        uri: card.uri.clone(),
+                        name: card.title.clone(),
+                        kind: LibraryKind::Playlist,
+                        subtitle: "You".into(),
+                        art: card.art.clone(),
+                        color: card.color,
+                        count,
+                        ..Default::default()
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    fn detect_cloud_local_from_playlist(&mut self, list: &PlaylistPage) {
+        if list.uri.starts_with("spotify:playlist:37i9dQZE")
+            && list.title.eq_ignore_ascii_case("Local Files")
+        {
+            self.remember_cloud_local_playlist(LibraryItem {
+                uri: list.uri.clone(),
+                name: list.title.clone(),
+                kind: LibraryKind::Playlist,
+                subtitle: "You".into(),
+                art: list.art.clone(),
+                color: list.color,
+                count: Some(list.tracks.len() as u64),
+                ..Default::default()
+            });
+        }
     }
 
     fn canvas_found(&mut self, ctx: &Context, uri: &str, token: u64, result: Result<Option<canvas::CanvasInfo>, ()>) {
@@ -484,6 +752,17 @@ impl Desk {
         if std::mem::take(&mut self.v.rescan) {
             self.scan()
         } else if ok {
+            self.art.clear_local_failures();
+            if let Some(liked) = self
+                .pages
+                .get(&Route::item(LIKED))
+                .and_then(|p| match p.as_ref() {
+                    Page::List(l) => Some(l.clone()),
+                    _ => None,
+                })
+            {
+                self.remember_likes(&liked);
+            }
             self.reload(Route::Files);
             ctx.toast(Some(Icon::Check), tr("Local files updated"))
         } else {

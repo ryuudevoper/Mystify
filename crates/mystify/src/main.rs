@@ -21,6 +21,7 @@ mod listening;
 mod debug_info;
 mod desktop;
 mod discover;
+mod discover_weekly;
 mod display;
 mod dj;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -31,6 +32,7 @@ mod friends_panel;
 #[cfg(any(test, target_os = "android"))]
 mod headset;
 mod home;
+mod hidden_tracks;
 mod hotkeys;
 mod i18n;
 mod instance;
@@ -54,8 +56,11 @@ use rust_glass::winit::{
 #[cfg(any(not(windows), test))]
 mod canvas_codec;
 mod changes;
+mod jam;
 mod library;
 mod living;
+mod local_fixer;
+mod local_foryou;
 mod menus;
 mod native;
 mod offline;

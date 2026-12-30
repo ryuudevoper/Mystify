@@ -327,6 +327,12 @@ impl Publisher {
             };
             p.context_url = format!("context://{}", p.context_uri);
             let context_uri = p.context_uri.clone();
+            let duration_ms = if s.duration_ms > 0 { s.duration_ms } else { t.duration_ms };
+            let position_ms = if duration_ms > 0 {
+                s.position_ms.min(duration_ms)
+            } else {
+                s.position_ms
+            };
             p.track = MessageField::some(provided(t, "context", s.context_index));
             if let Some(track) = p.track.as_mut() {
                 track
@@ -337,13 +343,14 @@ impl Publisher {
                     .insert("requested_uri".into(), t.uri.clone());
                 track.metadata.insert("track_player".into(), "audio".into());
                 track.metadata.insert("media.type".into(), "audio".into());
+                let speed_str = if s.paused || s.audio_loading { "0.000000" } else { "1.000000" };
                 track
                     .metadata
-                    .insert("playback_speed".into(), "1.000000".into());
-                if t.narration.is_some() {
+                    .insert("playback_speed".into(), speed_str.into());
+                if duration_ms > 0 {
                     track
                         .metadata
-                        .insert("duration".into(), s.duration_ms.to_string());
+                        .insert("duration".into(), duration_ms.to_string());
                 }
             }
             p.context_metadata.insert("uri".into(), context_uri);
@@ -367,10 +374,10 @@ impl Publisher {
                 track: s.context_index as u32,
                 ..Default::default()
             });
-            p.position_as_of_timestamp = s.position_ms as i64;
+            p.position_as_of_timestamp = position_ms as i64;
             p.position = p.position_as_of_timestamp;
-            p.duration = s.duration_ms as i64;
-            p.playback_speed = 1.;
+            p.duration = duration_ms as i64;
+            p.playback_speed = if s.paused || s.audio_loading { 0. } else { 1. };
             p.is_playing = true;
             p.is_paused = s.paused;
             p.is_buffering = s.audio_loading;
@@ -571,6 +578,45 @@ mod tests {
         assert!(!state.request.is_active);
         assert!(!state.request.device.player_state.track.is_some());
         assert!(state.request.device.transfer_data.is_empty());
+    }
+
+    #[test]
+    fn loading_and_paused_states_report_valid_duration_and_zero_speed() {
+        let mut s = PlayerState {
+            now_playing: Some(Track {
+                uri: "spotify:track:3zOYmiNOuyDL0ClxJcEJ0T".into(),
+                duration_ms: 215_000,
+                ..Default::default()
+            }),
+            playing: true,
+            audio_loading: true,
+            duration_ms: 0,
+            position_ms: 250_000,
+            ..Default::default()
+        };
+        let mut state = Publisher::new("desk", Arc::new(PlayerState::default()));
+        assert!(state.update(Arc::new(s.clone())));
+        let p = &state.request.device.player_state;
+        assert_eq!(p.duration, 215_000);
+        assert_eq!(p.position_as_of_timestamp, 215_000);
+        assert_eq!(p.playback_speed, 0.0);
+        assert_eq!(p.track.metadata.get("duration").map(String::as_str), Some("215000"));
+        assert_eq!(p.track.metadata.get("playback_speed").map(String::as_str), Some("0.000000"));
+
+        s.audio_loading = false;
+        s.position_ms = 10_000;
+        assert!(state.update(Arc::new(s.clone())));
+        let p = &state.request.device.player_state;
+        assert_eq!(p.playback_speed, 1.0);
+        assert_eq!(p.position_as_of_timestamp, 10_000);
+        assert_eq!(p.track.metadata.get("playback_speed").map(String::as_str), Some("1.000000"));
+
+        s.playing = false;
+        s.paused = true;
+        assert!(state.update(Arc::new(s)));
+        let p = &state.request.device.player_state;
+        assert_eq!(p.playback_speed, 0.0);
+        assert_eq!(p.track.metadata.get("playback_speed").map(String::as_str), Some("0.000000"));
     }
 
     #[test]

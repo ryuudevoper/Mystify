@@ -178,6 +178,29 @@ pub fn http_client() -> reqwest::Client {
         .expect("upnp http client")
 }
 
+/// Reads an HTTP response body up to [`MAX_XML_BYTES`], rejecting oversized
+/// payloads before buffering them into memory.
+async fn read_bounded_xml(mut resp: reqwest::Response, context: &str) -> Result<String, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_XML_BYTES as u64)
+    {
+        return Err(format!("{context} failed: receiver XML response too large"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{context} read failed: {e}"))?
+    {
+        if chunk.len() > MAX_XML_BYTES.saturating_sub(bytes.len()) {
+            return Err(format!("{context} failed: receiver XML response too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub async fn soap_action(
     client: &reqwest::Client,
     control_url: &str,
@@ -197,7 +220,7 @@ pub async fn soap_action(
         .map_err(|e| format!("SOAP {action} request failed: {e}"))?;
 
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("SOAP {action} read failed: {e}"))?;
+    let text = read_bounded_xml(resp, &format!("SOAP {action}")).await?;
     soap_response(action, status, &text)
 }
 
@@ -231,7 +254,7 @@ pub async fn describe(client: &reqwest::Client, location: &str) -> Result<Option
     if !resp.status().is_success() {
         return Err(format!("describe HTTP {}", resp.status()));
     }
-    let text = resp.text().await.map_err(|e| format!("describe read: {e}"))?;
+    let text = read_bounded_xml(resp, "describe").await?;
     parse_device_description(&url, &text)
 }
 
@@ -549,5 +572,70 @@ mod tests {
         assert_eq!(coord, "RINCON_2222");
         assert_eq!(loc, "http://192.168.1.127:1400/xml/device_description.xml");
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_xml_enforces_max_xml_bytes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_once(response: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            });
+            format!("http://{addr}/")
+        }
+
+        let client = http_client();
+
+        // Valid response within limit succeeds.
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<ok/>".to_vec(),
+        );
+        let resp = client.get(url).send().await.unwrap();
+        assert_eq!(read_bounded_xml(resp, "describe").await.unwrap(), "<ok/>");
+
+        // Exact MAX_XML_BYTES boundary succeeds.
+        let mut exact = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {MAX_XML_BYTES}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        exact.resize(exact.len() + MAX_XML_BYTES, b'a');
+        let resp = client.get(serve_once(exact)).send().await.unwrap();
+        let body = read_bounded_xml(resp, "describe").await.unwrap();
+        assert_eq!(body.len(), MAX_XML_BYTES);
+
+        // Oversized Content-Length is rejected immediately before reading the body.
+        let over = MAX_XML_BYTES + 1;
+        let url = serve_once(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n")
+                .into_bytes(),
+        );
+        let resp = client.get(url).send().await.unwrap();
+        let err = read_bounded_xml(resp, "describe").await.unwrap_err();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+
+        // Oversized chunked stream (no Content-Length) is rejected as soon as the limit is crossed.
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        let half = MAX_XML_BYTES / 2 + 128;
+        let piece = vec![b'x'; half];
+        for _ in 0..2 {
+            chunked.extend_from_slice(format!("{half:x}\r\n").as_bytes());
+            chunked.extend_from_slice(&piece);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let resp = client.get(serve_once(chunked)).send().await.unwrap();
+        let err = read_bounded_xml(resp, "SOAP Browse").await.unwrap_err();
+        assert!(err.contains("SOAP Browse") && err.contains("too large"), "unexpected error: {err}");
     }
 }

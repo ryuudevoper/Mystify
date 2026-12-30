@@ -4,7 +4,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 /// `gerar.ps1` looks for this in the program, so that the list never promises another version.
-pub const TAG: &str = "living-lyrics/1.5.1";
+pub const TAG: &str = "living-lyrics/1.6.0";
 /// The version of what is added to the official app.
 pub const VERSION: &str = TAG.split_at(14).1;
 

@@ -36,6 +36,7 @@ pub enum Event {
     Account(String, String),
     Saved(String, u64, bool),
     Page(Route, u64, Result<Arc<Page>, &'static str>),
+    PlaylistSignal(String, u64, Result<Arc<Page>, discover_weekly::UpdateError>),
     /// The page as it was the last time, from the disk.
     Known(Route, u64, Page),
     /// `Err(true)` if the server does not have the picture. The bool is true
@@ -73,6 +74,14 @@ pub enum Event {
     PickedExtension(Option<String>),
     PickedBackground(Option<String>),
     PickedTheme(Option<String>),
+    PickedImportAudio(Vec<menus::ImportDraft>),
+    ImportTooManyFiles,
+    PickedImportCover(usize, Option<(Arc<Vec<u8>>, ImageSet)>),
+    ImportQuota(Option<mystify_core::cloud_import::ImportQuota>),
+    ImportProgress(String),
+    ImportBatchDone(usize, usize, Option<String>),
+    ImportDeleted(String, String, Result<(), String>),
+    ImportRefresh,
     /// The Google Cast devices on the network.
     Speakers(Vec<cast::Speaker>),
     /// Spotify runs on the Cast device with this id, or it does not.
@@ -92,6 +101,17 @@ pub enum Event {
     Friends(Result<Vec<mystify_core::friends::FriendActivity>, String>),
     /// Spotify reachability changed (`true` = online, `false` = offline).
     Connectivity(bool),
+    /// Native Spotify Jam state updates and command results.
+    JamPush(mystify_core::jam::JamUpdate),
+    JamCurrent(Result<Option<mystify_core::jam::JamSession>, String>),
+    JamStarted(Result<(mystify_core::jam::JamSession, Option<String>), (bool, String)>),
+    JamPreview(String, Result<mystify_core::jam::JamSession, String>),
+    JamJoined(Result<mystify_core::jam::JamJoinOutcome, String>),
+    JamEnded(Result<(), String>),
+    JamLeft(Result<(), String>),
+    JamKicked(String, Result<(), String>),
+    JamQueueOnly(bool, Result<(), String>),
+    JamInviteLink(Option<String>),
 }
 #[derive(Clone)]
 pub struct Jobs {
@@ -126,6 +146,137 @@ impl Jobs {
         tokio::spawn(async move {
             let online = j.api.probe_connectivity().await;
             j.report_connectivity(online);
+        });
+    }
+    pub fn jam_refresh(&self, local_device_id: Option<String>, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .current_session(local_device_id.as_deref(), connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamCurrent(res));
+        });
+    }
+    pub fn jam_start(&self, local_device_id: String, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            match client
+                .start_session(&local_device_id, connection_id.as_deref())
+                .await
+            {
+                Ok(session) => {
+                    let link = client.generate_invite_link(&session).await;
+                    j.send(Event::JamStarted(Ok((session, link))));
+                }
+                Err(mystify_core::jam::JamError::PremiumRequired) => {
+                    j.send(Event::JamStarted(Err((
+                        true,
+                        "Starting a Jam requires Spotify Premium. Free accounts can still join a friend's Jam.".into(),
+                    ))));
+                }
+                Err(e) => j.send(Event::JamStarted(Err((false, e.to_string())))),
+            }
+        });
+    }
+    pub fn jam_preview(&self, input: String, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let token = match mystify_core::jam::resolve_jam_token(&input).await {
+                Ok(t) => t,
+                Err(e) => {
+                    j.send(Event::JamPreview(String::new(), Err(e.to_string())));
+                    return;
+                }
+            };
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .session_info(&token, connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamPreview(token, res));
+        });
+    }
+    pub fn jam_join(
+        &self,
+        token: String,
+        local_device_id: String,
+        mode: mystify_core::jam::JamJoinMode,
+        connection_id: Option<String>,
+    ) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .join_session(&token, &local_device_id, mode, connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamJoined(res));
+        });
+    }
+    pub fn jam_end(&self, session_id: String, local_device_id: Option<String>, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .end_session(&session_id, local_device_id.as_deref(), connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamEnded(res));
+        });
+    }
+    pub fn jam_leave(&self, session_id: String, local_device_id: Option<String>, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .leave_session(&session_id, local_device_id.as_deref(), connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamLeft(res));
+        });
+    }
+    pub fn jam_kick(
+        &self,
+        session_id: String,
+        member_id: String,
+        local_device_id: Option<String>,
+        connection_id: Option<String>,
+    ) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .kick_member(
+                    &session_id,
+                    &member_id,
+                    local_device_id.as_deref(),
+                    connection_id.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamKicked(member_id, res));
+        });
+    }
+    pub fn jam_set_queue_only(&self, queue_only: bool, connection_id: Option<String>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let res = client
+                .set_queue_only_mode(queue_only, connection_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            j.send(Event::JamQueueOnly(queue_only, res));
+        });
+    }
+    pub fn jam_invite_link(&self, session: mystify_core::jam::JamSession) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let client = mystify_core::jam::JamClient::new(j.api.clone());
+            let link = client.generate_invite_link(&session).await;
+            j.send(Event::JamInviteLink(link));
         });
     }
     /// Watches Spotify reachability in the background and notifies the UI whenever
@@ -324,6 +475,43 @@ impl Jobs {
             j.send(Event::Page(r, id, data));
         });
     }
+    /// Apply a Discover Weekly choice, then load the complete updated playlist.
+    /// Retry only the read after Spotify already acknowledged the signal.
+    pub fn playlist_signal(&self, uri: String, id: u64, identifier: String, emit: bool) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            #[cfg(feature = "lab")]
+            if let Some(result) = lab::fixture::weekly_signal(&uri, emit.then_some(identifier.as_str())).await {
+                j.send(Event::PlaylistSignal(uri, id, result.map(Arc::new).map_err(|e| discover_weekly::UpdateError {
+                    message: friendly(&e.to_string()), applied: false,
+                })));
+                return;
+            }
+            let result = async {
+                if emit {
+                    tokio::time::timeout(
+                        Duration::from_secs(40),
+                        mystify_core::playlist_signals::emit_playlist_signal(&j.api, &uri, &identifier),
+                    ).await
+                        .map_err(|_| discover_weekly::UpdateError { message: tr("Request timed out. Try again."), applied: false })?
+                        .map_err(|e| discover_weekly::UpdateError { message: friendly(&e.to_string()), applied: false })?;
+                }
+                let route = Route::item(&uri);
+                let page = tokio::time::timeout(Duration::from_secs(40), j.fetch_online(&route)).await
+                    .map_err(|_| discover_weekly::UpdateError { message: tr("Request timed out. Try again."), applied: true })?
+                    .map_err(|e| discover_weekly::UpdateError { message: friendly(&e.to_string()), applied: true })?;
+                if !matches!(&page, Page::List(list) if discover_weekly::confirms(list, &identifier)) {
+                    return Err(discover_weekly::UpdateError {
+                        message: tr("Couldn’t refresh. Showing the previous result."), applied: true,
+                    });
+                }
+                let (user, copy) = (j.user.clone(), page.clone());
+                tokio::task::spawn_blocking(move || page_cache::store(&user, &route, &copy));
+                Ok(Arc::new(page))
+            }.await;
+            j.send(Event::PlaylistSignal(uri, id, result));
+        });
+    }
     pub fn search_more(&self, r: Route, query: String, group: SearchGroup, offset: u64) {
         let j = self.clone();
         tokio::spawn(async move {
@@ -500,6 +688,13 @@ impl Jobs {
                 let path = local_files::path_for_uri(uri)?;
                 return local_files::cover_art_for_path(&path);
             }
+            if let Some(raw) = url.strip_prefix("mystify-import-art:") {
+                let path = std::path::Path::new(raw);
+                if local_files::is_audio_file(path) {
+                    return local_files::cover_art_for_path(path);
+                }
+                return std::fs::read(path).ok().filter(|b| !b.is_empty());
+            }
             let (raw, root) = if let Some(raw) = url.strip_prefix("mystify-cover:") {
                 (raw, mystify_core::user_data::data_dir().join("covers"))
             } else if let Some(raw) = url.strip_prefix("mystify-ext-asset:") {
@@ -569,10 +764,34 @@ impl Jobs {
                     backdrop,
                 ))
             };
+            let is_local_art = url.starts_with(local_files::LOCAL_ART_PREFIX)
+                || url.starts_with("mystify-import-art:")
+                || url.starts_with("mystify-cover:")
+                || url.starts_with("mystify-ext-asset:")
+                || url.starts_with(themes::PICTURE);
+            if is_local_art {
+                static LOCAL_ART_LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> =
+                    std::sync::OnceLock::new();
+                let limit = LOCAL_ART_LIMIT.get_or_init(|| tokio::sync::Semaphore::new(4));
+                let Ok(_permit) = limit.acquire().await else {
+                    return;
+                };
+                let disk_url = url.clone();
+                let local_result = tokio::task::spawn_blocking(move || {
+                    let bytes = local_cover_bytes(&disk_url)?;
+                    decode(bytes, None)
+                })
+                .await
+                .ok()
+                .flatten();
+                // Missing local covers must never fall through to HTTP or keep retrying.
+                j.send(Event::Art(url, local_result.ok_or(true), true));
+                return;
+            }
             let disk_url = url.clone();
             // Load and decode a cached cover in a single blocking job to avoid an extra thread hop.
             let cached_result = tokio::task::spawn_blocking(move || {
-                let bytes = local_cover_bytes(&disk_url).or_else(|| cover_cache::load(&disk_url))?;
+                let bytes = cover_cache::load(&disk_url)?;
                 Some(decode(bytes, None))
             })
             .await
@@ -692,6 +911,157 @@ impl Jobs {
     pub fn pick_theme(&self) {
         let j = self.clone();
         tokio::task::spawn_blocking(move || j.send(Event::PickedTheme(native::pick_theme())));
+    }
+    pub fn pick_import_audio(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let paths: Vec<PathBuf> = native::pick_audio_files()
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| local_files::is_audio_file(p))
+                .collect();
+            if paths.len() > crate::session::MAX_IMPORT_BATCH {
+                j.send(Event::ImportTooManyFiles);
+                return;
+            }
+            let drafts: Vec<menus::ImportDraft> = paths
+                .into_iter()
+                .map(|path| {
+                    let meta = mystify_core::cloud_import::probe_import_metadata(&path);
+                    let cover_bytes = local_files::cover_art_for_path(&path).map(Arc::new);
+                    let cover_art = if cover_bytes.is_some() {
+                        ImageSet {
+                            sources: vec![mystify_core::catalog::ImageSource {
+                                url: format!("mystify-import-art:{}", path.display()),
+                                width: None,
+                                height: None,
+                            }],
+                        }
+                    } else {
+                        ImageSet::default()
+                    };
+                    menus::ImportDraft {
+                        path,
+                        title: meta.title,
+                        artist: meta.artist,
+                        album: meta.album,
+                        description: meta.description.unwrap_or_default(),
+                        duration_ms: meta.duration_ms,
+                        is_explicit: meta.is_explicit,
+                        cover_bytes,
+                        cover_art,
+                    }
+                })
+                .collect();
+            j.send(Event::PickedImportAudio(drafts));
+        });
+    }
+    pub fn pick_import_cover(&self, idx: usize) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let picked = native::pick_image().and_then(|p| {
+                let path = PathBuf::from(&p);
+                let bytes = std::fs::read(&path).ok()?;
+                if bytes.is_empty() {
+                    return None;
+                }
+                let art = ImageSet {
+                    sources: vec![mystify_core::catalog::ImageSource {
+                        url: format!("mystify-import-art:{p}"),
+                        width: None,
+                        height: None,
+                    }],
+                };
+                Some((Arc::new(bytes), art))
+            });
+            j.send(Event::PickedImportCover(idx, picked));
+        });
+    }
+    pub fn fetch_import_quota(&self) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let q = mystify_core::cloud_import::fetch_quota(&j.api).await.ok();
+            j.send(Event::ImportQuota(q));
+        });
+    }
+    pub fn import_local_batch(&self, items: Vec<menus::ImportDraft>) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let total = items.len();
+            let mut succeeded = 0usize;
+            let mut last_err: Option<String> = None;
+            for (i, item) in items.into_iter().enumerate() {
+                let title = if item.title.trim().is_empty() {
+                    item.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Untitled")
+                        .to_string()
+                } else {
+                    item.title.trim().to_string()
+                };
+                let prefix = if total > 1 {
+                    format!("({}/{}) {title}", i + 1, total)
+                } else {
+                    title.clone()
+                };
+                let meta = mystify_core::cloud_import::ImportMetadata {
+                    title,
+                    artist: item.artist.trim().to_string(),
+                    album: item.album.trim().to_string(),
+                    duration_ms: item.duration_ms,
+                    is_explicit: item.is_explicit,
+                    description: (!item.description.trim().is_empty())
+                        .then(|| item.description.trim().to_string()),
+                };
+                let j_prog = j.clone();
+                let j_pub = j.clone();
+                let cover_bytes = item
+                    .cover_bytes
+                    .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
+                let res = mystify_core::cloud_import::import_local_file(
+                    &j.api,
+                    &item.path,
+                    &meta,
+                    cover_bytes,
+                    move |stage| {
+                        j_prog.send(Event::ImportProgress(format!("{prefix}: {stage}")));
+                    },
+                    move || {
+                        j_pub.send(Event::ImportRefresh);
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string());
+                match res {
+                    Ok(_) => succeeded += 1,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            j.send(Event::ImportBatchDone(succeeded, total, last_err));
+            if succeeded > 0 {
+                let q = mystify_core::cloud_import::fetch_quota(&j.api).await.ok();
+                j.send(Event::ImportQuota(q));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                j.send(Event::ImportRefresh);
+            }
+        });
+    }
+    pub fn delete_imported_audio(&self, episode_uri: String, title: String) {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let res = mystify_core::cloud_import::delete_imported_episode(&j.api, &episode_uri)
+                .await
+                .map_err(|e| e.to_string());
+            let ok = res.is_ok();
+            j.send(Event::ImportDeleted(episode_uri, title, res));
+            if ok {
+                let q = mystify_core::cloud_import::fetch_quota(&j.api).await.ok();
+                j.send(Event::ImportQuota(q));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                j.send(Event::ImportRefresh);
+            }
+        });
     }
     /// Looks for Google Cast devices until `stop`.
     pub fn find_speakers(&self, stop: Arc<AtomicBool>, before: Vec<cast::Speaker>) {

@@ -36,6 +36,15 @@ fn printed_path(out: std::process::Output) -> Option<String> {
 
 #[cfg(windows)]
 fn run_dialog(options: FILEOPENDIALOGOPTIONS) -> Option<String> {
+    run_dialog_filtered(options, None)
+}
+
+#[cfg(windows)]
+fn run_dialog_filtered(
+    options: FILEOPENDIALOGOPTIONS,
+    filter: Option<(&str, &str)>,
+) -> Option<String> {
+    let filter_owned = filter.map(|(n, s)| (n.to_string(), s.to_string()));
     // A fresh STA avoids inheriting a media worker's MTA.
     std::thread::spawn(move || unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
@@ -43,6 +52,16 @@ fn run_dialog(options: FILEOPENDIALOGOPTIONS) -> Option<String> {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+        if let Some((name, spec)) = filter_owned {
+            let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let spec_w: Vec<u16> = spec.encode_utf16().chain(std::iter::once(0)).collect();
+            let types = [Common::COMDLG_FILTERSPEC {
+                pszName: windows::core::PCWSTR(name_w.as_ptr()),
+                pszSpec: windows::core::PCWSTR(spec_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&types);
+            let _ = dialog.SetFileTypeIndex(1);
+        }
         dialog.Show(None).ok()?;
         let path = dialog
             .GetResult()
@@ -56,6 +75,64 @@ fn run_dialog(options: FILEOPENDIALOGOPTIONS) -> Option<String> {
     .join()
     .ok()
     .flatten()
+}
+
+#[cfg(windows)]
+fn run_multi_dialog_filtered(
+    options: FILEOPENDIALOGOPTIONS,
+    filter: Option<(&str, &str)>,
+) -> Vec<String> {
+    let filter_owned = filter.map(|(n, s)| (n.to_string(), s.to_string()));
+    std::thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().is_err() {
+            return Vec::new();
+        }
+        let _apt = Apartment;
+        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(
+            &FileOpenDialog,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return Vec::new();
+        };
+        if dialog
+            .SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        if let Some((name, spec)) = filter_owned {
+            let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let spec_w: Vec<u16> = spec.encode_utf16().chain(std::iter::once(0)).collect();
+            let types = [Common::COMDLG_FILTERSPEC {
+                pszName: windows::core::PCWSTR(name_w.as_ptr()),
+                pszSpec: windows::core::PCWSTR(spec_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&types);
+            let _ = dialog.SetFileTypeIndex(1);
+        }
+        if dialog.Show(None).is_err() {
+            return Vec::new();
+        }
+        let Ok(items) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = items.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = items.GetItemAt(i) {
+                if let Ok(path) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(text) = path.to_string() {
+                        out.push(text);
+                    }
+                    CoTaskMemFree(Some(path.0.cast()));
+                }
+            }
+        }
+        out
+    })
+    .join()
+    .unwrap_or_default()
 }
 
 pub fn pick_folder() -> Option<String> {
@@ -74,7 +151,10 @@ pub fn pick_folder() -> Option<String> {
 
 pub fn pick_image() -> Option<String> {
     #[cfg(windows)]
-    return run_dialog(FOS_FILEMUSTEXIST);
+    return run_dialog_filtered(
+        FOS_FILEMUSTEXIST,
+        Some(("Image files", "*.png;*.jpg;*.jpeg;*.webp")),
+    );
     #[cfg(target_os = "macos")]
     return run_dialog(r#"choose file with prompt "Choose cover image""#);
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -106,6 +186,36 @@ pub fn pick_theme() -> Option<String> {
         &["--file-selection", "--file-filter=Themes | *.css"],
         &["--getopenfilename", ".", "*.css"],
     )
+}
+
+pub fn pick_audio_files() -> Vec<String> {
+    #[cfg(windows)]
+    return run_multi_dialog_filtered(
+        FOS_FILEMUSTEXIST,
+        Some((
+            "Audio files",
+            "*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.oga;*.wav;*.opus",
+        )),
+    );
+    #[cfg(target_os = "macos")]
+    return run_dialog(r#"choose file with prompt "Choose audio file to import""#)
+        .into_iter()
+        .collect();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let single = run_dialog(
+            &[
+                "--file-selection",
+                "--file-filter=Audio | *.mp3 *.m4a *.aac *.flac *.ogg *.oga *.wav *.opus",
+            ],
+            &[
+                "--getopenfilename",
+                ".",
+                "*.mp3 *.m4a *.aac *.flac *.ogg *.oga *.wav *.opus",
+            ],
+        );
+        single.into_iter().collect()
+    }
 }
 
 /// Puts a picture on the clipboard.

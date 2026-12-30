@@ -12,7 +12,7 @@ use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     UI::{
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -80,13 +80,71 @@ pub fn native_frame(w: &Window, enabled: bool) {
                         (&corner as *const i32).cast(),
                         std::mem::size_of::<i32>() as u32,
                     );
+                    let border: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as isize,
+                        34, // DWMWA_BORDER_COLOR
+                        (&border as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
                 } else {
                     let _ = RemoveWindowSubclass(hwnd, Some(test_frame), 1);
+                    // True edge-to-edge fullscreen: disable Windows 11 rounded corners and 1px DWM border.
+                    let corner: i32 = 1; // DWMWCP_DONOTROUND
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as isize,
+                        33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                        (&corner as *const i32).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    let border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as isize,
+                        34, // DWMWA_BORDER_COLOR
+                        (&border as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
                 }
             }
         }
     }
 }
+
+/// Ensures borderless fullscreen spans the full monitor rect edge-to-edge on Windows
+/// without leaving thin DWM borders or work-area gaps after transitioning from maximized state.
+#[cfg(windows)]
+pub fn snap_fullscreen(w: &Window) {
+    if let Ok(handle) = w.window_handle() {
+        if let RawWindowHandle::Win32(raw) = handle.as_raw() {
+            let hwnd = HWND(raw.hwnd.get() as _);
+            unsafe {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        let m = mi.rcMonitor;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            m.left,
+                            m.top,
+                            m.right - m.left,
+                            m.bottom - m.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn snap_fullscreen(_w: &Window) {}
 
 /// The page reaches under a clear title bar, which the traffic lights share with an empty toolbar.
 /// Full screen goes without the toolbar: there it would lie over the page.
@@ -150,6 +208,30 @@ fn title_bar(w: &Window, clear: bool, toolbar: bool) {
 pub fn native_frame(_w: &Window, _enabled: bool) {}
 
 #[cfg(windows)]
+unsafe fn fit_maximized_to_work_area(hwnd: HWND, hint: Option<&RECT>) {
+    let mon = match hint {
+        Some(r) => MonitorFromRect(r, MONITOR_DEFAULTTONEAREST),
+        None => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        let work = mi.rcWork;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            work.left,
+            work.top,
+            work.right - work.left,
+            work.bottom - work.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn test_frame(
     hwnd: HWND,
     msg: u32,
@@ -161,28 +243,35 @@ unsafe extern "system" fn test_frame(
     if msg == WM_NCDESTROY {
         let _ = RemoveWindowSubclass(hwnd, Some(test_frame), id);
     }
+    if msg == WM_GETMINMAXINFO && lp.0 != 0 {
+        let res = DefSubclassProc(hwnd, msg, wp, lp);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+            let work = mi.rcWork;
+            let full = mi.rcMonitor;
+            mmi.ptMaxPosition.x = work.left - full.left;
+            mmi.ptMaxPosition.y = work.top - full.top;
+            mmi.ptMaxSize.x = work.right - work.left;
+            mmi.ptMaxSize.y = work.bottom - work.top;
+        }
+        return res;
+    }
+    if msg == WM_EXITSIZEMOVE && IsZoomed(hwnd).as_bool() {
+        let res = DefSubclassProc(hwnd, msg, wp, lp);
+        fit_maximized_to_work_area(hwnd, None);
+        return res;
+    }
     if msg == WM_DPICHANGED && lp.0 != 0 {
         let was_zoomed = IsZoomed(hwnd).as_bool();
         let suggested = *(lp.0 as *const RECT);
         let res = DefSubclassProc(hwnd, msg, wp, lp);
         if was_zoomed && IsZoomed(hwnd).as_bool() {
-            let mon = MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let work = mi.rcWork;
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    work.left,
-                    work.top,
-                    work.right - work.left,
-                    work.bottom - work.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
+            fit_maximized_to_work_area(hwnd, Some(&suggested));
         }
         return res;
     }

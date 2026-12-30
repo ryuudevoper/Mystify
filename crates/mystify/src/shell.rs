@@ -413,8 +413,17 @@ impl Desk {
             hint.or(color).unwrap_or(0x9a60ac),
             self.look.light,
             motion,
+            self.extra.moving_background_style,
         );
     }
+    fn in_lyrics_or_fullscreen(&self) -> bool {
+        self.v.expanded
+            || self.v.fullscreen
+            || self.v.lyrics_open
+            || self.v.pane == Pane::Lyrics
+            || matches!(self.route, Route::Lyrics(_))
+    }
+
     pub fn shell(&mut self, ctx: &mut Context, g: ImageId) {
         #[cfg(feature = "lab")]
         self.lab_keys(ctx);
@@ -425,7 +434,10 @@ impl Desk {
         self.theme_step(ctx);
         self.look.apply(ctx);
         self.extra.graphics.apply(ctx, self.extra.eco, self.extra.reduce);
-        let dyn_accent = if self.extra.dynamic_accent {
+        let in_focus_view = self.in_lyrics_or_fullscreen();
+        let dyn_active = self.extra.dynamic_accent
+            && (self.extra.dynamic_theme_scope == DynamicThemeScope::WholeApp || in_focus_view);
+        let dyn_accent = if dyn_active {
             let target = self
                 .audio
                 .now_playing
@@ -453,6 +465,25 @@ impl Desk {
             self.v.dynamic_accent_color = None;
             None
         };
+        let target_cover = self
+            .audio
+            .now_playing
+            .as_ref()
+            .map(|t| self.cover_color(Some((&t.art, t.color))));
+        match (self.v.dynamic_cover_color, target_cover) {
+            (Some(cur), Some(goal)) if !ctx.theme.reduce_motion => {
+                let next = cur.lerp(goal, (ctx.dt * 5.0).clamp(0.06, 1.0));
+                if (next.r - goal.r).abs() + (next.g - goal.g).abs() + (next.b - goal.b).abs() > 0.008 {
+                    ctx.request_repaint();
+                    self.v.dynamic_cover_color = Some(next);
+                } else {
+                    self.v.dynamic_cover_color = Some(goal);
+                }
+            }
+            (_, goal) => {
+                self.v.dynamic_cover_color = goal;
+            }
+        }
         css::set_dynamic_accent(dyn_accent);
         css::apply_to_context(ctx, ACCENT);
         if !css::spotify() {
@@ -464,6 +495,21 @@ impl Desk {
             if let Some(opacity) = self.extra.glass_opacity {
                 ctx.theme.glass_tint = opacity.clamp(0., 1.);
             }
+            if let Some(tint_strength) = self.extra.glass_tint_strength {
+                let k = tint_strength.clamp(0., 1.);
+                if k > 0.005 {
+                    let base = accent_color();
+                    let blend = |cur: Option<Color>, alpha: f32| {
+                        let c = base.fade(alpha);
+                        Some(match cur {
+                            Some(prev) => prev.lerp(c, k),
+                            None => c,
+                        })
+                    };
+                    ctx.theme.thick.tint = blend(ctx.theme.thick.tint, (k * 0.28).clamp(0., 0.35));
+                    ctx.theme.regular.tint = blend(ctx.theme.regular.tint, (k * 0.22).clamp(0., 0.28));
+                }
+            }
         }
         phone::cover_edges(ctx);
         #[cfg(target_os = "android")]
@@ -473,14 +519,23 @@ impl Desk {
             android::needs(lying, lying && self.audio.is_playing(), tilt)
         }
         let desktop = self.desktop_background(ctx, true);
+        let scope_blocks_backdrop = self.extra.dynamic_accent
+            && self.extra.dynamic_theme_scope == DynamicThemeScope::LyricsAndFullscreen
+            && !in_focus_view;
         if css::spotify() {
             let all = ctx.screen;
             if !desktop {
-                ctx.background().fill(all, 0., css::active().bg_top.unwrap_or(Color::BLACK));
+                let base_bg = css::active().bg_top.unwrap_or(Color::BLACK);
+                ctx.background().fill(all, 0., base_bg);
                 if let Some((art, dim)) = self.background_picture() {
                     self.art.custom_wallpaper(ctx, &self.jobs, &art, dim);
-                } else if self.cover_backdrop() {
+                } else if self.cover_backdrop() && !scope_blocks_backdrop {
                     self.backdrop(ctx, g);
+                } else if dyn_active && self.extra.dynamic_theme_scope == DynamicThemeScope::WholeApp {
+                    if let Some(cover_bg) = self.v.dynamic_cover_color {
+                        let top = base_bg.lerp(cover_bg, if css::light() { 0.16 } else { 0.32 });
+                        ctx.background().gradient(all, 0., top, base_bg, vec2(0.25, 1.));
+                    }
                 }
             }
             if self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.spotify_layout(ctx) }
@@ -492,14 +547,15 @@ impl Desk {
                 ctx.background().fill(all, 0., css::active().bg_top.unwrap_or(Color::hex(0x141419)));
                 if !self.art.custom_wallpaper(ctx, &self.jobs, &art, dim)
                     && self.extra.graphics != Graphics::Off
+                    && !scope_blocks_backdrop
                 {
                     self.backdrop(ctx, g);
                 }
-            } else if css::active().bg_bottom.is_some() && themes::is_own(&self.extra.theme) && self.extra.graphics == Graphics::Off {
+            } else if css::active().bg_bottom.is_some() && themes::is_own(&self.extra.theme) && (self.extra.graphics == Graphics::Off || scope_blocks_backdrop) {
                 let all = ctx.screen;
                 let theme = css::active();
                 ctx.background().gradient(all, 0., theme.bg_top.unwrap_or(Color::BLACK), theme.bg_bottom.unwrap_or(Color::BLACK), vec2(0.25, 1.));
-            } else if self.extra.graphics == Graphics::Off {
+            } else if self.extra.graphics == Graphics::Off || scope_blocks_backdrop {
                 let all = ctx.screen;
                 ctx.background().fill(all, 0., css::active().bg_top.unwrap_or(Color::hex(0x141419)));
             } else {
@@ -702,7 +758,8 @@ impl Desk {
         self.recent_searches(ctx);
         self.library_menu(ctx);
         self.rail_menu(ctx);
-        self.more_menu(ctx, if expand > 0.5 { f32::MAX } else { bar_w })
+        self.more_menu(ctx, if expand > 0.5 { f32::MAX } else { bar_w });
+        self.pitch_popup(ctx)
     }
     /// Folds the library where the window has no room for it. `most` is what it may take while no
     /// side panel is open. Returns its edge, unless that is stuck, and the room there is for it.
@@ -1153,6 +1210,15 @@ impl Desk {
         self.v.search_at = None;
         self.v.search_history_open = false;
         let q = self.v.query.trim().to_owned();
+        if mystify_core::jam::parse_jam_link(&q, false).is_some() {
+            ui.ctx.set_focus(None);
+            self.v.query.clear();
+            self.v.pane = Pane::Connect;
+            self.v.jam.join_input = q;
+            self.v.jam.join_box_open = true;
+            self.preview_jam_link(ui.ctx);
+            return;
+        }
         if let Some(route) = Route::link(&q) {
             ui.ctx.set_focus(None);
             self.go(route)

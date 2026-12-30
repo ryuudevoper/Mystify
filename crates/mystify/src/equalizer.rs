@@ -235,6 +235,7 @@ impl Extras {
         let mut cfg = self.profile().curve.config(self.eq_enabled);
         cfg.effect = EqEffect::from_index(self.eq_effect as usize);
         cfg.pitch_semitones = self.pitch_semitones_sanitized();
+        cfg.pitch_current_only = self.pitch_current_only;
         cfg
     }
     pub fn pitch_semitones_sanitized(&self) -> f32 {
@@ -905,10 +906,15 @@ impl Desk {
         let foot = sub(inner, 0., 272., w, 30.);
         let vis_label = tr("Visualizer");
         let vis_w = (ui.ctx.measure(vis_label, 12.5, Weight::Semibold).x + 28.).max(80.);
-        if chip(ui, "stage-eq-visualizer", sub(foot, 0., 0., vis_w, 28.), vis_label, 12.5, self.extra.stage_visualizer) {
-            self.extra.stage_visualizer ^= true;
-            if !self.extra.stage_visualizer {
+        if chip(ui, "stage-eq-visualizer", sub(foot, 0., 0., vis_w, 28.), vis_label, 12.5, self.extra.stage_visualizer && self.extra.visualizer_style != VisualizerStyle::Off) {
+            if self.extra.stage_visualizer && self.extra.visualizer_style != VisualizerStyle::Off {
+                self.extra.stage_visualizer = false;
                 self.v.stage.vis_levels.clear();
+            } else {
+                self.extra.stage_visualizer = true;
+                if self.extra.visualizer_style == VisualizerStyle::Off {
+                    self.extra.visualizer_style = VisualizerStyle::Bars;
+                }
             }
             persist = true;
         }
@@ -948,9 +954,15 @@ impl Desk {
         }
     }
 
-    /// Optional subtle ambient live frequency visualizer along the bottom edge of Full-Screen Mode.
+    /// Optional live audio frequency visualizer in Full-Screen Mode (Ring, Bars, Wave, or Mirror).
     pub fn stage_visualizer(&mut self, ui: &mut Ui, a: Rect, tint: Color) {
-        if !self.extra.stage_visualizer || self.remote_target().is_some() || a.width() < 120. || a.height() < 120. {
+        let style = self.extra.visualizer_style;
+        if !self.extra.stage_visualizer
+            || style == VisualizerStyle::Off
+            || self.remote_target().is_some()
+            || a.width() < 120.
+            || a.height() < 120.
+        {
             self.v.stage.vis_levels.clear();
             return;
         }
@@ -978,38 +990,153 @@ impl Desk {
         if awake <= 0.005 {
             return;
         }
+        let color_mode = self.extra.visualizer_color;
+        let palette = |u: f32| visualizer_palette_color(color_mode, tint, u);
+        let mut levels = [0.0_f32; BARS];
+        for (i, &v) in self.v.stage.vis_levels.iter().enumerate() {
+            let target = if live { v } else { 0. };
+            levels[i] = if self.extra.reduce || self.extra.lighter_animations() {
+                target * awake
+            } else {
+                ui.ctx.animate(ui.make_id(("stage-vis", i)), target, Tuning::new(0.18, 0.95)) * awake
+            }
+            .clamp(0., 1.);
+        }
+
         let max_h = (a.height() * 0.16).clamp(34., 96.);
         let span_w = (a.width() * 0.92).min(1180.);
         let left = a.center().x - span_w * 0.5;
         let floor = a.bottom();
         let pitch = span_w / BARS as f32;
         let bar_w = (pitch * 0.48).clamp(2.5, 9.);
-        for (i, &v) in self.v.stage.vis_levels.iter().enumerate() {
-            let u = (i as f32 + 0.5) / BARS as f32;
-            let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
-            let target = if live { v } else { 0. };
-            let level = if self.extra.reduce || self.extra.lighter_animations() {
-                target * awake
-            } else {
-                ui.ctx.animate(ui.make_id(("stage-vis", i)), target, Tuning::new(0.18, 0.95)) * awake
+
+        match style {
+            VisualizerStyle::Off => {}
+            VisualizerStyle::Bars => {
+                for (i, &level) in levels.iter().enumerate() {
+                    let u = (i as f32 + 0.5) / BARS as f32;
+                    let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
+                    let height = (level * max_h * taper).max(2. * taper * awake);
+                    let x = left + (i as f32 + 0.5) * pitch;
+                    let base = palette(u);
+                    let top_col = base.lerp(WHITE, 0.32).fade((0.10 + 0.30 * level) * taper);
+                    let bot_col = base.fade(0.02 * taper);
+                    ui.painter().gradient(
+                        rect(x - bar_w * 0.5, floor - height, bar_w, height),
+                        Corner::Capsule,
+                        top_col,
+                        bot_col,
+                        vec2(0., 1.),
+                    );
+                }
             }
-            .clamp(0., 1.);
-            let height = (level * max_h * taper).max(2. * taper * awake);
-            let x = left + (i as f32 + 0.5) * pitch;
-            let top_col = tint.lerp(WHITE, 0.36).fade((0.08 + 0.28 * level) * taper);
-            let bot_col = tint.fade(0.02 * taper);
-            ui.painter().gradient(
-                rect(x - bar_w * 0.5, floor - height, bar_w, height),
-                Corner::Capsule,
-                top_col,
-                bot_col,
-                vec2(0., 1.),
-            );
+            VisualizerStyle::Mirror => {
+                let mid_y = floor - max_h * 0.56;
+                for (i, &level) in levels.iter().enumerate() {
+                    let u = (i as f32 + 0.5) / BARS as f32;
+                    let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
+                    let half = (level * max_h * 0.52 * taper).max(1.5 * taper * awake);
+                    let x = left + (i as f32 + 0.5) * pitch;
+                    let base = palette(u);
+                    let top_col = base.lerp(WHITE, 0.34).fade((0.12 + 0.32 * level) * taper);
+                    let mid_col = base.fade((0.06 + 0.16 * level) * taper);
+                    ui.painter().gradient(
+                        rect(x - bar_w * 0.5, mid_y - half, bar_w, half),
+                        Corner::Capsule,
+                        top_col,
+                        mid_col,
+                        vec2(0., 1.),
+                    );
+                    ui.painter().gradient(
+                        rect(x - bar_w * 0.5, mid_y, bar_w, half),
+                        Corner::Capsule,
+                        mid_col,
+                        base.fade(0.02 * taper),
+                        vec2(0., 1.),
+                    );
+                }
+            }
+            VisualizerStyle::Wave => {
+                let mut prev: Option<Vec2> = None;
+                for (i, &level) in levels.iter().enumerate() {
+                    let u = (i as f32 + 0.5) / BARS as f32;
+                    let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
+                    let height = (level * max_h * taper).max(2. * taper * awake);
+                    let x = left + (i as f32 + 0.5) * pitch;
+                    let pt = vec2(x, floor - height);
+                    let base = palette(u);
+                    // Soft ribbon fill underneath the wave.
+                    ui.painter().gradient(
+                        rect(x - pitch * 0.52, pt.y, pitch * 1.04, height),
+                        0.,
+                        base.fade((0.05 + 0.16 * level) * taper),
+                        base.fade(0.0),
+                        vec2(0., 1.),
+                    );
+                    if let Some(p0) = prev {
+                        let stroke = base.lerp(WHITE, 0.38).fade((0.18 + 0.42 * level) * taper);
+                        ui.painter().line(p0, pt, 2.4, stroke);
+                    }
+                    prev = Some(pt);
+                }
+            }
+            VisualizerStyle::Ring => {
+                let center = a.center();
+                let base_r = (a.width().min(a.height()) * 0.24).clamp(72., 220.);
+                let max_spoke = (base_r * 0.38).clamp(24., 78.);
+                let mut p = ui.painter();
+                for (i, &level) in levels.iter().enumerate() {
+                    let u = i as f32 / BARS as f32;
+                    let angle = u * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let dir = vec2(angle.cos(), angle.sin());
+                    let spoke = (level * max_spoke).max(3. * awake);
+                    let inner = center + dir * base_r;
+                    let outer = center + dir * (base_r + spoke);
+                    let base = palette(u);
+                    let col = base.lerp(WHITE, 0.30).fade(0.10 + 0.34 * level);
+                    p.line(inner, outer, 3.0, col);
+                }
+            }
         }
     }
 }
+
+fn visualizer_palette_color(mode: VisualizerColor, cover_tint: Color, u: f32) -> Color {
+    match mode {
+        VisualizerColor::Cover => cover_tint,
+        VisualizerColor::White => WHITE,
+        VisualizerColor::Rainbow => hsv_rgb(u.rem_euclid(1.0), 0.85, 1.0),
+        VisualizerColor::Sunset => {
+            let t = u.clamp(0., 1.);
+            let coral = Color::hex(0xff4b7d);
+            let orange = Color::hex(0xff8a3d);
+            let gold = Color::hex(0xffd166);
+            if t < 0.5 {
+                coral.lerp(orange, t * 2.)
+            } else {
+                orange.lerp(gold, (t - 0.5) * 2.)
+            }
+        }
+    }
+}
+
+fn hsv_rgb(h: f32, s: f32, v: f32) -> Color {
+    let h6 = h * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - (h6 % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h6 as i32 {
+        0 => (c, x, 0.),
+        1 => (x, c, 0.),
+        2 => (0., c, x),
+        3 => (0., x, c),
+        4 => (x, 0., c),
+        _ => (c, 0., x),
+    };
+    Color::rgba(r + m, g + m, b + m, 1.0)
+}
 /// A switch that also takes clicks on the rest of `a`: alone it is only 27 high.
-fn switch(ui: &mut Ui, key: &str, a: Rect, on: &mut bool, label: &str) -> bool {
+pub(crate) fn switch(ui: &mut Ui, key: &str, a: Rect, on: &mut bool, label: &str) -> bool {
     let before = *on;
     let line = ui.interact(ui.make_id((key, "line")), a, Sense::Click);
     if line.hovered {
@@ -1180,7 +1307,180 @@ fn piano_key_semitones(pc: usize, _current: f32) -> f32 {
     delta as f32
 }
 
+pub(crate) fn pitch_short_label(semitones: f32) -> String {
+    format!("{} st", signed(semitones))
+}
+
 impl Desk {
+    /// Floating quick-access Piano Shifter popup anchored directly above the playback bar.
+    pub fn pitch_popup(&mut self, ctx: &mut Context) {
+        let id = Self::pitch_popup_id();
+        if !ctx.popup_open(id) {
+            return;
+        }
+        let anchor = if self.v.pitch_anchor.width() > 0. {
+            self.v.pitch_anchor
+        } else {
+            self.v.more
+        };
+        let popup_anchor = anchor.translate(vec2(0., -10.));
+        rust_glass::widgets::popup::popup(ctx, id, popup_anchor, 306., |ui| {
+            let before = (
+                self.extra.pitch_semitones_sanitized(),
+                self.extra.pitch_minor,
+                self.extra.pitch_current_only,
+            );
+            let mut st = before.0;
+            let shifted = st.abs() >= 0.05;
+            let pc = pitch_class(st);
+            let cam = if self.extra.pitch_minor {
+                CAMELOT_MINOR[pc]
+            } else {
+                CAMELOT_MAJOR[pc]
+            };
+            let key_title = format!(
+                "{} {}",
+                NOTE_NAMES[pc],
+                if self.extra.pitch_minor { tr("Minor") } else { tr("Major") }
+            );
+
+            // Header: musical key + Camelot pill + Major/Minor toggle.
+            let head = row(ui, 36.);
+            let cam_w = (ui.ctx.measure(cam, 12., Weight::Bold).x + 14.).max(32.);
+            let cam_rect = sub(head, head.width() - cam_w, 6., cam_w, 24.);
+            ui.painter().fill(
+                cam_rect,
+                6.,
+                if shifted { accent_color() } else { tone(0.14) },
+            );
+            center(
+                ui,
+                cam_rect,
+                cam,
+                12.,
+                Weight::Bold,
+                if shifted { ink_color() } else { WHITE },
+            );
+            let scale_lbl = if self.extra.pitch_minor { "Min" } else { "Maj" };
+            let scale_rect = sub(head, head.width() - cam_w - 46., 6., 40., 24.);
+            if pill(ui, "pop-pitch-scale", scale_rect, scale_lbl, None, self.extra.pitch_minor) {
+                self.extra.pitch_minor ^= true;
+            }
+            let title_w = (head.width() - cam_w - 54.).max(80.);
+            text(ui, sub(head, 2., 0., title_w, 20.), &key_title, 15., Weight::Bold, WHITE);
+            let sub_lbl = if shifted {
+                format!("{} st · {}", signed(st), tr("Pitch shifter"))
+            } else {
+                tr("Original key").to_owned()
+            };
+            text(ui, sub(head, 2., 19., title_w, 16.), &sub_lbl, 11.5, Weight::Medium, MUTED);
+            ui.space(8.);
+
+            // Interactive 12-key piano keyboard.
+            let piano_h = 84.;
+            let piano = row(ui, piano_h);
+            let white_w = piano.width() / 7.;
+            let black_w = white_w * 0.62;
+            let black_h = piano_h * 0.58;
+            let black_rects: Vec<(usize, Rect)> = BLACK_KEYS
+                .iter()
+                .map(|&(kpc, slot)| {
+                    let x = piano.left() + slot * white_w;
+                    (kpc, rect(x, piano.top(), black_w, black_h))
+                })
+                .collect();
+            let pointer_on_black = ui
+                .ctx
+                .input
+                .pointer
+                .is_some_and(|p| black_rects.iter().any(|(_, r)| r.contains(p)));
+            let mut clicked_pc: Option<usize> = None;
+            for (i, &kpc) in WHITE_KEYS.iter().enumerate() {
+                let kr = rect(
+                    piano.left() + i as f32 * white_w + 1.,
+                    piano.top(),
+                    (white_w - 2.).max(12.),
+                    piano_h,
+                );
+                let r = ui.interact(ui.make_id(("pop-piano-key", kpc)), kr, Sense::Click);
+                let selected = pc == kpc && (shifted || kpc == 0);
+                let hovered = r.hovered && !pointer_on_black;
+                if r.clicked && !pointer_on_black {
+                    clicked_pc = Some(kpc);
+                }
+                let bg = if selected {
+                    accent_color().fade(if shifted { 0.92 } else { 0.35 })
+                } else if hovered {
+                    Color::hex(0xebe9f5)
+                } else {
+                    Color::hex(0xe4e2ef)
+                };
+                ui.painter().fill(kr, 6., bg);
+                ui.painter().stroke(kr, 6., 1., Color::black(0.18));
+                let fg = if selected && shifted { ink_color() } else { Color::hex(0x1b1826) };
+                center(ui, rect(kr.left(), kr.bottom() - 20., kr.width(), 16.), NOTE_NAMES[kpc], 11., Weight::Bold, fg);
+            }
+            for &(kpc, kr) in &black_rects {
+                let r = ui.interact(ui.make_id(("pop-piano-key", kpc)), kr, Sense::Click);
+                let selected = pc == kpc && shifted;
+                if r.clicked {
+                    clicked_pc = Some(kpc);
+                }
+                let bg = if selected {
+                    accent_color()
+                } else if r.hovered {
+                    Color::hex(0x343144)
+                } else {
+                    Color::hex(0x181622)
+                };
+                ui.painter().fill(kr, 5., bg);
+                ui.painter().stroke(kr, 5., 1., Color::white(0.12));
+            }
+            if let Some(kpc) = clicked_pc {
+                st = piano_key_semitones(kpc, st);
+            }
+            ui.space(10.);
+
+            // Reset + semitone stepper (- / value / +).
+            let step_row = row(ui, 32.);
+            let reset_w = (ui.ctx.measure(tr("Reset"), 13., Weight::Semibold).x + 26.).max(66.);
+            if pill(ui, "pop-pitch-reset", sub(step_row, 0., 0., reset_w, 32.), tr("Reset"), None, false) {
+                st = 0.;
+            }
+            let right_x = step_row.width() - 106.;
+            if icon(ui, "pop-pitch-minus", sub(step_row, right_x, 0., 32., 32.), Icon::Minus, tr("Pitch down"), false) {
+                st = (st.round() - 1.).clamp(-12., 12.);
+            }
+            center(
+                ui,
+                sub(step_row, right_x + 32., 0., 42., 32.),
+                &signed(st),
+                14.,
+                Weight::Bold,
+                if shifted { accent_color() } else { WHITE },
+            );
+            if icon(ui, "pop-pitch-plus", sub(step_row, right_x + 74., 0., 32., 32.), Icon::Plus, tr("Pitch up"), false) {
+                st = (st.round() + 1.).clamp(-12., 12.);
+            }
+            ui.space(8.);
+
+            // Scope toggle: All tracks vs Current song.
+            let scope_row = row(ui, 30.);
+            let mut all_tracks = !self.extra.pitch_current_only;
+            text(ui, sub(scope_row, 2., 0., scope_row.width() - 56., 30.), tr("All tracks"), 13., Weight::Medium, WHITE);
+            switch(ui, "pop-pitch-all", sub(scope_row, scope_row.width() - 48., 0., 48., 30.), &mut all_tracks, tr("All tracks"));
+            self.extra.pitch_current_only = !all_tracks;
+
+            let after = (st.clamp(-12., 12.), self.extra.pitch_minor, self.extra.pitch_current_only);
+            if (after.0 - before.0).abs() > 0.001 || after.1 != before.1 || after.2 != before.2 {
+                self.extra.pitch_semitones = after.0;
+                self.player.equalizer().configure(self.extra.eq_config());
+                self.save();
+                ui.ctx.request_repaint();
+            }
+        });
+    }
+
     /// Real-time Pitch & Musical Key Shifter with interactive 12-key piano and Camelot notation.
     pub fn pitch_shifter(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
@@ -1370,5 +1670,23 @@ impl Desk {
             }
             ui.ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod visualizer_tests {
+    use super::*;
+
+    #[test]
+    fn visualizer_palette_modes_produce_distinct_colors() {
+        let cover = Color::hex(0x4a90e2);
+        assert_eq!(visualizer_palette_color(VisualizerColor::Cover, cover, 0.25), cover);
+        assert_eq!(visualizer_palette_color(VisualizerColor::White, cover, 0.25), WHITE);
+        let r0 = visualizer_palette_color(VisualizerColor::Rainbow, cover, 0.0);
+        let r1 = visualizer_palette_color(VisualizerColor::Rainbow, cover, 0.5);
+        assert_ne!(r0, r1);
+        let s0 = visualizer_palette_color(VisualizerColor::Sunset, cover, 0.0);
+        let s1 = visualizer_palette_color(VisualizerColor::Sunset, cover, 1.0);
+        assert_ne!(s0, s1);
     }
 }

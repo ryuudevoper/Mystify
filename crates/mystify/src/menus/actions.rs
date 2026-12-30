@@ -122,6 +122,7 @@ impl Desk {
                     self.single(t)
                 }
             }
+            Do::FixLocal(t) => self.fixer_song(&t),
             Do::Queue(next) => {
                 if let Some(t) = self.playable(ctx, song) {
                     self.queue_track_active(t, next);
@@ -160,6 +161,20 @@ impl Desk {
                 }
             }
             Do::ExportCancel => self.cancel_export(ctx),
+            Do::PickImportAudio => {
+                self.open_import_modal(ctx, Vec::new());
+            }
+            Do::ImportLocal(t) => self.import_local_track(ctx, &t),
+            Do::DeleteImported(uri, title) => {
+                if self.v.offline {
+                    ctx.toast(
+                        Some(Icon::WarningCircle),
+                        tr("Connect to the internet to delete imported files"),
+                    );
+                } else {
+                    self.jobs.delete_imported_audio(uri, title);
+                }
+            }
             Do::Extension(run, id) => self.extensions.press_menu(run, id),
             Do::EditProfile(u) => self.open_profile_edit(ctx, &u),
             Do::CopyProfile(u) => {

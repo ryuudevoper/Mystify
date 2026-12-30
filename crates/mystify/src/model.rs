@@ -286,7 +286,7 @@ pub fn apply_playlist_covers(page: &mut Page, covers: &HashMap<String, String>) 
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BarTool {
-    Lyrics, Queue, Details, Devices, Output, Friends, Mini, Full, Song, Canvas, Shuffle, Repeat, Like,
+    Lyrics, Queue, Details, Devices, Output, Friends, Pitch, Mini, Full, Song, Canvas, Shuffle, Repeat, Like,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -503,6 +503,55 @@ impl LibraryView {
         (Self::CompactGrid, "Compact grid", Icon::GridSmall),
         (Self::Grid, "Default grid", Icon::Grid),
     ];
+
+    pub fn is_grid(self) -> bool {
+        matches!(self, Self::Grid | Self::CompactGrid)
+    }
+
+    pub fn toggle_grid(self) -> Self {
+        match self {
+            Self::List => Self::Grid,
+            Self::CompactList => Self::CompactGrid,
+            Self::Grid => Self::List,
+            Self::CompactGrid => Self::CompactList,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct JamUiState {
+    pub session: Option<mystify_core::jam::JamSession>,
+    pub invite_url: Option<String>,
+    pub join_input: String,
+    pub join_mode: mystify_core::jam::JamJoinMode,
+    pub preview: Option<(String, mystify_core::jam::JamSession)>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub started_locally: bool,
+    pub join_box_open: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalMusicTab {
+    #[default]
+    Overview,
+    Songs,
+    Albums,
+    Artists,
+    ForYou,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LocalMusicFocus {
+    #[default]
+    All,
+    Album {
+        album: String,
+        artist: String,
+    },
+    Artist(String),
+    /// A mix of the For you tab, by its name.
+    Mix(String),
 }
 /// Order of the library. Pinned entries stay on top in all of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -620,12 +669,13 @@ pub enum PlaylistSort {
     Title,
     Artist,
     Album,
+    Plays,
     Added,
     Duration,
 }
 impl PlaylistSort {
     pub fn default_desc(self) -> bool {
-        matches!(self, Self::Added)
+        matches!(self, Self::Plays | Self::Added | Self::Duration)
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -641,12 +691,22 @@ impl PlaylistSortSetting {
             desc: key.default_desc(),
         }
     }
+
+    /// Start a column in its usual direction, or reverse the active column.
+    pub fn click_header(self, key: PlaylistSort) -> Self {
+        if self.key == key {
+            Self { key, desc: !self.desc }
+        } else {
+            Self::new(key)
+        }
+    }
 }
-pub const PLAYLIST_SORTS: [PlaylistSort; 6] = [
+pub const PLAYLIST_SORTS: [PlaylistSort; 7] = [
     PlaylistSort::Custom,
     PlaylistSort::Title,
     PlaylistSort::Artist,
     PlaylistSort::Album,
+    PlaylistSort::Plays,
     PlaylistSort::Added,
     PlaylistSort::Duration,
 ];
@@ -667,11 +727,12 @@ impl EpisodeSort {
         }
     }
 }
-pub const LIKED_SORTS: [PlaylistSort; 5] = [
+pub const LIKED_SORTS: [PlaylistSort; 6] = [
     PlaylistSort::Added,
     PlaylistSort::Title,
     PlaylistSort::Artist,
     PlaylistSort::Album,
+    PlaylistSort::Plays,
     PlaylistSort::Duration,
 ];
 pub fn playlist_sort_label(key: PlaylistSort, liked: bool) -> &'static str {
@@ -680,6 +741,7 @@ pub fn playlist_sort_label(key: PlaylistSort, liked: bool) -> &'static str {
         PlaylistSort::Title => tr("Title"),
         PlaylistSort::Artist => tr("Artist"),
         PlaylistSort::Album => tr("Album"),
+        PlaylistSort::Plays => tr("Plays"),
         PlaylistSort::Added if liked => tr("Recently added"),
         PlaylistSort::Added => tr("Added to playlist"),
         PlaylistSort::Duration => tr("Duration"),
@@ -705,6 +767,15 @@ pub fn playlist_sort_order(tracks: &[Track], setting: PlaylistSortSetting) -> Ve
                 let an = a.album.as_ref().map_or("", |x| x.name.as_str());
                 let bn = b.album.as_ref().map_or("", |x| x.name.as_str());
                 an.to_lowercase().cmp(&bn.to_lowercase())
+            }
+            PlaylistSort::Plays => {
+                return match (a.playcount, b.playcount) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(a), Some(b)) if desc => b.cmp(&a),
+                    (Some(a), Some(b)) => a.cmp(&b),
+                };
             }
             PlaylistSort::Added => {
                 return match (a.added_at.is_empty(), b.added_at.is_empty()) {
@@ -770,6 +841,19 @@ impl VolumeLevel {
     }
 }
 
+/// How the blurred album background animates while a song plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BackgroundMotionStyle {
+    #[default]
+    Classic,
+    Fluid,
+}
+
+impl BackgroundMotionStyle {
+    pub const ALL: [(Self, &str); 2] = [(Self::Classic, "Classic"), (Self::Fluid, "Fluid")];
+}
+
+
 /// Optional columns in playlist and album track lists (Title is always first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TrackColumn {
@@ -781,6 +865,15 @@ pub enum TrackColumn {
 
 impl TrackColumn {
     pub const DEFAULT_ORDER: [Self; 4] = [Self::Album, Self::Plays, Self::Added, Self::Time];
+
+    pub fn sort_key(self) -> PlaylistSort {
+        match self {
+            Self::Album => PlaylistSort::Album,
+            Self::Plays => PlaylistSort::Plays,
+            Self::Added => PlaylistSort::Added,
+            Self::Time => PlaylistSort::Duration,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -989,6 +1082,76 @@ impl TrackColumns {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DynamicThemeScope {
+    #[default]
+    WholeApp,
+    LyricsAndFullscreen,
+}
+
+impl DynamicThemeScope {
+    pub const ALL: [(Self, &'static str); 2] = [
+        (Self::WholeApp, "Whole app"),
+        (Self::LyricsAndFullscreen, "Lyrics & full-screen"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VisualizerStyle {
+    Ring,
+    #[default]
+    Bars,
+    Wave,
+    Mirror,
+    Off,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Ring, "Ring"),
+        (Self::Bars, "Bars"),
+        (Self::Wave, "Wave"),
+        (Self::Mirror, "Mirror"),
+        (Self::Off, "Off"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VisualizerColor {
+    #[default]
+    Cover,
+    White,
+    Rainbow,
+    Sunset,
+}
+
+impl VisualizerColor {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Cover, "Cover"),
+        (Self::White, "White"),
+        (Self::Rainbow, "Rainbow"),
+        (Self::Sunset, "Sunset"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoverShape {
+    #[default]
+    Rounded,
+    Circle,
+}
+
+impl CoverShape {
+    pub const ALL: [(Self, &'static str); 2] = [
+        (Self::Circle, "Circle"),
+        (Self::Rounded, "Rounded"),
+    ];
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Extras {
@@ -996,6 +1159,7 @@ pub struct Extras {
     pub duck: duck::Preferences,
     pub device_profiles: device_profiles::Profiles,
     pub collection_tools: collection_tools::Preferences,
+    pub hidden_tracks: hidden_tracks::Preferences,
     pub no_local_history: bool,
     /// Whether the last song goes on when Windows starts Mystify.
     pub play_on_startup: bool,
@@ -1015,6 +1179,10 @@ pub struct Extras {
     /// Layout chosen in the Extensions tab (Grid or List).
     #[serde(default)]
     pub extensions_view: ExtensionsView,
+    /// Spotify's cloud-imported "Local Files" playlist (`spotify:playlist:37i9dQZE...`),
+    /// surfaced in the Library sidebar because `libraryV3` omits it.
+    #[serde(default)]
+    pub cloud_local_playlist: Option<LibraryItem>,
     pub last_volume: Option<f32>,
     pub history: Vec<String>,
     /// Songs played here, the latest first.
@@ -1047,12 +1215,18 @@ pub struct Extras {
     /// Extract a readable accent color automatically from the currently playing cover art.
     #[serde(default)]
     pub dynamic_accent: bool,
+    /// Where dynamic cover-art theming applies (whole app or lyrics & full-screen only).
+    #[serde(default)]
+    pub dynamic_theme_scope: DynamicThemeScope,
     /// Optional custom blur radius (in points, 0..=64) for Liquid Glass panels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glass_blur: Option<f32>,
     /// Optional custom glass tint opacity (0.0..=1.0) for Liquid Glass panels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glass_opacity: Option<f32>,
+    /// Optional accent tint strength (0.0..=1.0) blended into Liquid Glass surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass_tint_strength: Option<f32>,
     /// The library is folded to covers.
     pub compact: bool,
     /// Auto-hide the left library sidebar and reveal it as an overlay when hovering the left edge.
@@ -1070,6 +1244,15 @@ pub struct Extras {
     /// Optional subtle live audio frequency visualizer shown in Full-Screen Mode.
     #[serde(default)]
     pub stage_visualizer: bool,
+    /// Visual style of the Full-Screen audio visualizer.
+    #[serde(default)]
+    pub visualizer_style: VisualizerStyle,
+    /// Color palette of the Full-Screen audio visualizer.
+    #[serde(default)]
+    pub visualizer_color: VisualizerColor,
+    /// Cover shape in the bottom playback bar (Rounded or Circle).
+    #[serde(default)]
+    pub cover_shape: CoverShape,
     /// Legacy zoom in tens of percentage points relative to 100%.
     pub zoom: i8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1245,6 +1428,9 @@ pub struct Extras {
     /// Folder track downloads are saved to. `None` means the system Downloads folder.
     #[serde(default)]
     pub download_dir: Option<String>,
+    /// Animation style used when `moving_background` is enabled.
+    #[serde(default)]
+    pub moving_background_style: BackgroundMotionStyle,
 }
 fn normal_size() -> usize {
     1
@@ -1530,6 +1716,7 @@ pub struct View {
     pub library_query: String,
     /// On-demand Ctrl+F filter inside a playlist (hidden until Ctrl+F is pressed).
     pub moods: moods::Moods,
+    pub weekly: discover_weekly::Weekly,
     pub playlist_find_open: bool,
     pub playlist_find_focus: bool,
     pub playlist_find_typing: bool,
@@ -1615,6 +1802,7 @@ pub struct View {
     pub played_asked: Option<Instant>,
     /// The button the player menu grows from, also used by the expanded player.
     pub more: Rect,
+    pub pitch_anchor: Rect,
     pub settings_find: settings::Find,
     pub settings_tab: settings::SettingsTab,
     pub all_themes: bool,
@@ -1629,8 +1817,18 @@ pub struct View {
     pub releases_filter: usize,
     /// Smoothed cover-derived accent color when `extra.dynamic_accent` is enabled.
     pub dynamic_accent_color: Option<Color>,
+    /// Smoothed readable cover background color for smooth fades between tracks.
+    pub dynamic_cover_color: Option<Color>,
     pub enlarged_art: Option<ArtworkPreview>,
     pub local_filter: String,
+    pub local_tab: LocalMusicTab,
+    pub local_focus: LocalMusicFocus,
+    pub cloud_local_tab: LocalMusicTab,
+    pub cloud_local_focus: LocalMusicFocus,
+    /// Cached album/artist groupings for on-disk `Local files` (0) and cloud `Local Files` (1).
+    pub collection_index: [Option<library::LocalCollectionIndex>; 2],
+    pub local_folders_open: bool,
+    pub jam: JamUiState,
     pub pane: Pane,
     pub last_pane: Pane,
     pub expanded: bool,
@@ -1663,12 +1861,17 @@ pub struct View {
     pub open_logs_folder: bool,
     pub last_perf_log: f64,
     pub last_snapshot_at: f64,
+    pub last_playback_gen: u64,
     pub telemetry: crate::debug_info::Telemetry,
     pub cache_bytes: Option<u64>,
     /// When the cache was last measured for Settings, in `Context::time`.
     pub cache_at: f64,
     pub scanning: bool,
     pub rescan: bool,
+    pub importing_local: bool,
+    pub import_status: String,
+    pub import_quota: Option<mystify_core::cloud_import::ImportQuota>,
+    pub import_quota_loading: bool,
     pub error_serial: u64,
     pub empty_next_serial: u64,
     pub finished: u64,
@@ -1679,6 +1882,7 @@ pub struct View {
     pub pending_play: Option<Route>,
     pub pending_queue: Option<Route>,
     pub playlist_owner: Option<PlaylistOwnerFilter>,
+    pub library_downloaded: bool,
     pub playlist_recs: HashMap<String, PlaylistRecs>,
     pub playlist_recs_seq: u64,
     pub restore: Option<Route>,
@@ -1750,6 +1954,9 @@ pub struct View {
     pub export: Option<offline::ActiveExport>,
     pub export_queue: Vec<offline::ExportRequest>,
     pub download_queue: Vec<offline::QueuedDownload>,
+    /// Playlists whose automatic incremental download sync failed this session,
+    /// avoiding repeated retries until the user edits or manually triggers sync.
+    pub download_sync_failed: HashSet<String>,
     pub export_seq: u64,
     pub pending_download_pick: Option<offline::ExportPick>,
     /// Track selection mode in the song table.
@@ -2071,6 +2278,8 @@ pub fn recent_item_from_card(c: &Card) -> RecentItem {
         art: c.art.clone(),
         color: c.color,
         added_at: String::new(),
+        artists: c.track.as_ref().map(|t| t.artists.clone()).unwrap_or_default(),
+        duration_ms: c.track.as_ref().map(|t| t.duration_ms).unwrap_or(0),
     }
 }
 pub fn recent_item_from_track(t: &Track) -> RecentItem {
@@ -2086,11 +2295,92 @@ pub fn recent_item_from_track(t: &Track) -> RecentItem {
         art: t.art.clone(),
         color: t.color,
         added_at: String::new(),
+        artists: t.artists.clone(),
+        duration_ms: t.duration_ms,
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_headers_start_in_the_expected_direction_and_toggle() {
+        let mut setting = PlaylistSortSetting::default();
+        for (key, desc) in [
+            (PlaylistSort::Title, false),
+            (PlaylistSort::Album, false),
+            (PlaylistSort::Plays, true),
+            (PlaylistSort::Added, true),
+            (PlaylistSort::Duration, true),
+        ] {
+            setting = setting.click_header(key);
+            assert_eq!(setting, PlaylistSortSetting { key, desc });
+            setting = setting.click_header(key);
+            assert_eq!(setting, PlaylistSortSetting { key, desc: !desc });
+            setting = setting.click_header(key);
+            assert_eq!(setting, PlaylistSortSetting { key, desc });
+        }
+        assert_eq!(
+            TrackColumn::DEFAULT_ORDER.map(TrackColumn::sort_key),
+            [PlaylistSort::Album, PlaylistSort::Plays, PlaylistSort::Added, PlaylistSort::Duration]
+        );
+        assert!(PLAYLIST_SORTS.contains(&PlaylistSort::Plays));
+        assert!(LIKED_SORTS.contains(&PlaylistSort::Plays));
+    }
+
+    #[test]
+    fn plays_sort_numerically_with_stable_ties_and_unknown_counts_last() {
+        let tracks: Vec<_> = [None, Some(9), Some(100), Some(0), Some(9), None, Some(u64::MAX)]
+            .into_iter()
+            .map(|playcount| Track { uri: "spotify:track:repeat".into(), playcount, ..Track::default() })
+            .collect();
+        assert_eq!(
+            playlist_sort_order(&tracks, PlaylistSortSetting::new(PlaylistSort::Plays)),
+            [6, 2, 1, 4, 3, 0, 5]
+        );
+        assert_eq!(
+            playlist_sort_order(&tracks, PlaylistSortSetting { key: PlaylistSort::Plays, desc: false }),
+            [3, 1, 4, 2, 6, 0, 5]
+        );
+    }
+
+    #[test]
+    fn track_sort_keys_work_in_both_directions_without_changing_custom_order() {
+        let make = |title: &str, album: &str, added_at: &str, duration_ms| Track {
+            title: title.into(),
+            album: Some(AlbumRef { name: album.into(), ..AlbumRef::default() }),
+            added_at: added_at.into(),
+            duration_ms,
+            ..Track::default()
+        };
+        let tracks = [
+            make("zebra", "ALPHA", "2026-12-29T00:00:00Z", 900),
+            make("Alpha", "zebra", "", 100),
+            make("alpha", "alpha", "2026-01-01T00:00:00Z", 100),
+        ];
+        for (key, ascending, descending) in [
+            (PlaylistSort::Title, vec![1, 2, 0], vec![0, 1, 2]),
+            (PlaylistSort::Album, vec![0, 2, 1], vec![1, 0, 2]),
+            (PlaylistSort::Added, vec![2, 0, 1], vec![0, 2, 1]),
+            (PlaylistSort::Duration, vec![1, 2, 0], vec![0, 1, 2]),
+        ] {
+            assert_eq!(playlist_sort_order(&tracks, PlaylistSortSetting { key, desc: false }), ascending);
+            assert_eq!(playlist_sort_order(&tracks, PlaylistSortSetting { key, desc: true }), descending);
+        }
+        assert_eq!(playlist_sort_order(&tracks, PlaylistSortSetting::default()), [0, 1, 2]);
+        assert!(playlist_sort_order(&[], PlaylistSortSetting::new(PlaylistSort::Plays)).is_empty());
+    }
+
+    #[test]
+    fn saved_track_sorts_keep_existing_directions_and_roundtrip_plays() {
+        let legacy: PlaylistSortSetting = serde_json::from_str(r#"{"key":"duration","desc":false}"#).unwrap();
+        assert_eq!(legacy, PlaylistSortSetting { key: PlaylistSort::Duration, desc: false });
+        assert_eq!(serde_json::from_str::<PlaylistSortSetting>("{}").unwrap(), PlaylistSortSetting::default());
+        let plays = PlaylistSortSetting::new(PlaylistSort::Plays);
+        let restored: PlaylistSortSetting = serde_json::from_slice(&serde_json::to_vec(&plays).unwrap()).unwrap();
+        assert_eq!(restored, plays);
+    }
+
     #[test]
     fn a_place_stays_at_its_item_through_widths() {
         let list = Some((ListKind::Cards, 57.));

@@ -667,7 +667,7 @@ impl Desk {
             ui,
             "appearance",
             tr("Appearance"),
-            tr("Layout, theme, zoom, and track list columns"),
+            tr("Layout, theme, colors, and zoom"),
             |this, ui| {
                 use skin::Choice;
                 let a = row(ui, skin::cards_height(ui.available_width(), Choice::ALL.len()));
@@ -1297,7 +1297,11 @@ impl Desk {
         if r.changed() {
             self.extra.crossfade_length = secs.round() as u8;
             self.extra.apply_sound(&self.player);
-            self.save()
+            if r.held {
+                self.v.color_dirty = true;
+            } else {
+                self.save();
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 use super::*;
 use rust_glass::paint::Painter;
 use std::{borrow::Cow, hash::Hash};
+use crate::model::BackgroundMotionStyle;
 pub const WHITE: Color = Color::hex(0xfaf9ff);
 pub const MUTED: Color = Color::hex(0xb9b7cb);
 pub const FAINT: Color = Color::hex(0x9896af);
@@ -1140,46 +1141,106 @@ struct Drift {
     /// How much of them shows.
     shown: f32,
     color: Option<Color>,
+    style: BackgroundMotionStyle,
 }
 impl Drift {
-    fn step(&mut self, ctx: &mut Context, motion: WallpaperMotion, color: u32) {
+    fn step(&mut self, ctx: &mut Context, motion: WallpaperMotion, color: u32, style: BackgroundMotionStyle) {
+        self.style = style;
         self.shown = ctx.animate_bool(Id::new("background-drift"), motion != WallpaperMotion::Off, Tuning::SMOOTH);
         let target = Color::hex(color);
         if motion == WallpaperMotion::Playing && playback_motion(ctx) {
             // Long gaps count as a short one, as after the mini player.
             let dt = self.last.replace(ctx.time).map_or(0., |last| (ctx.time - last).clamp(0., 0.1));
             self.elapsed += dt;
-            self.phase = ((self.elapsed * WALL_FPS).floor() / WALL_FPS) as f32;
             self.color = Some(self.color.unwrap_or(target).lerp(target, 1. - (-dt as f32 * 2.5).exp()));
-            ctx.request_repaint_after(Duration::from_secs_f64(1. / WALL_FPS));
+            match self.style {
+                BackgroundMotionStyle::Classic => {
+                    self.phase = ((self.elapsed * WALL_FPS).floor() / WALL_FPS) as f32;
+                    ctx.request_repaint_after(Duration::from_secs_f64(1. / WALL_FPS));
+                }
+                BackgroundMotionStyle::Fluid => {
+                    self.phase = ((self.elapsed * 30.).floor() / 30.) as f32;
+                    ctx.request_repaint_after(Duration::from_secs_f64(1. / 30.));
+                }
+            }
         } else {
             self.last = None;
             self.color = Some(target)
         }
     }
+
     /// A place between -1 and 1 on a slow path of its own.
     fn wander(&self, n: f32) -> Vec2 {
-        vec2((self.phase * (0.21 + n * 0.05) + n * 2.1).sin(), (self.phase * (0.17 + n * 0.04) + n * 1.3).cos())
+        match self.style {
+            BackgroundMotionStyle::Classic => {
+                vec2((self.phase * (0.21 + n * 0.05) + n * 2.1).sin(), (self.phase * (0.17 + n * 0.04) + n * 1.3).cos())
+            }
+            BackgroundMotionStyle::Fluid => {
+                let speed = 0.14 + n * 0.03;
+                vec2((self.phase * speed + n * 1.57).sin(), (self.phase * (speed * 0.85) + n * 2.35).cos())
+            }
+        }
     }
+
     /// The part of the blurred cover to show.
     fn crop(&self) -> Rect {
-        let zoom = 0.2 + 0.05 * (1. - (std::f32::consts::TAU * self.phase / WALL_PERIOD).cos());
-        let (size, at) = (WALL_UV.size() * (1. - zoom * self.shown), self.wander(3.));
-        let room = vec2(1., 1.) - size;
-        Rect::from_center_size(vec2(0.5 + at.x * room.x * 0.45 * self.shown, 0.5 + at.y * room.y * 0.45 * self.shown), size)
+        match self.style {
+            BackgroundMotionStyle::Classic => {
+                let zoom = 0.2 + 0.05 * (1. - (std::f32::consts::TAU * self.phase / WALL_PERIOD).cos());
+                let (size, at) = (WALL_UV.size() * (1. - zoom * self.shown), self.wander(3.));
+                let room = vec2(1., 1.) - size;
+                Rect::from_center_size(
+                    vec2(0.5 + at.x * room.x * 0.45 * self.shown, 0.5 + at.y * room.y * 0.45 * self.shown),
+                    size,
+                )
+            }
+            BackgroundMotionStyle::Fluid => {
+                let breath = 0.08 + 0.03 * (1. - (self.phase * 0.25).cos());
+                let size = WALL_UV.size() * (1. - breath * self.shown);
+                let at = self.wander(0.5);
+                let room = vec2(1., 1.) - size;
+                Rect::from_center_size(
+                    vec2(0.5 + at.x * room.x * 0.25 * self.shown, 0.5 + at.y * room.y * 0.25 * self.shown),
+                    size,
+                )
+            }
+        }
     }
+
     fn paint(&self, p: &mut rust_glass::paint::Painter, s: Rect, glow: ImageId) {
         let Some(color) = self.color.filter(|_| self.shown > 0.002) else { return };
-        let (hue, sat, _) = color.to_hsv();
-        for (n, (x, y, turn, strength)) in [(0.24, 0.3, -0.07, 0.42), (0.76, 0.42, 0.08, 0.38), (0.5, 0.86, 0., 0.34)].into_iter().enumerate() {
-            let at = self.wander(n as f32);
-            let mid = vec2(s.width() * (x + 0.2 * at.x), s.height() * (y + 0.24 * at.y));
-            let c = Color::from_hsv(hue + turn, sat.clamp(0.35, 0.8), 0.9).fade(strength * self.shown);
-            p.image(Rect::from_center_size(mid, vec2(s.width() * 0.95, s.height() * 1.15)), 0., glow, UV, c);
+        let (hue, sat, val) = color.to_hsv();
+        match self.style {
+            BackgroundMotionStyle::Classic => {
+                for (n, (x, y, turn, strength)) in
+                    [(0.24, 0.3, -0.07, 0.42), (0.76, 0.42, 0.08, 0.38), (0.5, 0.86, 0., 0.34)].into_iter().enumerate()
+                {
+                    let at = self.wander(n as f32);
+                    let mid = vec2(s.width() * (x + 0.2 * at.x), s.height() * (y + 0.24 * at.y));
+                    let c = Color::from_hsv(hue + turn, sat.clamp(0.35, 0.8), 0.9).fade(strength * self.shown);
+                    p.image(Rect::from_center_size(mid, vec2(s.width() * 0.95, s.height() * 1.15)), 0., glow, UV, c);
+                }
+            }
+            BackgroundMotionStyle::Fluid => {
+                let base_sat = sat.clamp(0.45, 0.88);
+                let base_val = val.clamp(0.55, 0.92);
+                let orbs = [
+                    (0.25, 0.25, -0.04, base_sat, base_val, 0.52),
+                    (0.75, 0.35,  0.05, (base_sat * 1.1).min(0.95), (base_val * 1.05).min(0.96), 0.46),
+                    (0.30, 0.78,  0.02, (base_sat * 0.85).max(0.35), base_val * 0.95, 0.44),
+                    (0.72, 0.72, -0.06, base_sat, base_val * 0.72, 0.50),
+                ];
+                for (n, (x, y, turn, orb_sat, orb_val, strength)) in orbs.into_iter().enumerate() {
+                    let at = self.wander(n as f32);
+                    let mid = vec2(s.width() * (x + 0.28 * at.x), s.height() * (y + 0.28 * at.y));
+                    let c = Color::from_hsv((hue + turn).rem_euclid(1.0), orb_sat, orb_val)
+                        .fade(strength * self.shown);
+                    p.image(Rect::from_center_size(mid, vec2(s.width() * 1.45, s.height() * 1.55)), 0., glow, UV, c);
+                }
+            }
         }
     }
 }
-
 #[derive(Default)]
 pub struct Art {
     images: HashMap<String, ImageEntry>,
@@ -1231,8 +1292,13 @@ impl Art {
             && self.pending.len() < MAX_PENDING_ART + usize::from(avatar)
             && !self.images.contains_key(url)
             && !self.pending.contains(url)
-            && self.failed.get(url).is_none_or(|(t, _)| now - t > 60.)
+            && self.failed.get(url).is_none_or(|(t, gone)| !gone && now - t > 60.)
             && self.pending.insert(url.to_owned())
+    }
+
+    pub fn clear_local_failures(&mut self) {
+        self.failed
+            .retain(|u, _| !u.starts_with(mystify_core::local_files::LOCAL_ART_PREFIX));
     }
 
     pub fn preload_avatar(&mut self, ctx: &Context, jobs: &Jobs, art: &ImageSet, quality: ArtworkQuality) {
@@ -1488,7 +1554,17 @@ impl Art {
         true
     }
     /// `light` is the brightest the picture may get behind text, from 0 to 255.
-    pub fn wallpaper(&mut self, ctx: &mut Context, art: Option<&ImageSet>, g: ImageId, color: u32, light: f32, motion: WallpaperMotion) {
+    pub fn wallpaper(
+        &mut self,
+        ctx: &mut Context,
+        art: Option<&ImageSet>,
+        g: ImageId,
+        color: u32,
+        light: f32,
+        motion: WallpaperMotion,
+        style: BackgroundMotionStyle,
+    ) {
+
         let id = art.and_then(|art| {
             urls(art).find_map(|u| {
                 self.images.get_mut(&*u).and_then(|e| {
@@ -1529,7 +1605,7 @@ impl Art {
         // A theme with a glow of its own keeps that color.
         let own = theme.bg_glow.map(|c| if c.a > 0.001 { c.to_hex() } else { 0 });
         let motion = if own == Some(0) { WallpaperMotion::Off } else { motion };
-        self.drift.step(ctx, motion, own.unwrap_or(color));
+        self.drift.step(ctx, motion, own.unwrap_or(color), style);
         let s = ctx.screen;
         let mut p = ctx.background();
         let uv = self.drift.crop();
@@ -1889,7 +1965,7 @@ mod tests {
         let mut crop = |time: f64| {
             ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
             ctx.input.focused = true;
-            drift.step(&mut ctx, WallpaperMotion::Playing, 0x4080c0);
+            drift.step(&mut ctx, WallpaperMotion::Playing, 0x4080c0, BackgroundMotionStyle::Classic);
             ctx.end_frame();
             drift.crop()
         };
@@ -1911,7 +1987,7 @@ mod tests {
         art.insert(&mut ctx, cover.sources[0].url.clone(), Ok(pixels()));
         let draw = |ctx: &mut Context, art: &mut Art, time, motion| {
             ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
-            art.wallpaper(ctx, Some(&cover), g, 0, 54., motion);
+            art.wallpaper(ctx, Some(&cover), g, 0, 54., motion, BackgroundMotionStyle::Classic);
             ctx.end_frame();
             ctx.repaint_deadline()
         };
@@ -1939,7 +2015,6 @@ mod tests {
         assert_eq!(draw(&mut ctx, &mut art, 60., Playing), Some(60.05));
         assert_eq!(art.drift.elapsed, elapsed);
     }
-
     #[test]
     fn album_motion_keeps_its_position_across_a_cover_change() {
         let (mut ctx, mut art) = (Context::new(), Art::default());
@@ -1949,7 +2024,7 @@ mod tests {
         let next = listed(&[("next", Some(300))]);
         let draw = |ctx: &mut Context, art: &mut Art, cover, time| {
             ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
-            art.wallpaper(ctx, Some(cover), g, 0, 54., WallpaperMotion::Playing);
+            art.wallpaper(ctx, Some(cover), g, 0, 54., WallpaperMotion::Playing, BackgroundMotionStyle::Classic);
             ctx.end_frame();
         };
         art.insert(&mut ctx, first.sources[0].url.clone(), Ok(pixels()));
@@ -2182,4 +2257,31 @@ mod tests {
         assert!(art.images.contains_key("visible"));
         assert!(!art.images.contains_key("stale"));
     }
+
+    #[test]
+    fn fluid_background_steps_at_30_fps_and_crops_gently() {
+        let mut ctx = Context::new();
+        let mut drift = Drift::default();
+        let mut step_at = |time: f64| {
+            ctx.begin_frame(vec2(800., 600.), 1., time, &[]);
+            ctx.input.focused = true;
+            drift.step(&mut ctx, WallpaperMotion::Playing, 0x4080c0, BackgroundMotionStyle::Fluid);
+            ctx.end_frame();
+            (drift.phase, drift.crop())
+        };
+        (0..60).for_each(|n| { step_at(n as f64 / 30.); });
+        let (first_phase, same_crop) = step_at(2.01);
+        let (same_phase, still_crop) = step_at(2.02);
+        assert_eq!(same_phase, first_phase, "phase should stay quantized within a 1/30 s step");
+        assert_eq!(same_crop, still_crop);
+        let (next_phase, next_crop) = step_at(2.05);
+        assert!(next_phase > first_phase, "phase should advance after 1/30 s");
+        assert_ne!(still_crop, next_crop);
+        for tick in 0..300 {
+            let (_, uv) = step_at(3.0 + tick as f64 / 30.);
+            assert!(uv.left() >= 0. && uv.right() <= 1. && uv.top() >= 0. && uv.bottom() <= 1., "{uv:?}");
+            assert!(uv.width() > 0.75 && uv.height() > 0.75, "fluid mode should crop gently: {uv:?}");
+        }
+    }
 }
+

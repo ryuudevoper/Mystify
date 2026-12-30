@@ -196,16 +196,27 @@ impl Desk {
                 self.v.stage.requested = step
             }
         }
-        if self.audio.now_playing.as_ref().map(|t| &t.uri)
-            != next.now_playing.as_ref().map(|t| &t.uri)
-        {
-            if self.audio.now_playing.is_some()
+        let prev_gen = std::mem::replace(&mut self.v.last_playback_gen, next.playback_generation);
+        let uri_changed = self.audio.now_playing.as_ref().map(|t| &t.uri)
+            != next.now_playing.as_ref().map(|t| &t.uri);
+        let gen_changed = prev_gen != 0
+            && next.playback_generation != prev_gen
+            && next.now_playing.is_some();
+        let engine_reset = self.remote_target().is_none()
+            && self.extra.pitch_current_only
+            && self.extra.pitch_semitones.abs() >= 0.01
+            && self.player.equalizer().pitch_semitones().abs() < 0.001;
+        if engine_reset
+            || ((uri_changed || gen_changed)
+                && self.audio.now_playing.is_some()
                 && self.extra.pitch_current_only
-                && self.extra.pitch_semitones.abs() >= 0.01
-            {
-                self.extra.pitch_semitones = 0.;
-                self.player.equalizer().configure(self.extra.eq_config());
-            }
+                && self.extra.pitch_semitones.abs() >= 0.01)
+        {
+            self.extra.pitch_semitones = 0.;
+            self.player.equalizer().configure(self.extra.eq_config());
+            self.save();
+        }
+        if uri_changed {
             let sign = if self.v.stage.requested < 0 { -1. } else { 1. };
             self.v.stage.requested = 0;
             self.v.bar_old = self.audio.now_playing.clone();
@@ -243,6 +254,44 @@ impl Desk {
         ) {
             self.v.outputs = None;
             self.jobs.outputs()
+        }
+        for (id, label, tip, current, apply) in [
+            (
+                "output-auto-switch",
+                tr("Auto-switch to new output"),
+                tr("Switch automatically when a new output connects; turn off to stay on the current output"),
+                self.auto_switch_output(),
+                true,
+            ),
+            (
+                "output-pause-disconnect",
+                tr("Pause on disconnect"),
+                tr("Pause playback if your current output unplugs or disconnects"),
+                self.pause_on_disconnect(),
+                false,
+            ),
+        ] {
+            let t = row(ui, 38.);
+            let label_r = sub(t, 11., 0., (t.width() - 72.).max(40.), t.height());
+            text(ui, label_r, label, 13.5, Weight::Medium, text_color());
+            let tip_r = ui.interact(ui.make_id((id, "tip")), label_r, Sense::Hover);
+            if tip_r.hovered {
+                tooltip(ui.ctx, tip_r.id, label_r, tip);
+            }
+            let mut val = current;
+            let r = ui.in_rect(
+                id,
+                sub(t, t.width() - 56., 3., 52., 32.),
+                |ui| ui.add(Toggle::new(&mut val).scale(0.82).tint(accent_color())),
+            );
+            ui.ctx.access_label(r.id, label);
+            if r.changed() {
+                if apply {
+                    self.set_auto_switch_output(val);
+                } else {
+                    self.set_pause_on_disconnect(val);
+                }
+            }
         }
         let Some(devices) = &self.v.outputs else {
             spinner(ui, ui.available().center(), 1.);
@@ -288,7 +337,8 @@ impl Desk {
                     if r.hovered {
                         tooltip(ui.ctx, r.id, b, name)
                     }
-                    if r.clicked() && !on {
+                    let pinned_away = id.is_none() && self.is_pinned_away_from_default();
+                    if r.clicked() && (!on || pinned_away) {
                         change = Some(id.cloned());
                     }
                 }
@@ -450,6 +500,7 @@ impl Desk {
                         }
                         draw_connect_active(ui, card, dev, swap, (1. - swap) * 6.);
                     }
+                    self.jam_section(ui);
                     if !others.is_empty() {
                         ui.space(4.);
                         let h = row(ui, 24.);

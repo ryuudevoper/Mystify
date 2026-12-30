@@ -511,18 +511,32 @@ fn probe_source(source: Box<dyn MediaSource>, ext: &str) -> Option<AudioInfo> {
         info.fill(rev);
     }
     crate::text::repair(&mut [&mut info.title, &mut info.artist, &mut info.album]);
-    let cp = &probed.format.default_track()?.codec_params;
-    // M4A can report a zero sample rate for ALAC above 65,535 Hz. The track's
-    // time base still gives the duration of each tick in n_frames.
-    let (num, den) = match cp.time_base {
-        Some(tb) => (tb.numer, tb.denom),
-        None => (1, cp.sample_rate?),
-    };
-    info.duration_ms = cp
-        .n_frames?
-        .saturating_mul(1000 * u64::from(num))
-        .checked_div(u64::from(den))?;
-    (info.duration_ms > 0).then_some(info)
+    if let Some(track) = probed.format.default_track() {
+        let cp = &track.codec_params;
+        // M4A can report a zero sample rate for ALAC above 65,535 Hz. The track's
+        // time base still gives the duration of each tick in n_frames.
+        let time_base = match cp.time_base {
+            Some(tb) => Some((tb.numer, tb.denom)),
+            None => cp.sample_rate.map(|sr| (1, sr)),
+        };
+        if let (Some((num, den)), Some(n_frames)) = (time_base, cp.n_frames) {
+            if let Some(ms) = n_frames
+                .saturating_mul(1000 * u64::from(num))
+                .checked_div(u64::from(den))
+            {
+                info.duration_ms = ms;
+            }
+        }
+    }
+    if info.duration_ms > 0
+        || !info.title.is_empty()
+        || !info.artist.is_empty()
+        || !info.album.is_empty()
+    {
+        Some(info)
+    } else {
+        None
+    }
 }
 
 impl AudioInfo {

@@ -299,6 +299,7 @@ impl Desk {
         if !uri.starts_with("spotify:playlist:") && uri != LIKED {
             return;
         }
+        self.v.download_sync_failed.remove(&uri);
         if self.is_downloaded(&uri) || self.is_downloading(&uri) {
             return;
         }
@@ -323,9 +324,74 @@ impl Desk {
         ctx.toast(Some(Icon::Download), &msg);
     }
 
+    /// Incrementally syncs an already-downloaded playlist against a freshly
+    /// loaded `PlaylistPage`: downloads only newly added tracks (already-pinned
+    /// audio is skipped in the worker), or updates the saved snapshot and cleans
+    /// up removed tracks immediately if no new audio needs downloading.
+    pub fn sync_download_page(&mut self, ctx: &mut Context, page: &PlaylistPage, manual: bool) {
+        if self.v.offline {
+            return;
+        }
+        let uri = canonical_uri(&page.uri);
+        if !self.is_downloaded(&uri) || self.is_downloading(&uri) {
+            return;
+        }
+        if manual {
+            self.v.download_sync_failed.remove(&uri);
+        } else if self.v.download_sync_failed.contains(&uri) {
+            return;
+        }
+        let missing = self.downloads.missing_download_uris(page);
+        if missing.is_empty() {
+            if self.downloads.snapshot_differs(page) {
+                let mut next = self.downloads.clone();
+                next.insert(OfflinePlaylist::from(page));
+                if next.save_default().is_ok() {
+                    let cache = AudioCache::default_dir();
+                    next.cleanup_orphans(&cache);
+                    self.downloads = next;
+                    self.v.found = Default::default();
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
+        let title = page.title.clone();
+        if self.download.is_some() {
+            self.v.download_queue.push(QueuedDownload { uri, title });
+            if manual {
+                ctx.toast(Some(Icon::Download), tr("Added to download queue"));
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let snapshot = OfflinePlaylist::from(page);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download = Some(ActiveDownload {
+            uri: uri.clone(),
+            title: title.clone(),
+            done: 0,
+            total: missing.len(),
+            canceling: false,
+            cancel: cancel.clone(),
+        });
+        self.jobs.download_playlist(
+            uri,
+            Some(snapshot),
+            cancel,
+            self.extra.download_quality,
+        );
+        let msg = tf(
+            "Downloading {count} new tracks",
+            &[("count", &missing.len().to_string())],
+        );
+        ctx.toast(Some(Icon::Download), &msg);
+        ctx.request_repaint();
+    }
+
     /// Whether this playlist is being downloaded or waits for it.
     pub fn is_downloading(&self, uri: &str) -> bool {
-        let uri = canonical_uri(uri);
+        let uri = mystify_core::downloads::canonical_uri_str(uri);
         self.download.as_ref().is_some_and(|d| d.uri == uri) || self.v.download_queue.iter().any(|q| q.uri == uri)
     }
 
@@ -390,8 +456,8 @@ impl Desk {
                     Route::library(),
                     Arc::new(Page::Library(self.downloads.library())),
                 );
-                self.v.found = Default::default();
             }
+            self.v.found = Default::default();
             ctx.toast(Some(Icon::Trash), tr("Download removed"));
             ctx.request_repaint();
         }
@@ -430,7 +496,11 @@ impl Desk {
                 next.insert(*playlist);
                 match next.save_default() {
                     Ok(()) => {
+                        let cache = AudioCache::default_dir();
+                        next.cleanup_orphans(&cache);
+                        self.v.download_sync_failed.remove(&canonical_uri(uri));
                         self.downloads = next;
+                        self.v.found = Default::default();
                         let msg = tf("Downloaded {name}", &[("name", &name)]);
                         ctx.toast(Some(Icon::Check), &msg);
                     }
@@ -442,9 +512,15 @@ impl Desk {
                 }
             }
             DownloadOutcome::Cancelled => {
+                if self.is_downloaded(uri) {
+                    self.v.download_sync_failed.insert(canonical_uri(uri));
+                }
                 ctx.toast(Some(Icon::Info), tr("Download canceled"));
             }
             DownloadOutcome::Failed(message) => {
+                if self.is_downloaded(uri) {
+                    self.v.download_sync_failed.insert(canonical_uri(uri));
+                }
                 ctx.toast(Some(Icon::Warning), &message);
             }
         }

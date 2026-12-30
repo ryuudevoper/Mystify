@@ -14,6 +14,7 @@ impl BarTool {
             Devices => (Icon::Connect, "Devices", Some(Pane::Connect)),
             Output => (Icon::Volume, "Audio output", Some(Pane::AudioOutput)),
             Friends => (Icon::User, "Listening activity", Some(Pane::Friends)),
+            Pitch => (Icon::Sliders, "Pitch shifter", None),
             Mini => (Icon::ArrowsIn, "Mini player", None),
             Full => (Icon::ArrowsOut, "Full screen", None),
             Song => (Icon::Music, "Song options", None),
@@ -556,8 +557,9 @@ impl Desk {
     }
     /// Cover of the current track. The next one turns up from behind the old one.
     pub fn now_cover(&mut self, ui: &mut Ui, a: Rect) {
+        let round = a.width() <= 64. && self.extra.cover_shape == CoverShape::Circle;
         let Some(t) = self.audio.now_playing.clone() else {
-            return self.cover(ui, a, &ImageSet::default(), false, Icon::Heart);
+            return self.cover(ui, a, &ImageSet::default(), round, Icon::Heart);
         };
         if css::active().parts.get(css::Part::PlayerCover) == 1 && t.narration.is_none() {
             return self.record(ui, a, &t);
@@ -565,13 +567,13 @@ impl Desk {
         let x = self.track_change(ui);
         let old = self.v.bar_old.clone().filter(|_| x < 0.5);
         if x >= 1. {
-            return if t.narration.is_some() { dj::artwork(ui, a, &self.audio) } else { self.cover(ui, a, &t.art, false, Icon::Music) };
+            return if t.narration.is_some() { dj::artwork(ui, a, &self.audio) } else { self.cover(ui, a, &t.art, round, Icon::Music) };
         }
         let angle = std::f32::consts::PI * if old.is_some() { x } else { 1. - x };
         let side = if old.is_some() { -self.v.bar_sign } else { self.v.bar_sign };
         let mid = a.center() + vec2(side * a.width() * 0.10 * angle.sin(), 0.);
         let b = Rect::from_center_size(mid, vec2(a.width() * angle.cos().max(0.03), a.height() * (1. - 0.05 * angle.sin())));
-        self.cover_squashed(ui, b, &old.unwrap_or(t).art, false, Icon::Music, 1., angle.sin() * 0.4)
+        self.cover_squashed(ui, b, &old.unwrap_or(t).art, round, Icon::Music, 1., angle.sin() * 0.4)
     }
     /// The cover as the label of a record, which turns while the song plays.
     fn record(&mut self, ui: &mut Ui, a: Rect, t: &Track) {
@@ -858,7 +860,12 @@ impl Desk {
         if let Some(t) = self.audio.now_playing.clone().filter(library::can_drag_track) {
             self.maybe_start_song_drag(ui.ctx, r.id, || vec![t]);
         }
-        ui.painter().fill(art, 8., Color::black(0.5 * h));
+        let cover_corner = if self.extra.cover_shape == CoverShape::Circle {
+            Corner::Capsule
+        } else {
+            Corner::from(8.)
+        };
+        ui.painter().fill(art, cover_corner, Color::black(0.5 * h));
         ui.painter().icon(art.center(), 20., Icon::ArrowsOut, WHITE.fade(h));
         if r.clicked() && !self.v.expanded && ui.ctx.dragged::<library::DraggedSongs>().is_none() {
             self.expand_player()
@@ -890,10 +897,38 @@ impl Desk {
         let w = a.width();
         let volume = (108. + (w - COMPACT_BAR) * 0.22).clamp(108., 162.);
         let x = w - 152. - volume;
+        let show_pitch = w >= COMPACT_BAR + 40. && !self.extra.bar_tools.0.contains(&BarTool::Pitch);
+        let pitch_reserve = if show_pitch { 38. } else { 0. };
+        if show_pitch {
+            self.pitch_bar_button(ui, sub(a, x - 38., y, 34., 34.));
+        }
         self.volume(ui, sub(a, x, y, volume, 34.));
         self.bar_buttons(ui, a, y);
-        let width = (w * 0.4).min(cap).min(x - 246.).max(212.);
-        ((w * 0.5).min(x - 8. - width * 0.5), width)
+        let left_edge = x - pitch_reserve;
+        let width = (w * 0.4).min(cap).min(left_edge - 246.).max(212.);
+        ((w * 0.5).min(left_edge - 8. - width * 0.5), width)
+    }
+
+    pub fn pitch_popup_id() -> Id {
+        Id::new("pitch-shifter-popup")
+    }
+
+    fn pitch_bar_button(&mut self, ui: &mut Ui, b: Rect) {
+        self.v.pitch_anchor = b;
+        let st = self.extra.pitch_semitones_sanitized();
+        let active = st.abs() >= 0.05 || ui.ctx.popup_open(Self::pitch_popup_id());
+        let tip = if st.abs() >= 0.05 {
+            format!("{} ({})", tr("Pitch shifter"), equalizer::pitch_short_label(st))
+        } else {
+            tr("Pitch shifter").to_owned()
+        };
+        if icon(ui, "bar-pitch", b, Icon::Sliders, &tip, active) {
+            ui.ctx.toggle_popup(Self::pitch_popup_id());
+        }
+        if st.abs() >= 0.05 {
+            let dot = Rect::from_center_size(vec2(b.right() - 6., b.top() + 7.), Vec2::splat(6.));
+            ui.painter().fill(dot, Corner::Capsule, accent_color());
+        }
     }
 
     fn tool_enabled(&self, tool: BarTool) -> bool {
@@ -926,6 +961,7 @@ impl Desk {
             BarTool::Repeat => self.audio.repeat != RepeatMode::Off,
             BarTool::Like => self.audio.now_playing.as_ref().is_some_and(|t| self.saved(&t.uri)),
             BarTool::Canvas => self.extra.canvas,
+            BarTool::Pitch => self.extra.pitch_semitones_sanitized().abs() >= 0.05 || false,
             BarTool::Full => self.v.fullscreen,
             BarTool::Lyrics => self.v.lyrics_open || self.v.pane == Pane::Lyrics,
             _ => tool.info().2 == Some(self.v.pane),
@@ -957,6 +993,12 @@ impl Desk {
                     self.extra.canvas ^= true;
                     self.save();
                 }
+                BarTool::Pitch => {
+                    if self.v.pitch_anchor.width() <= 0. {
+                        self.v.pitch_anchor = self.v.more;
+                    }
+                    ctx.toggle_popup(Self::pitch_popup_id());
+                }
                 _ => (),
             }
         }
@@ -966,6 +1008,9 @@ impl Desk {
         let x = a.width() - 146.;
         for (slot, tool) in self.extra.bar_tools.0.into_iter().enumerate() {
             let b = sub(a, x + slot as f32 * 34., y, 34., 34.);
+            if tool == BarTool::Pitch {
+                self.v.pitch_anchor = b;
+            }
             let (glyph, label) = self.tool_label(tool);
             let key = ("bar-tool", slot);
             let id = ui.make_id(key);
@@ -998,6 +1043,10 @@ impl Desk {
                 }
             } else if clicked && enabled {
                 self.run_tool(ui.ctx, tool);
+            }
+            if tool == BarTool::Devices && self.jam_active() {
+                let dot = Rect::from_center_size(vec2(b.right() - 6., b.top() + 7.), Vec2::splat(6.));
+                ui.painter().fill(dot, Corner::Capsule, accent_color());
             }
         }
         self.more_button(ui, sub(a, x + 102., y, 34., 34.))
@@ -1052,7 +1101,10 @@ impl Desk {
         }
         self.v.pane = if self.v.pane == pane { Pane::None } else { pane };
         match self.v.pane {
-            Pane::Connect => self.connect.refresh(),
+            Pane::Connect => {
+                self.connect.refresh();
+                self.jam_sync();
+            }
             Pane::AudioOutput if self.v.outputs.is_none() => self.jobs.outputs(),
             Pane::Friends => self.refresh_friends(false),
             _ => (),
@@ -1131,7 +1183,7 @@ impl Desk {
                 center(ui, hint, tr("Drag onto a player button"), 12., Weight::Medium, MUTED);
             }
             use BarTool::*;
-            for tool in [Shuffle, Repeat, Like, Song, Lyrics, Queue, Details, Friends, Devices, Output, Canvas, Mini, Full] {
+            for tool in [Shuffle, Repeat, Like, Song, Lyrics, Queue, Details, Friends, Devices, Output, Pitch, Canvas, Mini, Full] {
                 if width >= COMPACT_BAR && matches!(tool, Shuffle | Repeat | Like) {
                     continue;
                 }

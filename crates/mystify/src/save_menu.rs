@@ -96,7 +96,18 @@ impl Desk {
         }
         self.v.save_request += 1;
         let request = self.v.save_request;
-        let library = self.library().to_vec();
+        let mut library = self.library().to_vec();
+        // Propagate collaborative status from any already-loaded playlist page in case
+        // Spotify's libraryV3 response omitted the collaborative flag.
+        for item in &mut library {
+            if item.kind == LibraryKind::Playlist && !item.collaborative {
+                if let Some(Page::List(l)) = self.pages.get(&Route::item(&item.uri)).map(AsRef::as_ref) {
+                    if l.collaborative {
+                        item.collaborative = true;
+                    }
+                }
+            }
+        }
         self.v.save_menu = Some(SaveMenu {
             track: t.clone(),
             heart,
@@ -362,7 +373,7 @@ enum Answer {
 }
 
 pub fn own_playlist(i: &LibraryItem) -> bool {
-    i.kind == LibraryKind::Playlist && i.subtitle == "You"
+    i.kind == LibraryKind::Playlist && (i.subtitle == "You" || i.collaborative)
 }
 
 #[cfg(test)]
@@ -400,6 +411,22 @@ mod tests {
         assert!(matches!(change_for(&t, None, vec![list("a")], vec![]), Some(Change::Add(u, _, n)) if u == "a" && n == "A"));
         let Some(Change::Lists { liked, add, remove, .. }) = change_for(&t, Some(false), vec![list("a")], vec![list("b")]) else { panic!() };
         assert_eq!((liked, add, remove), (Some(false), vec![("a".into(), "A".into())], vec!["b".to_string()]));
+    }
+
+    #[test]
+    fn collaborative_playlists_count_as_editable_targets() {
+        let mut collab = LibraryItem {
+            uri: "spotify:playlist:collab".into(),
+            name: "Shared".into(),
+            kind: LibraryKind::Playlist,
+            subtitle: "Alex".into(),
+            collaborative: true,
+            ..Default::default()
+        };
+        assert!(own_playlist(&collab));
+        collab.collaborative = false;
+        assert!(!own_playlist(&collab));
+        assert!(own_playlist(&list("mine")));
     }
 
     #[test]

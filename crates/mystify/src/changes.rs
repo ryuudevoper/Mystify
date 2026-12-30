@@ -435,6 +435,11 @@ impl Desk {
                 if norm != t.uri {
                     u.push(norm);
                 }
+                if let Some(file) = local_files::file_for_uri(&t.uri) {
+                    if !u.contains(&file.uri) {
+                        u.push(file.uri);
+                    }
+                }
             }
             u
         };
@@ -599,7 +604,12 @@ impl Desk {
             }
         }
         for k in undo.keys {
-            if k == Route::library() || self.pages.contains_key(&k) {
+            let sync_downloaded = !self.v.offline
+                && matches!(&k, Route::Item(u, _) if self.is_downloaded(u));
+            if sync_downloaded {
+                self.v.download_sync_failed.remove(&canonical_uri(k.uri()));
+            }
+            if k == Route::library() || self.pages.contains_key(&k) || sync_downloaded {
                 self.reload(k)
             }
         }

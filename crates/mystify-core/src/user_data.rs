@@ -207,27 +207,42 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    fn same_folder(a: &str, b: &str) -> bool {
-        if cfg!(any(windows, target_os = "macos")) { a.eq_ignore_ascii_case(b) } else { a == b }
-    }
-
     /// Notes one audio file. `false` when it is known, or a folder has it anyway.
     pub fn add_local_file(&mut self, path: &Path) -> bool {
-        let known = self.local_folders.iter().any(|f| path.starts_with(f)) || self.local_files.iter().any(|f| Path::new(f) == path);
+        let key = crate::local_files::normalized_path_key(path);
+        let known = self
+            .local_folders
+            .iter()
+            .any(|f| crate::local_files::path_within(path, Path::new(f)))
+            || self
+                .local_files
+                .iter()
+                .any(|f| crate::local_files::normalized_path_key(Path::new(f)) == key);
         if !known {
             self.local_files.push(path.to_string_lossy().into_owned())
         }
         !known
     }
 
-    /// Notes a folder, which takes over the single files in it.
+    /// Notes a folder, which takes over any single files or subfolders already inside it.
     pub fn add_local_folder(&mut self, path: String) -> bool {
-        self.local_files.retain(|f| !Path::new(f).starts_with(&path));
-        let known = self.local_folders.iter().any(|x| Self::same_folder(x, &path));
-        if !known {
-            self.local_folders.push(path)
+        let new_path = Path::new(&path);
+        let already_covered = self
+            .local_folders
+            .iter()
+            .any(|x| crate::local_files::path_within(new_path, Path::new(x)));
+        if already_covered {
+            self.local_files
+                .retain(|f| !crate::local_files::path_within(Path::new(f), new_path));
+            return false;
         }
-        !known
+        self.local_files
+            .retain(|f| !crate::local_files::path_within(Path::new(f), new_path));
+        // Drop existing subfolders now superseded by this parent folder.
+        self.local_folders
+            .retain(|x| !crate::local_files::path_within(Path::new(x), new_path));
+        self.local_folders.push(path);
+        true
     }
 }
 

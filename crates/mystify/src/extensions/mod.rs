@@ -15,10 +15,11 @@ mod ui;
 use ui::fields::Act;
 
 const README: &str = include_str!("README.md");
-const EXAMPLES: [(&str, &str); 3] = [
+const EXAMPLES: [(&str, &str); 4] = [
     ("skip-explicit.js", include_str!("examples/skip-explicit.js")),
     ("bookmarks.js", include_str!("examples/bookmarks.js")),
     ("cover-accent.js", include_str!("examples/cover-accent.js")),
+    ("song-sections.js", include_str!("examples/song-sections.js")),
 ];
 const LARGEST: u64 = 2 << 20;
 /// How many songs of the queue extensions see.

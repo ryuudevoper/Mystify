@@ -92,6 +92,16 @@ impl Desk {
                         }),
                     ))
                 }
+                if !self.v.offline {
+                    list.push(
+                        Entry::new(
+                            Icon::Upload,
+                            tr("Import to Your Library"),
+                            Do::PickImportAudio,
+                        )
+                        .divider(),
+                    );
+                }
             }
             Song(t, src) => return self.song_options(t, src.as_ref(), ctx),
             Artist { uri, name } => return self.artist_options(uri, name, ctx),
@@ -218,6 +228,16 @@ impl Desk {
                 Do::Queue(false),
             ));
         }
+        if local && available && !self.v.offline {
+            list.push(Entry::new(
+                Icon::Upload,
+                tr("Import to Spotify"),
+                Do::ImportLocal(t.clone()),
+            ));
+        }
+        if local {
+            list.push(Entry::new(Icon::Pencil, tr("Fix artwork & info"), Do::FixLocal(Box::new(t.clone()))));
+        }
         if !local && offline::can_download(t) {
             list.push(Entry::new(
                 Icon::Download,
@@ -304,11 +324,16 @@ impl Desk {
                 list.push(Entry::new(Icon::TrackDetails, tr("Song details"), Do::Pane(Pane::Details)));
             }
         }
+        let mut is_cloud_local = false;
         if let Some((u, id)) = src {
             if let Some(Page::List(p)) =
                 self.pages.get(&Route::item(u)).map(AsRef::as_ref)
             {
-                if let Some(i) = p.uids.iter().position(|v| v == id) {
+                if u.starts_with("spotify:playlist:37i9dQZE")
+                    && p.title.eq_ignore_ascii_case("Local Files")
+                {
+                    is_cloud_local = true;
+                } else if let Some(i) = p.uids.iter().position(|v| v == id) {
                     let mv = |pos| Do::Change(Change::Move(u.clone(), id.clone(), pos));
                     let mut added = false;
                     let mut add = |entry: Entry| {
@@ -356,6 +381,29 @@ impl Desk {
                     .danger())
                 }
             }
+        }
+        if !is_cloud_local {
+            if let Some(cloud_uri) = self
+                .extra
+                .cloud_local_playlist
+                .as_ref()
+                .map(|c| c.uri.as_str())
+            {
+                if self.route == Route::item(cloud_uri) {
+                    is_cloud_local = true;
+                }
+            }
+        }
+        if is_cloud_local && !self.v.offline && t.uri.starts_with("spotify:episode:") {
+            list.push(
+                Entry::new(
+                    Icon::Trash,
+                    tr("Delete imported file"),
+                    Do::DeleteImported(t.uri.clone(), t.title.clone()),
+                )
+                .danger()
+                .divider(),
+            );
         }
         if !local {
             list.push(share_entry(&t.uri, ctx).divider());

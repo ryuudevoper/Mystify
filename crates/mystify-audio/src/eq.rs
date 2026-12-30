@@ -67,6 +67,8 @@ pub struct EqConfig {
     pub effect: EqEffect,
     /// Real-time pitch shift in semitones (-12.0..=+12.0). Runs independently of EQ bands; 0.0 is bit-transparent bypass.
     pub pitch_semitones: f32,
+    /// When true, pitch shift resets back to 0 on the next track transition.
+    pub pitch_current_only: bool,
 }
 
 fn finite(v: f32) -> f32 {
@@ -188,6 +190,20 @@ impl EqShared {
     }
     pub fn preamp_db(&self) -> f32 {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+    pub fn pitch_semitones(&self) -> f32 {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).0.pitch_semitones
+    }
+    /// Resets pitch shift to 0 when `pitch_current_only` is active. Returns true if changed.
+    pub fn reset_pitch_if_current_only(&self) -> bool {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.pitch_current_only && guard.0.pitch_semitones.abs() >= 0.001 {
+            guard.0.pitch_semitones = 0.0;
+            self.version.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
     /// Brings every song to this loudness in LUFS. `None` plays them as they are.
     pub fn set_level(&self, lufs: Option<f32>) {
@@ -512,13 +528,19 @@ impl SoftLimiter {
     }
 }
 
-/// Stereo-linked dual-grain Hann-windowed real-time pitch shifter.
+/// Stereo-linked WSOLA (Waveform Similarity Overlap-Add) real-time pitch shifter
+/// with 4-point cubic Hermite interpolation and cross-correlation grain phase alignment.
 /// At 0 semitones this is bypassed completely with zero latency and zero CPU.
 struct PitchShifter {
     buf: Vec<Vec<f32>>,
+    mono: Vec<f32>,
     write: usize,
     window: usize,
+    search: usize,
+    corr_len: usize,
     phase: f64,
+    /// Per-grain phase-aligned delay offsets (in samples, within `[-search, +search]`).
+    offsets: [f64; 2],
     current_semitones: f32,
     target_semitones: f32,
     mix: f32,
@@ -528,14 +550,20 @@ struct PitchShifter {
 
 impl PitchShifter {
     fn new(fs: f32, channels: usize, semitones: f32) -> Self {
-        let window = ((fs * 0.042).round() as usize).clamp(512, 4096);
-        let buf_len = (window * 2 + 16).next_power_of_two();
+        let window = ((fs * 0.056).round() as usize).clamp(1024, 4096);
+        let search = (window / 4).clamp(128, 1024);
+        let corr_len = ((fs * 0.008).round() as usize).clamp(128, 512);
+        let buf_len = (window * 2 + corr_len + 64).next_power_of_two();
         let active = semitones.abs() >= 0.01;
         Self {
             buf: vec![vec![0.; buf_len]; channels.max(1)],
+            mono: vec![0.; buf_len],
             write: 0,
             window,
+            search,
+            corr_len,
             phase: 0.,
+            offsets: [0., 0.],
             current_semitones: semitones,
             target_semitones: semitones,
             mix: if active { 1. } else { 0. },
@@ -552,18 +580,79 @@ impl PitchShifter {
         for ch in &mut self.buf {
             ch.fill(0.);
         }
+        self.mono.fill(0.);
         self.write = 0;
         self.phase = 0.;
+        self.offsets = [0., 0.];
     }
 
+    /// 4-point Catmull-Rom / cubic Hermite interpolation preserves high frequencies cleanly.
     #[inline]
-    fn sample_linear(ch: &[f32], mask: usize, write: usize, delay: f64) -> f32 {
-        let d = delay.max(1.0);
+    fn sample_cubic(ch: &[f32], mask: usize, write: usize, delay: f64) -> f32 {
+        let d = delay.max(2.0);
         let i0 = d.floor() as usize;
-        let frac = (d - i0 as f64) as f32;
-        let a = ch[write.wrapping_sub(i0) & mask];
-        let b = ch[write.wrapping_sub(i0 + 1) & mask];
-        a + (b - a) * frac
+        let t = (d - i0 as f64) as f32;
+        let xm1 = ch[write.wrapping_sub(i0.saturating_sub(1)) & mask];
+        let x0 = ch[write.wrapping_sub(i0) & mask];
+        let x1 = ch[write.wrapping_sub(i0 + 1) & mask];
+        let x2 = ch[write.wrapping_sub(i0 + 2) & mask];
+        let c1 = 0.5 * (x1 - xm1);
+        let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
+        let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+        ((c3 * t + c2) * t + c1) * t + x0
+    }
+
+    /// Finds the delay offset in `[-search, +search]` that best phase-aligns a freshly
+    /// launching grain (whose Hann weight is 0) with the currently dominant grain `ref_delay`.
+    fn align_grain_offset(&self, mask: usize, write: usize, nom_delay: f64, ref_delay: f64) -> f64 {
+        let ref_base = ref_delay.round() as isize;
+        let nom_base = nom_delay.round() as isize;
+        let search = self.search as isize;
+        let corr = self.corr_len;
+        let step = 4usize;
+
+        let score = |delta: isize| -> f32 {
+            let cand = (nom_base + delta).max(4) as usize;
+            let rbase = ref_base.max(4) as usize;
+            let mut dot = 0.0f32;
+            let mut energy = 1e-6f32;
+            let mut k = 0usize;
+            while k < corr {
+                let a = self.mono[write.wrapping_sub(rbase + k) & mask];
+                let b = self.mono[write.wrapping_sub(cand + k) & mask];
+                dot += a * b;
+                energy += b * b;
+                k += step;
+            }
+            // Normalized correlation with gentle bias toward small offsets so grains stay centered.
+            let penalty = 1.0 - 0.08 * (delta.abs() as f32 / (search.max(1) as f32));
+            (dot / energy.sqrt()) * penalty
+        };
+
+        // Coarse search across [-search, +search] with stride 4.
+        let mut best_delta = 0isize;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut d = -search;
+        while d <= search {
+            let s = score(d);
+            if s > best_score {
+                best_score = s;
+                best_delta = d;
+            }
+            d += 4;
+        }
+
+        // Fine 1-sample refinement around the coarse winner.
+        let fine_lo = (best_delta - 3).max(-search);
+        let fine_hi = (best_delta + 3).min(search);
+        for d in fine_lo..=fine_hi {
+            let s = score(d);
+            if s > best_score {
+                best_score = s;
+                best_delta = d;
+            }
+        }
+        best_delta as f64
     }
 
     #[inline]
@@ -591,27 +680,61 @@ impl PitchShifter {
             self.mix + dm * self.ramp
         };
 
-        let ratio = 2f64.powf(self.current_semitones as f64 / 12.0);
-        let w = self.window as f64;
-        // Phase advances proportionally to (1 - ratio) / window so two 180-deg-offset grains
-        // sweep delay continuously across [2, window + 2] without clicks.
-        self.phase = (self.phase + (1.0 - ratio) / w).rem_euclid(1.0);
-        let p0 = self.phase;
-        let p1 = (p0 + 0.5).rem_euclid(1.0);
-        let d0 = 2.0 + p0 * w;
-        let d1 = 2.0 + p1 * w;
-        // Raised-cosine (Hann) crossfade: g0 + g1 == 1.0 everywhere.
-        let g0 = (0.5 * (1.0 - (std::f64::consts::TAU * p0).cos())) as f32;
-        let g1 = 1.0 - g0;
-
         let mask = self.buf[0].len() - 1;
         let write = self.write;
+        let mut mono_sum = 0.0f32;
+        for (c, &sample) in frame.iter().enumerate() {
+            if let Some(ch) = self.buf.get_mut(c) {
+                ch[write] = sample;
+            }
+            mono_sum += sample;
+        }
+        self.mono[write] = mono_sum / (frame.len().max(1) as f32);
+
+        let ratio = 2f64.powf(self.current_semitones as f64 / 12.0);
+        let w = self.window as f64;
+        let guard = 4.0 + self.search as f64;
+        let prev_p0 = self.phase;
+        let prev_p1 = (prev_p0 + 0.5).rem_euclid(1.0);
+        let delta_p = (1.0 - ratio) / w;
+        let next_p0 = (prev_p0 + delta_p).rem_euclid(1.0);
+        let next_p1 = (next_p0 + 0.5).rem_euclid(1.0);
+
+        // When a grain wraps past phase 0 (or 1), its Hann weight is 0 — re-align its delay
+        // offset to lock waveform phase with the active grain at zero click cost.
+        let wrapped = |prev: f64, next: f64, dp: f64| -> bool {
+            if dp > 0.0 {
+                next < prev
+            } else if dp < 0.0 {
+                next > prev
+            } else {
+                false
+            }
+        };
+        if wrapped(prev_p0, next_p0, delta_p) {
+            let nom0 = guard + next_p0 * w;
+            let ref1 = guard + next_p1 * w + self.offsets[1];
+            self.offsets[0] = self.align_grain_offset(mask, write, nom0, ref1);
+        }
+        if wrapped(prev_p1, next_p1, delta_p) {
+            let nom1 = guard + next_p1 * w;
+            let ref0 = guard + next_p0 * w + self.offsets[0];
+            self.offsets[1] = self.align_grain_offset(mask, write, nom1, ref0);
+        }
+        self.phase = next_p0;
+
+        let max_delay = (mask - 4) as f64;
+        let d0 = (guard + next_p0 * w + self.offsets[0]).clamp(2.0, max_delay);
+        let d1 = (guard + next_p1 * w + self.offsets[1]).clamp(2.0, max_delay);
+        // Raised-cosine (Hann) crossfade: g0 + g1 == 1.0 everywhere.
+        let g0 = (0.5 * (1.0 - (std::f64::consts::TAU * next_p0).cos())) as f32;
+        let g1 = 1.0 - g0;
+
         for (c, sample) in frame.iter_mut().enumerate() {
-            let Some(ch) = self.buf.get_mut(c) else { continue };
+            let Some(ch) = self.buf.get(c) else { continue };
             let dry = *sample;
-            ch[write] = dry;
-            let wet = Self::sample_linear(ch, mask, write, d0) * g0
-                + Self::sample_linear(ch, mask, write, d1) * g1;
+            let wet = Self::sample_cubic(ch, mask, write, d0) * g0
+                + Self::sample_cubic(ch, mask, write, d1) * g1;
             *sample = dry + (wet - dry) * self.mix;
         }
         self.write = (write + 1) & mask;
@@ -1052,6 +1175,7 @@ mod tests {
                     preamp: Some(6.),
                     effect: EqEffect::None,
                     pitch_semitones: 0.,
+                    pitch_current_only: false,
                 });
             }
             if n == 30000 {
@@ -1305,5 +1429,39 @@ mod tests {
         assert!(cut < flat_mid * 0.55, "cut={cut} flat={flat_mid}");
         let mut rt3 = EqRuntime::new(Arc::new(EqShared::new()), 48000., 2);
         assert!((flat_hi - sine_rms(48000., 6000., &mut rt3, 48000)).abs() < 0.02);
+    }
+
+    #[test]
+    fn wsola_pitch_shifter_shifts_cleanly_and_bypasses_at_zero() {
+        // Bit-transparent bypass at 0 semitones.
+        let mut bypass = PitchShifter::new(48000., 2, 0.);
+        let mut frame = [0.42f32, -0.37f32];
+        bypass.process_frame(&mut frame);
+        assert_eq!(frame, [0.42, -0.37]);
+
+        // Shifting a 440 Hz sine up by +4 semitones should stay bounded, smooth,
+        // and preserve energy without comb-cancellation dropouts.
+        let mut shifter = PitchShifter::new(48000., 2, 4.);
+        let mut sum_sq = 0.0f64;
+        let mut max_step = 0.0f32;
+        let mut prev = 0.0f32;
+        let total = 48000;
+        let start = 12000;
+        for n in 0..total {
+            let x = (std::f64::consts::TAU * 440.0 * n as f64 / 48000.0).sin() as f32 * 0.5;
+            let mut f = [x, x];
+            shifter.process_frame(&mut f);
+            assert!(f[0].is_finite() && f[1].is_finite());
+            assert!((f[0] - f[1]).abs() < 1e-6, "stereo phase drifted");
+            if n >= start {
+                sum_sq += (f[0] as f64) * (f[0] as f64);
+                max_step = max_step.max((f[0] - prev).abs());
+            }
+            prev = f[0];
+        }
+        let rms = (sum_sq / (total - start) as f64).sqrt();
+        // Pure 0.5-amp sine RMS is ~0.3535; phase-locked WSOLA keeps > 0.29 without clicks.
+        assert!(rms > 0.28 && rms < 0.42, "unexpected shifted rms={rms}");
+        assert!(max_step < 0.12, "click or discontinuity detected: max_step={max_step}");
     }
 }

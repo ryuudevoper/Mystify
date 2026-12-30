@@ -14,6 +14,19 @@ pub struct MenuExit {
     confirmed: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ImportDraft {
+    pub path: std::path::PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub description: String,
+    pub duration_ms: u64,
+    pub is_explicit: bool,
+    pub cover_bytes: Option<Arc<Vec<u8>>>,
+    pub cover_art: ImageSet,
+}
+
 #[derive(Clone)]
 pub enum Menu {
     ShuffleStyle,
@@ -30,6 +43,7 @@ pub enum Menu {
         folder: bool,
     },
     Delete(String, String),
+    RemoveDownload(String, String),
     PlaylistAdd(LibraryItem, Box<Track>, AddCheck),
     /// Something an extension has to say, optionally with sections, progress, and action buttons.
     Message {
@@ -62,6 +76,11 @@ pub enum Menu {
         saving: bool,
         error: bool,
     },
+    /// Official-style modal for importing up to 10 local audio files to Spotify's cloud.
+    ImportModal {
+        items: Vec<ImportDraft>,
+        index: usize,
+    },
 }
 impl Menu {
     pub fn track(t: Track, src: Option<(String, String)>) -> Self {
@@ -85,7 +104,7 @@ impl Menu {
     }
     /// A box in the middle of the window, in place of a list of actions. Signing out has its own.
     fn is_dialog(&self) -> bool {
-        matches!(self, Edit { .. } | Delete(..) | PlaylistAdd(..) | Clear | ProfileEdit { .. } | Message { .. })
+        matches!(self, Edit { .. } | Delete(..) | RemoveDownload(..) | PlaylistAdd(..) | Clear | ProfileEdit { .. } | ImportModal { .. } | Message { .. })
     }
     fn key(&self) -> String {
         match self {
@@ -105,6 +124,7 @@ impl Menu {
             Create => "create".into(),
             Edit { uri, folder, .. } => format!("edit:{uri}:{folder}"),
             Delete(u, _) => format!("delete:{u}"),
+            RemoveDownload(u, _) => format!("remove-download:{u}"),
             PlaylistAdd(item, track, _) => format!("add:{}:{}", item.uri, track.uri),
             Message { from, title, .. } => format!("message:{from}:{title}"),
             Move(u) => format!("move:{u}"),
@@ -112,6 +132,7 @@ impl Menu {
             Clear => "clear".into(),
             Profile { username, .. } => format!("profile:{username}"),
             ProfileEdit { username, .. } => format!("profile-edit:{username}"),
+            ImportModal { .. } => "import-modal".into(),
         }
     }
     pub fn same_target(&self, other: &Self) -> bool {
@@ -289,6 +310,8 @@ enum Do {
     Snooze(u64),
     FavoriteArtist(String, String),
     Queue(bool),
+    /// Look the local song up, then write what is found into the file.
+    FixLocal(Box<Track>),
     Edit(String),
     Pin(String, bool),
     Sleep(SleepChoice),
@@ -315,6 +338,9 @@ enum Do {
         pick: bool,
     },
     ExportCancel,
+    PickImportAudio,
+    ImportLocal(Track),
+    DeleteImported(String, String),
     SelectTracks(String),
     EditProfile(String),
     CopyProfile(String),
@@ -426,7 +452,7 @@ impl Desk {
     }
 
     /// Dialogs sit in the middle of the window, menus where they were opened.
-    fn menu_area(&self, ctx: &Context, m: &Menu, entries: &[Entry]) -> Rect {
+    fn menu_area(&self, ctx: &mut Context, m: &Menu, entries: &[Entry]) -> Rect {
         let size = Self::menu_size(ctx, m, entries);
         if phone::narrow(ctx) {
             return phone::sheet(ctx, size, m.is_dialog() || matches!(m, Logout));
@@ -437,14 +463,30 @@ impl Desk {
             Rect::from_min_size(self.v.menu_pos, size).clamp_inside(ctx.screen.shrink(12.))
         }
     }
-    fn menu_size(ctx: &Context, m: &Menu, entries: &[Entry]) -> Vec2 {
+    fn menu_size(ctx: &mut Context, m: &Menu, entries: &[Entry]) -> Vec2 {
         let dialog = m.is_dialog();
-        let w = if matches!(m, ProfileEdit { .. }) {
+        let w = if matches!(m, ImportModal { .. }) {
+            580.
+        } else if matches!(m, ProfileEdit { .. }) {
             448.
         } else if matches!(m, Message { sections, buttons, .. } if !sections.is_empty() || !buttons.is_empty()) {
             520.
         } else if dialog {
             428.
+        } else if matches!(m, ShuffleStyle) {
+            let max_w = (ctx.screen.width() - 24.).clamp(278., 380.);
+            entries
+                .iter()
+                .map(|e| {
+                    let lw = ctx.measure(&e.label, 14.5, Weight::Medium).x;
+                    let hw = e
+                        .hint
+                        .as_deref()
+                        .map_or(0., |h| ctx.measure(h, 12.5, Weight::Medium).x + 20.);
+                    lw + hw + MENU_PAD * 2. + 66.
+                })
+                .fold(278_f32, f32::max)
+                .min(max_w)
         } else if matches!(m, Song(..)) || matches!(m, Artist { .. }) || matches!(m, TrackColumns) {
             286.
         } else {
@@ -459,7 +501,8 @@ impl Desk {
             Edit { uri, folder, .. } if !uri.is_empty() && !*folder => 300.,
             Edit { .. } => 200.,
             ProfileEdit { .. } => 330.,
-            Delete(..) | PlaylistAdd(..) | Clear => 206.,
+            ImportModal { items, .. } => if items.is_empty() { 340. } else { 446. },
+            Delete(..) | RemoveDownload(..) | PlaylistAdd(..) | Clear => 206.,
             TrackColumns => 252.,
             // About as much as the text needs. The rest scrolls.
             Message { body, sections, progress, .. } => {
@@ -618,8 +661,9 @@ impl Desk {
                     PlaylistAdd(item, track, status) => {
                         selected = add_dialog(ui, a, item, track, *status, &mut close);
                     }
-                    Delete(..) | Clear => selected = self.confirm_dialog(ui, a, &m, &mut close),
+                    Delete(..) | RemoveDownload(..) | Clear => selected = self.confirm_dialog(ui, a, &m, &mut close),
                     ProfileEdit { .. } => self.profile_dialog(ui, &mut m, &mut close),
+                    ImportModal { .. } => self.import_dialog(ui, &mut m, &mut close),
                     TrackColumns => self.track_columns_menu(ui),
                     _ => rows = menu_rows(ui, entries),
                 }

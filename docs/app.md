@@ -28,6 +28,7 @@ The repository is a Cargo workspace with five crates plus a vendored UI toolkit:
 | `session.rs` & `session/events.rs` | `Desk` initialization, navigation (`go`, `open`), background `Event` handling, playback sync |
 | `worker.rs` | Background `Jobs` runner (page fetches, cover downloads, lyrics, offline downloads, connectivity checks) |
 | `pages.rs` | Album, Playlist, Artist, Track, Show, Search, What's New (`Releases`), Cards, and interactive cover art lightbox (`artwork_view`) |
+| `discover_weekly.rs` | Spotify-provided Discover Weekly choices, selection/reset requests, confirmed playlist refreshes, and retry state |
 | `stage.rs` | Full-Screen / Expanded player, resizable cover/lyrics split, Details panel, Connect/Devices pane, quick stage EQ popover |
 | `verse.rs` & `sung.rs` | Synced lyrics rendering, karaoke word/syllable timing, simultaneous overlapping vocal lines, per-song lyric offset |
 | `equalizer.rs` | Full Settings EQ card, compact Full-Screen EQ editor, live FFT frequency bars, and ambient Full-Screen visualizer |
@@ -82,6 +83,13 @@ cargo test --locked -p mystify i18n
 ```
 
 ## Common contributor workflows
+
+Discover Weekly row dismissals live in the account- and playlist-scoped preferences in
+hidden_tracks.rs. Spotify's playlist format metadata identifies Discover Weekly independently
+of its translated title. Hiding filters both the displayed order and playlist playback, including
+the active player's upcoming tracks. Original playlist data, likes and offline snapshots remain
+available for restoration. The restore control stays available when every song is hidden.
+This is a local preference; it does not remove songs from Spotify or submit recommendation feedback.
 
 ### Adding a persistent setting
 

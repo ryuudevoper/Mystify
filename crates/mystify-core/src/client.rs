@@ -206,6 +206,28 @@ impl ApiClient {
         decode_bytes(resp).await
     }
 
+    /// Unauthenticated PUT with raw bytes and `Content-Type` (e.g. signed cloud upload URLs).
+    pub async fn put_public_bytes(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), SpotifyError> {
+        let resp = self
+            .http
+            .request(Method::PUT, url)
+            .header(CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SpotifyError::Status { status, body });
+        }
+        Ok(())
+    }
+
     /// Unauthenticated GET enforcing a hard upper byte limit before buffering.
     pub async fn get_public_bytes_limited(
         &self,
@@ -275,6 +297,51 @@ impl ApiClient {
             });
         }
         Ok(resp)
+    }
+
+    /// Authenticated HTTP request returning `(status, raw_bytes)` without forcing
+    /// `App-Platform: WebPlayer`. Used by `social-connect` (Spotify Jam) and
+    /// `url-dispenser` endpoints that require desktop tokens and status inspection.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<(u16, Vec<u8>), SpotifyError> {
+        let body = body.map(std::sync::Arc::new);
+        let resp = self
+            .send_auth(|token| {
+                let mut req = self
+                    .http
+                    .request(method.clone(), url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(ACCEPT, "application/json")
+                    .header(USER_AGENT, SPOTIFY_UA)
+                    .header("Spotify-App-Version", SPOTIFY_DESKTOP_VERSION);
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                match &body {
+                    Some(b) => {
+                        req = req
+                            .header(CONTENT_TYPE, "application/json")
+                            .header(reqwest::header::CONTENT_LENGTH, b.len());
+                        req.body((**b).clone())
+                    }
+                    None => {
+                        if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+                            // Google's frontend in front of spclient rejects bodyless POST/PUT with 411.
+                            req = req.header(reqwest::header::CONTENT_LENGTH, 0);
+                        }
+                        req
+                    }
+                }
+            })
+            .await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((status, bytes))
     }
 
     /// Lightweight reachability check against Spotify using the configured HTTP client/proxy.

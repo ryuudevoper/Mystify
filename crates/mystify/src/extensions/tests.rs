@@ -298,6 +298,16 @@ fn the_examples_work() {
     let b = example(2);
     let Call::Theme { colors: Some(colors) } = b.next() else { panic!() };
     assert!(css::from_vars([&colors].into_iter()).accent.unwrap().luma() > 0.5);
+    let b = example(3);
+    while !matches!(b.next(), Call::Keys { keys } if keys.len() == 4) {}
+    b.handle.send(&json!({ "type": "state", "state": state(&a_song("solo", false), true, 10_000) }));
+    b.handle.send(&json!({ "type": "key", "keys": "shift+i" }));
+    while !matches!(b.next(), Call::Notify { text, .. } if text.contains("Section start marked")) {}
+    b.handle.send(&json!({ "type": "state", "state": state(&a_song("solo", false), true, 25_000) }));
+    b.handle.send(&json!({ "type": "key", "keys": "shift+o" }));
+    while !matches!(b.next(), Call::Notify { text, .. } if text.contains("Saved Section 1")) {}
+    b.handle.send(&json!({ "type": "key", "keys": "shift+l" }));
+    while !matches!(b.next(), Call::Seek { ms } if (9_500..=10_500).contains(&ms)) {}
     for (file, code) in EXAMPLES {
         let m = Meta::parse(file, code);
         assert!(!m.network && !m.description.is_empty() && m.name != file);

@@ -1506,6 +1506,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                             live.settled_monitor = mon;
                             live.settled_scale = live.window.scale_factor().max(0.25);
                             live.pending_monitor = None;
+                            if live.window.is_maximized() && live.window.fullscreen().is_none() {
+                                refit_maximized_on_monitor(&live.window);
+                            }
                         } else if pointer_drag_active() {
                             // Wait until the drag finishes (or WM_DPICHANGED handles it natively)
                             // so we never fight the OS drag loop or ping-pong across the bezel.
@@ -1873,15 +1876,79 @@ fn apply_monitor_transition(
     };
     if target != cur {
         let _ = live.window.request_inner_size(target);
-        if let Ok(pos) = live.window.outer_position() {
-            let new_pos = position_after_resize(pos, cur, target, mon_pos, mon_size, new_scale);
-            if new_pos != pos {
-                live.window.set_outer_position(new_pos);
-            }
+    }
+    if let Ok(pos) = live.window.outer_position() {
+        let new_pos = position_after_resize(pos, cur, target, mon_pos, mon_size, new_scale);
+        if new_pos != pos {
+            live.window.set_outer_position(new_pos);
         }
     }
     live.settled_size = target;
 }
+
+/// Re-fits a maximized borderless window to its current monitor's work area on Windows
+/// when moved between monitors of different resolutions (including same-DPI monitors).
+#[cfg(windows)]
+fn refit_maximized_on_monitor(w: &winit::window::Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = w.window_handle() {
+        if let RawWindowHandle::Win32(raw) = handle.as_raw() {
+            let hwnd = raw.hwnd.get() as isize;
+            #[repr(C)]
+            #[derive(Default)]
+            struct RectW {
+                left: i32,
+                top: i32,
+                right: i32,
+                bottom: i32,
+            }
+            #[repr(C)]
+            struct MonitorInfoW {
+                cb_size: u32,
+                rc_monitor: RectW,
+                rc_work: RectW,
+                dw_flags: u32,
+            }
+            unsafe extern "system" {
+                fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+                fn GetMonitorInfoW(hmon: isize, lpmi: *mut MonitorInfoW) -> i32;
+                fn SetWindowPos(
+                    hwnd: isize,
+                    after: isize,
+                    x: i32,
+                    y: i32,
+                    cx: i32,
+                    cy: i32,
+                    flags: u32,
+                ) -> i32;
+            }
+            unsafe {
+                let mon = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+                let mut mi = MonitorInfoW {
+                    cb_size: std::mem::size_of::<MonitorInfoW>() as u32,
+                    rc_monitor: RectW::default(),
+                    rc_work: RectW::default(),
+                    dw_flags: 0,
+                };
+                if GetMonitorInfoW(mon, &mut mi) != 0 {
+                    let work = mi.rc_work;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        0,
+                        work.left,
+                        work.top,
+                        work.right - work.left,
+                        work.bottom - work.top,
+                        0x0004 | 0x0010 | 0x0020, // SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn refit_maximized_on_monitor(_w: &winit::window::Window) {}
 
 /// Keeps a resized window anchored around its previous horizontal center and inside `mon_pos..mon_size`.
 fn position_after_resize(

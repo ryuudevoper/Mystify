@@ -4,12 +4,23 @@
 //! build without the variable still talks to Spotify. Paste one of the `BAD_*` links into
 //! search to open a failing, endless, empty, malformed or very long page.
 use super::*;
+use mystify_core::playlist_signals::{PlaylistSignal, RESET_SIGNAL};
+use std::sync::Mutex;
 
 pub const BAD_OFFLINE: &str = "spotify:album:offline";
 pub const BAD_ENDLESS: &str = "spotify:album:endless";
 pub const BAD_EMPTY: &str = "spotify:playlist:empty";
 pub const BAD_FIELDS: &str = "spotify:album:broken";
 pub const BAD_HUGE: &str = "spotify:playlist:huge";
+pub const DISCOVER_WEEKLY: &str = "spotify:playlist:fixtureDiscoverWeekly1";
+const WEEKLY_CHOICES: &[(&str, &str)] = &[
+    ("session_control_display$genre$indie", "Go deeper into indie"),
+    ("session_control_display$genre$rnb", "Lean into r&b"),
+    ("session_control_display$genre$newage", "Make it more new age"),
+    ("session_control_display$genre$phonk", "More phonk vibes"),
+    ("session_control_display$genre$corrido", "Give me more corrido"),
+];
+static WEEKLY_SELECTION: Mutex<Option<String>> = Mutex::new(None);
 /// A page of the catalog shows up after this long, so loading states can be seen.
 const LATENCY: Duration = Duration::from_millis(320);
 const LONG: &str = "The Unreasonably Long Name of an Interlude That Became the Closing Track (Live at the Old Observatory, 2025 Remaster)";
@@ -164,6 +175,7 @@ fn library() -> LibraryV3 {
         item(LIKED_SONGS_URI.into(), LibraryKind::LikedSongs, "Liked Songs", "64 songs", "", true),
         item("spotify:your-episodes".into(), LibraryKind::YourEpisodes, "Your Episodes", "3 new", "pod_city", true),
         item("spotify:user:mira:folder:trips".into(), LibraryKind::Folder, "Поездки", "4 playlists", "", false),
+        item(DISCOVER_WEEKLY.into(), LibraryKind::Playlist, "Discover Weekly", "Spotify", "discover_weekly", false),
     ];
     for p in PLAYLISTS {
         items.push(item(format!("spotify:playlist:{}", p.0), LibraryKind::Playlist, p.1, p.2, p.0, p.0 == "m_road"));
@@ -195,7 +207,26 @@ fn list(uri: &str, title: &str, owner: &str, description: &str, cover: Option<&s
         total_tracks: tracks.len() as u64,
         total_ms: tracks.iter().map(|t| t.duration_ms).sum(),
         tracks,
+        ..Default::default()
     })
+}
+fn weekly(selected: Option<&str>) -> Page {
+    let tracks = match selected {
+        Some("session_control_display$genre$indie") => album_tracks(&ALBUMS[1]),
+        Some("session_control_display$genre$rnb") => album_tracks(&ALBUMS[6]),
+        Some("session_control_display$genre$newage") => album_tracks(&ALBUMS[3]),
+        // An empty response still has controls, so All can recover the playlist.
+        Some("session_control_display$genre$phonk") => Vec::new(),
+        Some("session_control_display$genre$corrido") => album_tracks(&ALBUMS[8]),
+        _ => mix(13, 30),
+    };
+    let Page::List(mut page) = list(DISCOVER_WEEKLY, "Discover Weekly", "Spotify",
+        "Your weekly mixtape of fresh music. Enjoy new discoveries and deep cuts picked just for you.",
+        Some("discover_weekly"), tracks) else { unreachable!() };
+    page.signals = WEEKLY_CHOICES.iter().map(|(identifier, label)| PlaylistSignal {
+        identifier: (*identifier).into(), label: (*label).into(), selected: Some(*identifier) == selected,
+    }).collect();
+    Page::List(page)
 }
 fn album(id: &str) -> Option<Page> {
     let a = ALBUMS.iter().find(|a| a.0 == id)?;
@@ -319,6 +350,7 @@ fn build(r: &Route) -> Option<Page> {
     let item = |u: &str| -> Option<Page> {
         let id = u.rsplit(':').next()?;
         match u {
+            DISCOVER_WEEKLY => return Some(weekly(WEEKLY_SELECTION.lock().unwrap().as_deref())),
             LIKED => {
                 let mut tracks = mix(11, 64);
                 for (n, t) in tracks.iter_mut().enumerate() {
@@ -416,6 +448,25 @@ pub async fn page(r: &Route) -> Option<Result<Page, SpotifyError>> {
     tokio::time::sleep(LATENCY).await;
     let offline = || SpotifyError::Io(std::io::Error::other("fixture: offline"));
     Some(if r.uri() == BAD_OFFLINE { Err(offline()) } else { build(r).ok_or_else(offline) })
+}
+/// Applies a choice only to the invented Discover Weekly while fixtures are enabled.
+/// `None` reloads the current result without emitting the choice a second time.
+pub async fn weekly_signal(uri: &str, identifier: Option<&str>) -> Option<Result<Page, SpotifyError>> {
+    if !active() || uri != DISCOVER_WEEKLY {
+        return None;
+    }
+    tokio::time::sleep(LATENCY).await;
+    let mut selected = WEEKLY_SELECTION.lock().unwrap();
+    if let Some(identifier) = identifier {
+        if identifier == RESET_SIGNAL {
+            *selected = None;
+        } else if WEEKLY_CHOICES.iter().any(|(id, _)| *id == identifier) {
+            *selected = Some(identifier.into());
+        } else {
+            return Some(Err(SpotifyError::Status { status: 400, body: "fixture: unknown Discover Weekly choice".into() }));
+        }
+    }
+    Some(Ok(weekly(selected.as_deref())))
 }
 
 #[test]
