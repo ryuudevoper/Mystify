@@ -132,6 +132,7 @@ type Pairs = Vec<(String, String)>;
 
 /// Asked again after this long, as someone may have written or improved a translation since.
 const KEPT: Duration = Duration::from_secs(60 * 24 * 60 * 60);
+/// The same for a song that is not translated, or only in part.
 const KEPT_WITHOUT: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 /// About 12 MB.
 const MOST_KEPT: usize = 3000;
@@ -149,15 +150,15 @@ fn kept_file(uri: &str, language: &str) -> Option<std::path::PathBuf> {
     (plain(id) && plain(language)).then(|| data_dir().join("translations").join(format!("{id}.{language}.json")))
 }
 
-/// What was kept, and whether it is still good without asking again.
-fn read_kept(file: &std::path::Path) -> Option<(Pairs, bool)> {
+/// What was kept, and whether it is still good without asking again. `enough` says whether it is all of the song.
+fn read_kept(file: &std::path::Path, enough: impl Fn(&Pairs) -> bool) -> Option<(Pairs, bool)> {
     let kept: Kept = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let age = std::fs::metadata(file).ok()?.modified().ok()?.elapsed().unwrap_or_default();
     Some(match kept {
         // Only one edition was looked at then.
         Kept::Before(known) => (known, false),
         Kept::Now { editions } => {
-            let good = age < if editions.is_empty() { KEPT_WITHOUT } else { KEPT };
+            let good = age < if enough(&editions) { KEPT } else { KEPT_WITHOUT };
             (editions, good)
         }
     })
@@ -312,7 +313,7 @@ fn covers(lines: &[Voices<String>], known: &Pairs) -> bool {
 /// there at once the next time, also without a connection.
 pub async fn load_translation(api: &ApiClient, track: &Track, language: &str, lines: &[Voices<String>]) -> Option<Vec<Voices<Option<String>>>> {
     let file = kept_file(&track.uri, language);
-    let kept = file.as_deref().and_then(read_kept);
+    let kept = file.as_deref().and_then(|f| read_kept(f, |known| covers(lines, known)));
     let known = match kept {
         Some((known, true)) => known,
         old => match fetch_known(api, track, language, |known| covers(lines, known)).await {
@@ -571,16 +572,22 @@ mod tests {
     fn what_was_found_is_kept_for_the_next_time() {
         let dir = std::env::temp_dir().join(format!("mystify-kept-{}", std::process::id()));
         let file = dir.join("a.pt.json");
-        assert!(read_kept(&file).is_none());
+        let all = |known: &Pairs| !known.is_empty();
+        assert!(read_kept(&file, all).is_none());
         let known = vec![("Hold me".to_owned(), "Me abraça".to_owned())];
         keep(&file, &known);
-        assert_eq!(read_kept(&file), Some((known.clone(), true)));
+        assert_eq!(read_kept(&file, all), Some((known.clone(), true)));
+        // Part of a song is asked for again sooner, as listeners go on translating it.
+        let week = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(week).unwrap();
+        assert_eq!(read_kept(&file, all), Some((known.clone(), true)));
+        assert_eq!(read_kept(&file, |_| false), Some((known.clone(), false)));
         // From when only one edition was looked at. Still there without a connection.
         std::fs::write(&file, r#"[["Hold me","Me abraça"]]"#).unwrap();
-        assert_eq!(read_kept(&file), Some((known, false)));
+        assert_eq!(read_kept(&file, all), Some((known, false)));
         // Songs without a translation are not asked for each time either.
         keep(&file, &Vec::new());
-        assert_eq!(read_kept(&file), Some((Vec::new(), true)));
+        assert_eq!(read_kept(&file, all), Some((Vec::new(), true)));
         std::fs::remove_dir_all(dir).unwrap();
         // Only names that stay inside the folder.
         assert!(kept_file("spotify:track:../../x", "pt").is_none());
