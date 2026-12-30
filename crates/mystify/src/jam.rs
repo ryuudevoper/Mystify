@@ -3,6 +3,18 @@
 use super::*;
 use mystify_core::jam::{JamJoinMode, JamJoinOutcome, JamSession, JamUpdate, JamUpdateReason, JAM_MAX_MEMBERS};
 
+/// The text to look up for what Spotify or the connection said, and the status in it.
+fn pattern(message: &str) -> (String, Option<&str>) {
+    let status = message.split_once("(HTTP ").and_then(|(_, rest)| rest.split_once(')')).map(|(status, _)| status);
+    (status.map_or_else(|| message.to_owned(), |status| message.replace(status, "{status}")), status)
+}
+
+/// The same in the language of the app.
+fn in_words(message: &str) -> String {
+    let (key, status) = pattern(message);
+    tf(&key, &[("status", status.unwrap_or_default())])
+}
+
 impl Desk {
     /// True when the account plan is known to be Spotify Free.
     pub fn is_free_account(&self) -> bool {
@@ -193,6 +205,7 @@ impl Desk {
                 ctx.toast(Some(Icon::Check), tr("Jam started"));
             }
             Err((_premium, msg)) => {
+                let msg = in_words(&msg);
                 self.v.jam.error = Some(msg.clone());
                 ctx.toast(Some(Icon::Warning), &msg);
             }
@@ -216,6 +229,7 @@ impl Desk {
                 self.v.jam.error = None;
             }
             Err(msg) => {
+                let msg = in_words(&msg);
                 self.v.jam.preview = None;
                 self.v.jam.error = Some(msg);
             }
@@ -245,6 +259,7 @@ impl Desk {
                 self.connect.refresh();
             }
             Err(msg) => {
+                let msg = in_words(&msg);
                 self.v.jam.error = Some(msg.clone());
                 ctx.toast(Some(Icon::Warning), &msg);
             }
@@ -263,6 +278,7 @@ impl Desk {
                 ctx.toast(Some(Icon::Check), tr("Jam ended"));
             }
             Err(msg) => {
+                let msg = in_words(&msg);
                 self.v.jam.error = Some(msg.clone());
                 ctx.toast(Some(Icon::Warning), &msg);
             }
@@ -281,6 +297,7 @@ impl Desk {
                 ctx.toast(Some(Icon::Check), tr("Left Jam"));
             }
             Err(msg) => {
+                let msg = in_words(&msg);
                 self.v.jam.error = Some(msg.clone());
                 ctx.toast(Some(Icon::Warning), &msg);
             }
@@ -303,6 +320,7 @@ impl Desk {
                 ctx.toast(Some(Icon::Check), tr("Removed from Jam"));
             }
             Err(msg) => {
+                let msg = in_words(&msg);
                 self.v.jam.error = Some(msg.clone());
                 ctx.toast(Some(Icon::Warning), &msg);
             }
@@ -324,6 +342,7 @@ impl Desk {
                 }
             }
             Err(msg) => {
+                let msg = in_words(&msg);
                 self.v.jam.error = Some(msg.clone());
                 ctx.toast(Some(Icon::Warning), &msg);
             }
@@ -540,14 +559,9 @@ impl Desk {
         }
 
         if let Some(err) = self.v.jam.error.clone() {
-            text(
-                ui,
-                sub(card, pad, y, inner_w, 32.),
-                &err,
-                11.5,
-                Weight::Medium,
-                Color::hex(0xff8e8e),
-            );
+            ui.in_rect("jam-error", sub(card, pad, y, inner_w, 32.), |ui| {
+                ui.styled_text(&err, TextStyle::new(11.5).weight(Weight::Medium).wrap(inner_w), Color::hex(0xff8e8e));
+            });
         }
     }
 
@@ -724,5 +738,17 @@ impl Desk {
                 Color::hex(0xff8e8e),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_known_whatever_their_status() {
+        // Another test may use another language meanwhile, so none is chosen here.
+        assert_eq!(pattern("Could not start Jam (HTTP 403)."), ("Could not start Jam (HTTP {status}).".into(), Some("403")));
+        assert_eq!(pattern("Invalid Spotify link."), ("Invalid Spotify link.".into(), None));
     }
 }
