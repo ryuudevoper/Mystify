@@ -1,5 +1,7 @@
 {
   "pt": [
+    "Letra no ritmo da voz: o Mystify escuta a música e acende cada palavra quando ela é cantada, inclusive as notas longas. Dá para desligar em Configurações > Áudio > Letras Vivas.",
+    "Letras de outra gravação, adiantadas ou atrasadas, são acertadas sozinhas quando dá para ter certeza.",
     "Spotify Jam: ouça junto com amigos pelo painel de aparelhos. Com conta gratuita dá para entrar por um link; criar um Jam exige Premium.",
     "Baseado no Mystify 0.9.10, com as telas novas em português.",
     "Arquivos locais: abas por álbum e artista, mixes para você e correção de capa e dados das músicas.",
@@ -8,6 +10,8 @@
     "PC: escolha se a música muda para o aparelho de som novo e se ela pausa quando ele desconecta."
   ],
   "en": [
+    "Lyrics in time with the voice: Mystify listens to the song and lights each word as it is sung, long notes too. Turn it off in Settings > Audio > Living lyrics.",
+    "Lyrics of another recording that run early or late are moved into place when that is clear.",
     "Spotify Jam: listen together with friends from the devices panel. Free accounts can join with a link, and starting one needs Premium.",
     "Based on Mystify 0.9.10.",
     "Local files: tabs for albums and artists, mixes for you, and a fixer for covers and song info.",

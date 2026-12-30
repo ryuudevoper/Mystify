@@ -482,6 +482,21 @@ impl Desk {
             self.jobs.translate(song.clone(), language, l.lines.iter().map(|l| (l.words.clone(), l.background_words.clone())).collect())
         }
     }
+    /// Once for the lyrics on `page`: lets their words follow the voice in the song.
+    fn follow_voice(&mut self, song: &Track, page: &Arc<Page>) {
+        let Page::Lyrics(l) = page.as_ref() else { return };
+        let at = Arc::as_ptr(page) as usize;
+        if !self.extra.lively(self.extra.no_lyric_follow) || self.v.heard.get(&song.uri) == Some(&at) {
+            return;
+        }
+        if self.v.heard.len() >= 200 {
+            self.v.heard.clear()
+        }
+        self.v.heard.insert(song.uri.clone(), at);
+        if in_time::wanted(l) {
+            self.jobs.follow(song.uri.clone(), l.clone(), self.extra.track_offset(&song.uri) == 0)
+        }
+    }
     /// How the lines of a song are read, once that is worked out.
     fn readings(&mut self, uri: &str, l: &lyrics::Lyrics) -> Option<Arc<Vec<LineReading>>> {
         let (furigana, latin) = readings::wanted(l.lines.iter().map(|l| l.words.as_str()));
@@ -543,7 +558,8 @@ impl Desk {
         }
         let page = self.pages.get(&key).cloned();
         if let Some(page) = &page {
-            self.translate(song, page)
+            self.translate(song, page);
+            self.follow_voice(song, page)
         }
         let Some(Page::Lyrics(l)) = page.as_deref() else {
             if self.v.offline && !is_local {

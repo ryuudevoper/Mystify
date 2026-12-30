@@ -137,7 +137,22 @@ impl Desk {
                         for (line, text) in l.lines.iter_mut().zip(found) {
                             (line.translation, line.background_translation) = text
                         }
-                        self.pages.insert(key, Arc::new(Page::Lyrics(l)));
+                        self.lyrics_changed(key, l);
+                        ctx.request_repaint()
+                    }
+                }
+            }
+            Event::InTime(uri, lyrics) => {
+                let (before, mut after) = *lyrics;
+                let key = Route::Lyrics(uri);
+                if let Some(Page::Lyrics(l)) = self.pages.get(&key).map(Arc::as_ref) {
+                    let same = l.lines.len() == before.lines.len() && l.lines.iter().zip(&before.lines).all(|(a, b)| a.start_ms == b.start_ms && a.words == b.words);
+                    if same && self.extra.lively(self.extra.no_lyric_follow) {
+                        // A translation may have come in the meantime.
+                        for (line, now) in after.lines.iter_mut().zip(&l.lines) {
+                            (line.translation, line.background_translation) = (now.translation.clone(), now.background_translation.clone())
+                        }
+                        self.lyrics_changed(key, after);
                         ctx.request_repaint()
                     }
                 }
@@ -824,6 +839,18 @@ impl Desk {
         pick.items = result.ok();
     }
 
+    /// Shows the same lyrics with something more to them, which is no reason to ask for that again.
+    fn lyrics_changed(&mut self, key: Route, lyrics: mystify_core::lyrics::Lyrics) {
+        let page = Arc::new(Page::Lyrics(lyrics));
+        if let Route::Lyrics(uri) = &key {
+            for asked in [&mut self.v.translated, &mut self.v.heard] {
+                if let Some(at) = asked.get_mut(uri) {
+                    *at = Arc::as_ptr(&page) as usize
+                }
+            }
+        }
+        self.pages.insert(key, page);
+    }
     fn credits_loaded(&mut self, ctx: &mut Context, uri: &str, result: Result<TrackCredits, &'static str>) {
         if self.v.side_credits.0 == uri {
             self.v.side_credits.1 = result.as_ref().ok().cloned();

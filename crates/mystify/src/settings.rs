@@ -834,6 +834,7 @@ impl Desk {
                 // Without translations that others wrote, or with them again.
                 this.pages.retain(|route, _| !matches!(route, Route::Lyrics(_)));
                 this.v.translated.clear();
+                this.v.heard.clear();
                 this.save()
             }
             setting_hint(ui, tr("When off, lyrics look and work as in the official Mystify."));
@@ -891,6 +892,15 @@ impl Desk {
                     this.save()
                 }
             }
+            if this.setting_switch(ui, tr("Words follow the voice in the song"), !this.extra.no_lyric_follow) {
+                this.extra.no_lyric_follow ^= true;
+                // The times as they were written, or compared again.
+                this.pages.retain(|route, _| !matches!(route, Route::Lyrics(_)));
+                this.v.translated.clear();
+                this.v.heard.clear();
+                this.save()
+            }
+            setting_hint(ui, tr("Mystify listens to the song on this device, so long notes stay lit as long as they are sung. Nothing is sent anywhere."));
             let mut switch = |ui: &mut Ui, label: &str, pick: Pick| {
                 let off = *pick(&mut this.extra);
                 if this.setting_switch(ui, label, !off) {

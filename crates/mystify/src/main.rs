@@ -31,6 +31,7 @@ mod extensions;
 mod friends_panel;
 #[cfg(any(test, target_os = "android"))]
 mod headset;
+mod in_time;
 mod home;
 mod hidden_tracks;
 mod hotkeys;

@@ -62,6 +62,8 @@ pub enum Event {
     LibraryFolder(String, u64, Result<Vec<LibraryItem>, &'static str>),
     Credits(String, Result<TrackCredits, &'static str>),
     Readings(String, Vec<mystify_core::readings::LineReading>),
+    /// Lyrics of a song as they were and with the times that the voice in it has.
+    InTime(String, Box<(mystify_core::lyrics::Lyrics, mystify_core::lyrics::Lyrics)>),
     /// What the lines of a song mean.
     Translated(String, Vec<mystify_core::translations::Voices<Option<String>>>),
     ConnectTracks(Vec<String>, Vec<Track>),
@@ -1263,6 +1265,19 @@ impl Jobs {
     pub fn readings(&self, uri: String, lines: Vec<String>) {
         let j = self.clone();
         tokio::task::spawn_blocking(move || j.send(Event::Readings(uri, mystify_core::readings::read(&lines))));
+    }
+    /// Listens to the song once it is here, to see when its words are sung.
+    pub fn follow(&self, uri: String, lyrics: mystify_core::lyrics::Lyrics, move_all: bool) {
+        if cfg!(any(test, feature = "lab")) {
+            return;
+        }
+        let j = self.clone();
+        std::thread::spawn(move || {
+            let voice = crate::in_time::wait_for(|| mystify_player::hear(&j.cache, &uri)).flatten();
+            if let Some(found) = voice.and_then(|v| crate::in_time::follow(&lyrics, &v, move_all)) {
+                j.send(Event::InTime(uri, Box::new((lyrics, found))))
+            }
+        });
     }
     pub fn translate(&self, song: Track, language: String, lines: Vec<mystify_core::translations::Voices<String>>) {
         let j = self.clone();

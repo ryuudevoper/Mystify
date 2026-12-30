@@ -16,6 +16,7 @@ pub use ab_repeat::{AbRepeat, AbRepeatAction, MIN_AB_GAP_MS};
 
 use loader::{Load, Loaded, Loader};
 use mystify_audio::{DecodedAudio, Loudness, Player as AudioOutput, StreamDecoder};
+pub use mystify_audio::voice;
 pub use mystify_audio::{EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
 pub use mystify_audio::{Blend, Curve, CurvePoint, EqBlend, FilterBlend, VolumeBlend};
 pub use mystify_audio::{eq::{EqConfig, EqEffect, EqShared, BASIC, PRO_FREQ}, Bass, Spectrum};
@@ -98,6 +99,18 @@ fn measured(uri: &str, open: impl FnOnce() -> Result<StreamDecoder, String>) -> 
         mystify_core::spclient::remember_loudness(uri, loudness);
         Some(loudness)
     })
+}
+
+/// Listens to the voice in a song that is here completely. `None` as long as it is not.
+pub fn hear(cache: &AudioCache, uri: &str) -> Option<Option<voice::Voice>> {
+    let song = match mystify_core::local_files::path_for_uri(uri) {
+        Some(path) => StreamDecoder::file(&path),
+        None => {
+            let (_, file) = cache.open(uri).or_else(|| cache.open(&known_relink(uri)?))?;
+            StreamDecoder::cached(file)
+        }
+    };
+    Some(song.ok().and_then(voice::Voice::hear))
 }
 
 fn relinked_uris() -> &'static Mutex<HashMap<String, String>> {

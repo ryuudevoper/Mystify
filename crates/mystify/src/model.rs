@@ -1366,6 +1366,9 @@ pub struct Extras {
     /// Only the words that are sung.
     #[serde(default)]
     pub no_lyric_translation: bool,
+    /// Words are lit when the lyrics say so, whatever is heard.
+    #[serde(default)]
+    pub no_lyric_follow: bool,
     /// Kana above kanji.
     #[serde(default)]
     pub no_furigana: bool,
@@ -1795,6 +1798,8 @@ pub struct View {
     /// By song. `None` while they are worked out.
     /// The lyrics a translation was last asked for, by song.
     pub translated: HashMap<String, usize>,
+    /// The lyrics that were last compared with the voice, by song.
+    pub heard: HashMap<String, usize>,
     pub readings: HashMap<String, Option<Arc<Vec<mystify_core::readings::LineReading>>>>,
     /// The song that went into the played ones last.
     pub played_last: String,

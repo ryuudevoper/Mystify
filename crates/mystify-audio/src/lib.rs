@@ -13,6 +13,7 @@ pub mod playback;
 mod pulse;
 mod spectrum;
 pub mod text;
+pub mod voice;
 pub use spectrum::{Bass, Spectrum};
 
 pub use eq::{EqShared, EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
