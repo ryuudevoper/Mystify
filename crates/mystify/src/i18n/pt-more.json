@@ -509,5 +509,7 @@
  "{song} · {playlist}": "{song} · {playlist}",
  "{used} of {total} import hours used": "{used} de {total} horas de importação usadas",
  "Words follow the voice in the song": "Palavras seguem a voz da música",
- "Mystify listens to the song on this device, so long notes stay lit as long as they are sung. Nothing is sent anywhere.": "O Mystify escuta a música neste aparelho, e a nota longa fica acesa enquanto é cantada. Nada é enviado."
+ "Mystify listens to the song on this device, so long notes stay lit as long as they are sung. Nothing is sent anywhere.": "O Mystify escuta a música neste aparelho, e a nota longa fica acesa enquanto é cantada. Nada é enviado.",
+ "Lyrics on the taskbar": "Letra na barra de tarefas",
+ "The line that is sung and its translation, if the lyrics were open when you minimized Mystify.": "Mostra o verso cantado e a tradução, se a letra estava aberta quando você minimizou o Mystify."
 }

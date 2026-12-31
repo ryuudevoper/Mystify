@@ -508,7 +508,7 @@ impl Desk {
         }
     }
     /// Once for the lyrics on `page`: lets their words follow the voice in the song.
-    fn follow_voice(&mut self, song: &Track, page: &Arc<Page>) {
+    pub fn follow_voice(&mut self, song: &Track, page: &Arc<Page>) {
         let Page::Lyrics(l) = page.as_ref() else { return };
         let at = Arc::as_ptr(page) as usize;
         if !self.extra.lively(self.extra.no_lyric_follow) || self.v.heard.get(&song.uri) == Some(&at) {

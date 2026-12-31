@@ -1174,6 +1174,8 @@ pub struct Extras {
     pub play_on_startup: bool,
     /// Whether the small player stays off the taskbar while the window is away.
     pub no_taskbar_player: bool,
+    /// The line that is sung on the taskbar while Mystify is minimized with its lyrics open.
+    pub no_taskbar_lyrics: bool,
     pub bar_tools: BarTools,
     pub track_columns: TrackColumns,
     pub open_pane: Pane,
@@ -1529,6 +1531,9 @@ impl Extras {
         }
         first
     }
+    pub fn taskbar_lyrics(&self) -> bool {
+        self.lively(self.no_taskbar_lyrics)
+    }
     pub fn scroll_speed(&self) -> f32 {
         if self.scroll_speed.is_finite() && self.scroll_speed > 0. {
             self.scroll_speed.clamp(0.5, 4.0)
@@ -1749,6 +1754,11 @@ pub struct View {
     pub call: Option<duck::call::Call>,
     #[cfg(windows)]
     pub taskbar: Option<taskbar::Bar>,
+    /// The lyrics page they were made of, and its lines.
+    #[cfg(windows)]
+    pub taskbar_lines: (usize, Arc<Vec<taskbar::Line>>),
+    /// Whether the lyrics were open in the last frame.
+    pub lyrics_seen: bool,
     pub device_profiles: device_profiles::Monitor,
     pub collection_tools: collection_tools::View,
     pub listening: listening::Listening,

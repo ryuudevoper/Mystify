@@ -1928,15 +1928,15 @@ fn evict_page_map(
         }
         self.scan()
     }
-    /// The small player on the taskbar, while the window is away.
+    /// The small player on the taskbar and the line that is sung, while the window is away.
     #[cfg(windows)]
     pub fn sync_taskbar(&mut self, away: bool) {
-        if self.extra.no_taskbar_player {
-            self.v.taskbar = None;
-            return;
+        if !away {
+            self.v.lyrics_seen = self.lyrics_in_sight()
         }
+        let verse = if away { self.taskbar_verse() } else { None };
         let a = &self.audio;
-        let song = a.now_playing.as_ref().filter(|_| away).map(|t| taskbar::Song {
+        let song = a.now_playing.as_ref().filter(|_| away && !self.extra.no_taskbar_player).map(|t| taskbar::Song {
             title: t.title.clone(),
             artist: t.artist_names.clone(),
             art: t.art.pick(128).filter(|u| !u.is_empty()).map(|u| u.to_string()),
@@ -1944,9 +1944,48 @@ fn evict_page_map(
             position_ms: a.position_ms,
             duration_ms: a.duration_ms.max(t.duration_ms),
         });
-        if song.is_some() || self.v.taskbar.is_some() {
-            self.v.taskbar.get_or_insert_with(taskbar::Bar::new).show(song)
+        if self.extra.no_taskbar_player && !self.extra.taskbar_lyrics() {
+            self.v.taskbar = None
+        } else if song.is_some() || verse.is_some() || self.v.taskbar.is_some() {
+            self.v.taskbar.get_or_insert_with(taskbar::Bar::new).show(song, verse)
         }
+    }
+    /// What is sung now, if the lyrics were open when the window went away. No frame is drawn
+    /// meanwhile, so what the lyrics of the next song need happens here.
+    #[cfg(windows)]
+    fn taskbar_verse(&mut self) -> Option<taskbar::Verse> {
+        if !self.v.lyrics_seen || !self.extra.taskbar_lyrics() {
+            return None;
+        }
+        let song = self.audio.now_playing.clone()?;
+        let key = Route::Lyrics(song.uri.clone());
+        while let Ok(event) = self.rx.try_recv() {
+            self.v.held.push_back(event)
+        }
+        for event in std::mem::take(&mut self.v.held) {
+            if let Some(other) = self.lyrics_event(event) {
+                self.v.held.push_back(other)
+            }
+        }
+        if !self.v.offline || local_files::is_local_uri(&song.uri) {
+            if song.uri.starts_with("spotify:track:") {
+                if let Ok(mut map) = self.jobs.tracks.lock() {
+                    map.entry(song.uri.clone()).or_insert_with(|| song.clone());
+                }
+            }
+            self.ensure(&key)
+        }
+        let page = self.pages.get(&key).cloned()?;
+        self.translate(&song, &page);
+        self.follow_voice(&song, &page);
+        let Page::Lyrics(l) = page.as_ref() else { return None };
+        let at = Arc::as_ptr(&page) as usize;
+        if self.v.taskbar_lines.0 != at {
+            self.v.taskbar_lines = (at, Arc::new(taskbar_lines(l, song.duration_ms, self.extra.lively(self.extra.no_lyric_translation))))
+        }
+        let lines = self.v.taskbar_lines.1.clone();
+        let ms = self.audio.position_ms.saturating_add_signed(self.extra.effective_lyric_offset(&song.uri));
+        (!lines.is_empty()).then(|| taskbar::Verse { lines, ms: ms as f64, at: Instant::now(), playing: self.audio.is_playing() })
     }
     pub fn open_import_modal(&mut self, ctx: &mut Context, items: Vec<menus::ImportDraft>) {
         if self.v.offline {
@@ -2708,6 +2747,25 @@ fn evict_page_map(
             }
         }
     }
+}
+
+/// The lines of a song for the taskbar, with their words counted as Windows does.
+#[cfg(windows)]
+fn taskbar_lines(l: &lyrics::Lyrics, duration: u64, meaning: bool) -> Vec<taskbar::Line> {
+    if l.sync_type == "UNSYNCED" || l.lines.len() >= 2 && l.lines.iter().all(|x| x.start_ms == l.lines[0].start_ms) {
+        return Vec::new();
+    }
+    sung::rows(l, duration).into_iter().filter_map(|row| {
+        let line = row.line.map(|i| &l.lines[i]).filter(|x| !x.is_background && !x.words.trim().is_empty())?;
+        let units = |byte: usize| line.words.get(..byte).map_or(0, |s| s.encode_utf16().count() as u32);
+        Some(taskbar::Line {
+            from: row.from,
+            until: row.words.last().map_or(row.until, |w| w.until),
+            text: line.words.clone(),
+            translation: line.translation.clone().filter(|_| meaning),
+            words: if l.is_rtl { Vec::new() } else { row.words.iter().map(|w| (units(w.start), units(w.end), w.from, w.until)).collect() },
+        })
+    }).collect()
 }
 
 #[cfg(test)]

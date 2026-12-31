@@ -432,6 +432,10 @@ impl Desk {
             self.v.expanded && !css::light(),
         );
     }
+    /// Whether the lyrics are on the screen, in any of their places.
+    pub fn lyrics_in_sight(&self) -> bool {
+        self.v.lyrics_open || self.v.pane == Pane::Lyrics || matches!(self.route, Route::Lyrics(_)) || self.v.expanded && self.v.stage.mode == 1
+    }
     fn in_lyrics_or_fullscreen(&self) -> bool {
         self.v.expanded
             || self.v.fullscreen

@@ -136,38 +136,9 @@ impl Desk {
                 self.v.readings.insert(uri, Some(Arc::new(found)));
                 ctx.request_repaint()
             }
-            Event::Translated(uri, found) if found.is_empty() => {
-                self.v.translated.remove(&uri);
+            event @ (Event::Translated(..) | Event::InTime(..)) => {
+                self.lyrics_event(event);
                 ctx.request_repaint()
-            }
-            Event::Translated(uri, found) => {
-                let key = Route::Lyrics(uri);
-                if let Some(Page::Lyrics(l)) = self.pages.get(&key).map(Arc::as_ref) {
-                    // Other lyrics may have come in the meantime.
-                    if l.lines.len() == found.len() {
-                        let mut l = l.clone();
-                        for (line, text) in l.lines.iter_mut().zip(found) {
-                            (line.translation, line.background_translation) = text
-                        }
-                        self.lyrics_changed(key, l);
-                        ctx.request_repaint()
-                    }
-                }
-            }
-            Event::InTime(uri, lyrics) => {
-                let (before, mut after) = *lyrics;
-                let key = Route::Lyrics(uri);
-                if let Some(Page::Lyrics(l)) = self.pages.get(&key).map(Arc::as_ref) {
-                    let same = l.lines.len() == before.lines.len() && l.lines.iter().zip(&before.lines).all(|(a, b)| a.start_ms == b.start_ms && a.words == b.words);
-                    if same && self.extra.lively(self.extra.no_lyric_follow) {
-                        // A translation may have come in the meantime.
-                        for (line, now) in after.lines.iter_mut().zip(&l.lines) {
-                            (line.translation, line.background_translation) = (now.translation.clone(), now.background_translation.clone())
-                        }
-                        self.lyrics_changed(key, after);
-                        ctx.request_repaint()
-                    }
-                }
             }
             Event::Credits(uri, result) => self.credits_loaded(ctx, &uri, result),
             Event::ConnectTracks(requested, tracks) => self.remote_tracks_loaded(requested, tracks),
@@ -893,6 +864,51 @@ impl Desk {
     }
 
     /// Shows the same lyrics with something more to them, which is no reason to ask for that again.
+    /// Takes what has to do with lyrics, also while no frame is drawn, and hands back the rest.
+    pub fn lyrics_event(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::Page(r @ Route::Lyrics(_), id, Ok(page)) => {
+                if self.loading.get(&r) == Some(&id) {
+                    self.loading.remove(&r);
+                    self.v.stale.remove(&r);
+                    self.pages.insert(r, page);
+                }
+            }
+            Event::Translated(uri, found) if found.is_empty() => {
+                self.v.translated.remove(&uri);
+            }
+            Event::Translated(uri, found) => {
+                let key = Route::Lyrics(uri);
+                if let Some(Page::Lyrics(l)) = self.pages.get(&key).map(Arc::as_ref) {
+                    // Other lyrics may have come in the meantime.
+                    if l.lines.len() == found.len() {
+                        let mut l = l.clone();
+                        for (line, text) in l.lines.iter_mut().zip(found) {
+                            (line.translation, line.background_translation) = text
+                        }
+                        self.lyrics_changed(key, l)
+                    }
+                }
+            }
+            Event::InTime(uri, lyrics) => {
+                let (before, mut after) = *lyrics;
+                let key = Route::Lyrics(uri);
+                if let Some(Page::Lyrics(l)) = self.pages.get(&key).map(Arc::as_ref) {
+                    let same = l.lines.len() == before.lines.len() && l.lines.iter().zip(&before.lines).all(|(a, b)| a.start_ms == b.start_ms && a.words == b.words);
+                    if same && self.extra.lively(self.extra.no_lyric_follow) {
+                        // A translation may have come in the meantime.
+                        for (line, now) in after.lines.iter_mut().zip(&l.lines) {
+                            (line.translation, line.background_translation) = (now.translation.clone(), now.background_translation.clone())
+                        }
+                        self.lyrics_changed(key, after)
+                    }
+                }
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
     fn lyrics_changed(&mut self, key: Route, lyrics: mystify_core::lyrics::Lyrics) {
         let page = Arc::new(Page::Lyrics(lyrics));
         if let Route::Lyrics(uri) = &key {

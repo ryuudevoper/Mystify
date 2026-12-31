@@ -471,6 +471,14 @@ impl Desk {
                         this.save();
                     }
                     setting_hint(ui, tr("Appears on the free part of the taskbar while Mystify is minimized, and takes the size that fits."));
+                    let on = this.extra.taskbar_lyrics();
+                    if this.extra.lively(false) && this.setting_switch(ui, tr("Lyrics on the taskbar"), on) {
+                        this.extra.no_taskbar_lyrics = on;
+                        this.save();
+                    }
+                    if this.extra.lively(false) {
+                        setting_hint(ui, tr("The line that is sung and its translation, if the lyrics were open when you minimized Mystify."))
+                    }
                 }
                 let minimize = this.extra.close_behavior == CloseBehavior::MinimizeToTray;
                 if this.setting_switch(ui, tr("Close button should minimize the Mystify window"), minimize) {

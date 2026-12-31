@@ -1,8 +1,12 @@
-//! A small player on the free part of the Windows taskbar while the window is minimized.
+//! A small player on the free part of the Windows taskbar while the window is minimized, and the
+//! line that is sung next to it.
 //!
-//! It is a window of its own that belongs to the taskbar, so it stays above it and goes away with
+//! Each is a window of its own that belongs to the taskbar, so it stays above it and goes away with
 //! it under a full screen. Explorer waits for the thread of such a window now and then, so that
 //! thread only draws. Covers and the free place are looked up elsewhere.
+mod words;
+pub use words::{Line, Verse};
+
 use crate::{living, media, tray};
 use rust_glass::Icon;
 use std::{
@@ -27,7 +31,6 @@ use windows::{
             Accessibility::*,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
-            Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN},
             WindowsAndMessaging::*,
         },
     },
@@ -65,6 +68,9 @@ struct Shared {
     cover: Mutex<Option<Cover>>,
     /// Free pixels on the taskbar, from left to right.
     place: Mutex<Option<(i32, i32)>>,
+    verse: Mutex<Option<Verse>>,
+    words_place: Mutex<Option<(i32, i32)>>,
+    words_window: AtomicIsize,
     light: AtomicBool,
     window: AtomicIsize,
     ended: AtomicBool,
@@ -84,12 +90,14 @@ impl Bar {
         let _ = std::thread::Builder::new().name("taskbar-look".into()).spawn(move || look_thread(b));
         Self(shared)
     }
-    /// Shows this song, or nothing.
-    pub fn show(&self, song: Option<Song>) {
-        let mut now = lock(&self.0.song);
-        if *now != song {
-            *now = song;
-            drop(now);
+    /// Shows this song and what is sung of it, or nothing.
+    pub fn show(&self, song: Option<Song>, verse: Option<Verse>) {
+        let (mut now, mut words) = (lock(&self.0.song), lock(&self.0.verse));
+        let verse = verse.map(|v| v.after(words.as_ref()));
+        let other = *now != song || words.is_some() != verse.is_some();
+        (*now, *words) = (song, verse);
+        drop((now, words));
+        if other {
             self.poke()
         }
     }
@@ -98,8 +106,7 @@ impl Bar {
     }
 }
 fn poke(shared: &Shared) {
-    let window = shared.window.load(Relaxed);
-    if window != 0 {
+    for window in [&shared.window, &shared.words_window].map(|w| w.load(Relaxed)).into_iter().filter(|w| *w != 0) {
         let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_APP, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -115,9 +122,65 @@ fn taskbar() -> Option<HWND> {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()
 }
 
-/// The free part of a taskbar that ends at `right`, among the parts that are taken: the first one
-/// from the left with room for the name of a song, or else the largest.
-fn free(left: i32, right: i32, mut taken: Vec<(i32, i32)>, enough: i32) -> Option<(i32, i32)> {
+/// The taskbar, where it is and the pixels in a point, or why nothing can be seen on it.
+fn open_bar() -> std::result::Result<(HWND, RECT, f32), &'static str> {
+    let bar = taskbar().ok_or("no taskbar")?;
+    let mut r = RECT::default();
+    unsafe {
+        GetWindowRect(bar, &mut r).map_err(|_| "no taskbar")?;
+        // One that hides itself leaves two pixels.
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info);
+        let seen = r.bottom.min(info.rcMonitor.bottom) - r.top.max(info.rcMonitor.top);
+        if !IsWindowVisible(bar).as_bool() || seen * 2 < r.bottom - r.top {
+            return Err("the taskbar is hidden");
+        }
+        // Windows also tells of games and films that have the screen, but sometimes long after they
+        // are gone. So this looks at what lies there itself.
+        let mut mine = 0;
+        let _ = GetWindowThreadProcessId(bar, Some(&mut mine));
+        let there = |x: i32| {
+            let at = WindowFromPoint(POINT { x, y: (r.top + r.bottom) / 2 });
+            let mut process = 0;
+            GetWindowThreadProcessId(GetAncestor(at, GA_ROOT), Some(&mut process));
+            process == mine || process == std::process::id()
+        };
+        let w = r.right - r.left;
+        if ![r.left + w / 60, r.left + w / 2, r.right - w / 60].into_iter().any(there) {
+            return Err("something lies over the taskbar");
+        }
+        Ok((bar, r, GetDpiForWindow(bar).max(96) as f32 / 96.))
+    }
+}
+
+/// Puts `window` above the taskbar again if that got in front of it.
+fn stay_above(window: HWND, bar: HWND) {
+    unsafe {
+        let mut above = window;
+        for _ in 0..200 {
+            above = match GetWindow(above, GW_HWNDPREV) {
+                Ok(w) if !w.is_invalid() => w,
+                _ => return,
+            };
+            if above == bar {
+                let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                return;
+            }
+        }
+    }
+}
+
+fn show(window: HWND, canvas: &Canvas, x: i32, y: i32, seen: f32) -> Result<()> {
+    unsafe {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: (seen * 255.) as u8, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+        UpdateLayeredWindow(window, None, Some(&POINT { x, y }), Some(&canvas.size), Some(canvas.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)?;
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+    }
+    Ok(())
+}
+
+/// The free parts of a taskbar that ends at `right`, among the parts that are taken.
+fn gaps(left: i32, right: i32, mut taken: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
     taken.sort();
     taken.push((right, right));
     let mut at = left;
@@ -128,6 +191,10 @@ fn free(left: i32, right: i32, mut taken: Vec<(i32, i32)>, enough: i32) -> Optio
         }
         at = at.max(b)
     }
+    gaps
+}
+/// The first one from the left with room for the name of a song, or else the largest.
+fn free(gaps: &[(i32, i32)], enough: i32) -> Option<(i32, i32)> {
     let wide = |g: &(i32, i32)| g.1 - g.0;
     gaps.iter().find(|g| wide(g) >= enough).or_else(|| gaps.iter().max_by_key(|g| wide(g))).copied()
 }
@@ -140,19 +207,31 @@ fn look_thread(shared: Arc<Shared>) {
     let mut looked: Option<Instant> = None;
     while !shared.ended.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(150));
-        let Some(art) = lock(&shared.song).as_ref().map(|s| s.art.clone()) else {
+        let art = lock(&shared.song).as_ref().map(|s| s.art.clone());
+        if art.is_none() && lock(&shared.verse).is_none() {
             looked = None;
             continue;
-        };
+        }
         if looked.is_none_or(|at| at.elapsed() > Duration::from_millis(1200)) {
             looked = Some(Instant::now());
             let light = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").and_then(|k| k.get_u32("SystemUsesLightTheme")).is_ok_and(|v| v == 1);
-            let place = automation.as_ref().and_then(|a| find_place(a).ok().flatten());
-            let changed = shared.light.swap(light, Relaxed) != light;
-            if std::mem::replace(&mut *lock(&shared.place), place) != place || changed {
-                poke(&shared)
+            let found = automation.as_ref().map(find_gaps);
+            if let Some(Err(e)) = &found {
+                crate::crash::record_error("taskbar room", e.to_string())
+            }
+            // When it can not be asked for once, what was free still is.
+            if let Some(Ok((r, scale, gaps))) = found {
+                let place = free(&gaps, ((MEDIUM + 2. * GAP) * scale) as i32);
+                let player = place.filter(|_| art.is_some()).and_then(|p| seat(p, &r, scale)).map(|(l, x, _)| (x, x + (l.width * scale) as i32));
+                let words = words::place(&gaps, player, scale);
+                let changed = shared.light.swap(light, Relaxed) != light;
+                let moved = std::mem::replace(&mut *lock(&shared.place), place) != place;
+                if std::mem::replace(&mut *lock(&shared.words_place), words) != words || moved || changed {
+                    poke(&shared)
+                }
             }
         }
+        let Some(art) = art else { continue };
         if lock(&shared.cover).as_ref().map(|c| &c.url) != art.as_ref() {
             let cover = art.and_then(|url| {
                 let picture = client.as_ref().and_then(|c| media::fetch_art_bytes(c, &url)).and_then(|b| image::load_from_memory(&b).ok());
@@ -173,14 +252,15 @@ fn look_thread(shared: Arc<Shared>) {
     }
 }
 
-fn find_place(automation: &IUIAutomation) -> Result<Option<(i32, i32)>> {
-    let Some(bar) = taskbar() else { return Ok(None) };
+/// Where the taskbar is, the pixels in a point, and its free parts.
+fn find_gaps(automation: &IUIAutomation) -> Result<(RECT, f32, Vec<(i32, i32)>)> {
+    let Some(bar) = taskbar() else { return Ok(Default::default()) };
     unsafe {
         let mut all = RECT::default();
         GetWindowRect(bar, &mut all)?;
         if all.right - all.left < all.bottom - all.top {
             // It stands on its side, with no room for words.
-            return Ok(None);
+            return Ok((all, 1., Vec::new()));
         }
         let mut right = all.right;
         if let Ok(tray) = FindWindowExW(Some(bar), None, w!("TrayNotifyWnd"), None) {
@@ -202,10 +282,9 @@ fn find_place(automation: &IUIAutomation) -> Result<Option<(i32, i32)>> {
         }
         // Without any button it is not known where they are.
         if taken.is_empty() {
-            return Ok(None);
+            return Ok((all, 1., Vec::new()));
         }
-        let dpi = GetDpiForWindow(bar).max(96) as i32;
-        Ok(free(all.left, right, taken, (MEDIUM + 2. * GAP) as i32 * dpi / 96))
+        Ok((all, GetDpiForWindow(bar).max(96) as f32 / 96., gaps(all.left, right, taken)))
     }
 }
 
@@ -254,12 +333,20 @@ struct Pens {
     factory: ID2D1Factory,
     title: IDWriteTextFormat,
     artist: IDWriteTextFormat,
+    /// The line that is sung, and what it means.
+    line: IDWriteTextFormat,
+    meaning: IDWriteTextFormat,
     write: IDWriteFactory,
 }
 impl Pens {
     fn new() -> Result<Self> {
         unsafe {
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let plain = |size, weight| -> Result<IDWriteTextFormat> {
+                let f = write.CreateTextFormat(w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                Ok(f)
+            };
             let format = |size, weight| -> Result<IDWriteTextFormat> {
                 let f = write.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -268,7 +355,7 @@ impl Pens {
                 f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots)?;
                 Ok(f)
             };
-            Ok(Self { title: format(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?, artist: format(11.5, DWRITE_FONT_WEIGHT_NORMAL)?, factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?, write })
+            Ok(Self { title: format(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?, artist: format(11.5, DWRITE_FONT_WEIGHT_NORMAL)?, line: plain(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?, meaning: plain(12., DWRITE_FONT_WEIGHT_NORMAL)?, factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?, write })
         }
     }
 }
@@ -386,33 +473,42 @@ struct Canvas {
     dib: HBITMAP,
     old: HGDIOBJ,
     size: SIZE,
+    target: ID2D1DCRenderTarget,
     #[cfg_attr(not(test), allow(dead_code))]
     bits: *mut u8,
 }
 impl Canvas {
-    fn new(width: i32, height: i32) -> Result<Self> {
+    fn new(pens: &Pens, width: i32, height: i32) -> Result<Self> {
         unsafe {
+            // It is small, and would have to come back from the graphics card anyway.
+            let how = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96., ..Default::default() };
+            let target = pens.factory.CreateDCRenderTarget(&how)?;
             let dc = CreateCompatibleDC(None);
             let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
             let mut bits = std::ptr::null_mut();
             let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).inspect_err(|_| { let _ = DeleteDC(dc); })?;
             let old = SelectObject(dc, dib.into());
-            Ok(Self { dc, dib, old, size: SIZE { cx: width, cy: height }, bits: bits.cast() })
+            Ok(Self { dc, dib, old, size: SIZE { cx: width, cy: height }, target, bits: bits.cast() })
         }
     }
-    fn draw(&self, pens: &Pens, look: &Look) -> Result<()> {
+    fn draw(&self, paint: impl FnOnce(&ID2D1RenderTarget) -> Result<()>) -> Result<()> {
         unsafe {
-            let how = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96., dpiY: 96., ..Default::default() };
-            let target = pens.factory.CreateDCRenderTarget(&how)?;
-            target.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.size.cx, bottom: self.size.cy })?;
-            let t: ID2D1RenderTarget = target.cast()?;
+            self.target.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.size.cx, bottom: self.size.cy })?;
+            let t: ID2D1RenderTarget = self.target.cast()?;
             t.BeginDraw();
             t.Clear(Some(&D2D1_COLOR_F::default()));
             t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let painted = paint(&t, pens, look);
+            let painted = paint(&t);
             t.EndDraw(None, None)?;
             painted
         }
+    }
+    /// How it looks over a taskbar of this gray.
+    #[cfg(test)]
+    fn picture(&self, under: f32) -> image::RgbImage {
+        let raw = unsafe { std::slice::from_raw_parts(self.bits, (self.size.cx * self.size.cy * 4) as usize) };
+        let flat = raw.chunks_exact(4).flat_map(|p| { let a = 1. - p[3] as f32 / 255.; [2, 1, 0].map(|n| (p[n] as f32 + under * a) as u8) }).collect();
+        image::RgbImage::from_raw(self.size.cx as u32, self.size.cy as u32, flat).unwrap()
     }
 }
 impl Drop for Canvas {
@@ -438,6 +534,8 @@ struct State {
     fading: bool,
     drawn: Option<(Song, Option<String>, Layout, i32, i32, Option<Part>, i32, i32, bool)>,
     still: bool,
+    /// Why it is not there.
+    why: &'static str,
 }
 
 fn draw_thread(shared: Arc<Shared>) {
@@ -445,11 +543,13 @@ fn draw_thread(shared: Arc<Shared>) {
         // Explorer takes the window along when it starts anew, so there can be several one after the other.
         if let Some(bar) = taskbar() {
             if let Err(e) = run(&shared, bar) {
-                crate::crash::record_error("taskbar", &e.to_string());
-                return;
+                crate::crash::record_error("taskbar", e.to_string());
+                // It may work a little later.
+                std::thread::sleep(Duration::from_secs(4))
             }
         }
         shared.window.store(0, Relaxed);
+        shared.words_window.store(0, Relaxed);
         std::thread::sleep(Duration::from_millis(700));
     }
 }
@@ -457,29 +557,47 @@ fn draw_thread(shared: Arc<Shared>) {
 fn run(shared: &Arc<Shared>, bar: HWND) -> Result<()> {
     unsafe {
         let module: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("MystifyTaskbarPlayer");
+        let (class, words_class) = (w!("MystifyTaskbarPlayer"), w!("MystifyTaskbarLyrics"));
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(words::proc), hInstance: module, lpszClassName: words_class, ..Default::default() });
         let mut animated = windows::core::BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut animated).cast()), Default::default());
-        let state = Box::into_raw(Box::new(State { shared: shared.clone(), pens: Pens::new()?, layout: None, shown: false, seen: 0., hover: 0., part: None, pressed: None, fading: false, drawn: None, still: !animated.as_bool() }));
-        let window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("Mystify"), WS_POPUP, 0, 0, 1, 1, Some(bar), None, Some(module), None);
-        let window = match window {
-            Ok(w) => w,
-            Err(e) => {
-                drop(Box::from_raw(state));
-                return Err(e);
-            }
-        };
+        let still = !animated.as_bool();
+        let state = Box::new(State { shared: shared.clone(), pens: Pens::new()?, layout: None, shown: false, seen: 0., hover: 0., part: None, pressed: None, fading: false, drawn: None, still, why: "" });
+        let words = Box::new(words::Words::new(shared.clone(), still)?);
+        let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = CreateWindowExW(style, class, w!("Mystify"), WS_POPUP, 0, 0, 1, 1, Some(bar), None, Some(module), None)?;
+        let words_window = CreateWindowExW(style | WS_EX_TRANSPARENT, words_class, w!("Mystify lyrics"), WS_POPUP, 0, 0, 1, 1, Some(bar), None, Some(module), None).inspect_err(|_| {
+            let _ = DestroyWindow(window);
+        })?;
+        let (state, words) = (Box::into_raw(state), Box::into_raw(words));
         SetWindowLongPtrW(window, GWLP_USERDATA, state as isize);
+        SetWindowLongPtrW(words_window, GWLP_USERDATA, words as isize);
         shared.window.store(window.0 as isize, Relaxed);
+        shared.words_window.store(words_window.0 as isize, Relaxed);
         SetTimer(Some(window), LOOK, 250, None);
+        SetTimer(Some(words_window), LOOK, 250, None);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
-        drop(Box::from_raw(state));
+        for w in [window, words_window] {
+            SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(w);
+        }
+        drop((Box::from_raw(state), Box::from_raw(words)));
     }
     Ok(())
+}
+
+/// The player in the free part `place` of the taskbar `r`: its size, and where it belongs.
+fn seat((left, right): (i32, i32), r: &RECT, scale: f32) -> Option<(Layout, i32, i32)> {
+    let height = ((r.bottom - r.top) as f32 / scale - 8.).min(40.);
+    let layout = Layout::new((right - left) as f32 / scale, height)?;
+    // On the outer side of the free part, away from the icons.
+    let inner = left > r.left + 4;
+    let x = if inner { right - ((GAP + layout.width) * scale) as i32 } else { left + (GAP * scale) as i32 };
+    Some((layout, x, r.top + ((r.bottom - r.top) as f32 - height * scale) as i32 / 2))
 }
 
 extern "system" fn proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -540,15 +658,26 @@ impl State {
                 return;
             }
             let song = lock(&self.shared.song).clone();
-            // A game or a film has the screen.
-            let busy = song.is_some() && SHQueryUserNotificationState().is_ok_and(|q| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&q));
-            let place = song.as_ref().filter(|_| !busy).and_then(|_| self.place());
+            let place = if song.is_some() { self.place() } else { Err("") };
+            let why = place.as_ref().err().copied().unwrap_or("");
+            if why != self.why {
+                self.why = why;
+                crate::crash::record("taskbar", if why.is_empty() { "the player is there again" } else { why })
+            }
+            let place = place.ok();
             let show = place.is_some();
             if show != self.shown {
                 self.shown = show;
                 self.fade(window)
             }
             let (Some(song), Some((layout, scale, x, y))) = (song, place) else { return };
+            // Someone else may have hidden or covered it.
+            if self.drawn.is_some() && !IsWindowVisible(window).as_bool() {
+                self.drawn = None
+            }
+            if let Some(bar) = taskbar() {
+                stay_above(window, bar)
+            }
             self.layout = Some((layout, scale));
             if let Err(e) = self.draw(window, song, layout, scale, x, y) {
                 crate::crash::record_error("taskbar", &e.to_string());
@@ -556,29 +685,11 @@ impl State {
         }
     }
 
-    /// The size that fits, the pixels in a point, and where it belongs.
-    fn place(&self) -> Option<(Layout, f32, i32, i32)> {
-        let (left, right) = (*lock(&self.shared.place))?;
-        let bar = taskbar()?;
-        let mut r = RECT::default();
-        unsafe {
-            GetWindowRect(bar, &mut r).ok()?;
-            let scale = GetDpiForWindow(bar).max(96) as f32 / 96.;
-            // One that hides itself leaves two pixels.
-            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info);
-            let seen = r.bottom.min(info.rcMonitor.bottom) - r.top.max(info.rcMonitor.top);
-            if !IsWindowVisible(bar).as_bool() || seen * 2 < r.bottom - r.top {
-                return None;
-            }
-            let height = ((r.bottom - r.top) as f32 / scale - 8.).min(40.);
-            let layout = Layout::new((right - left) as f32 / scale, height)?;
-            // On the outer side of the free part, away from the icons.
-            let inner = left > r.left + 4;
-            let x = if inner { right - ((GAP + layout.width) * scale) as i32 } else { left + (GAP * scale) as i32 };
-            let y = r.top + ((r.bottom - r.top) as f32 - height * scale) as i32 / 2;
-            Some((layout, scale, x, y))
-        }
+    /// The size that fits, the pixels in a point, and where it belongs, or why there is none.
+    fn place(&self) -> std::result::Result<(Layout, f32, i32, i32), &'static str> {
+        let (_, r, scale) = open_bar()?;
+        let place = (*lock(&self.shared.place)).ok_or("the free part of the taskbar is not known")?;
+        seat(place, &r, scale).map(|(l, x, y)| (l, scale, x, y)).ok_or("no room on the taskbar")
     }
 
     fn fade(&mut self, window: HWND) {
@@ -600,7 +711,7 @@ impl State {
         }
         let Some((layout, scale)) = self.layout else { return };
         let song = lock(&self.shared.song).clone().or_else(|| self.drawn.as_ref().map(|d| d.0.clone()));
-        let at = self.place().map(|p| (p.2, p.3)).or_else(|| self.drawn.as_ref().map(|d| (d.3, d.4)));
+        let at = self.place().ok().map(|p| (p.2, p.3)).or_else(|| self.drawn.as_ref().map(|d| (d.3, d.4)));
         if let (Some(song), Some((x, y))) = (song, at) {
             let _ = self.draw(window, song, layout, scale, x, y);
         }
@@ -617,15 +728,13 @@ impl State {
             return Ok(());
         }
         let size = SIZE { cx: (layout.width * scale).round() as i32, cy: (layout.height * scale).round() as i32 };
-        let canvas = Canvas::new(size.cx, size.cy)?;
-        canvas.draw(&self.pens, &Look { song: &song, cover: cover.as_ref(), layout, scale, light, hover: self.hover, part: self.part })?;
-        unsafe {
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: (self.seen * 255.) as u8, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            UpdateLayeredWindow(window, None, Some(&POINT { x, y }), Some(&size), Some(canvas.dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)?;
-            if self.drawn.as_ref().is_none_or(|d| (&d.0.title, &d.0.artist) != (&song.title, &song.artist)) {
-                let _ = SetWindowTextW(window, PCWSTR(HSTRING::from(format!("Mystify: {} ({})", song.title, song.artist)).as_ptr()));
-            }
-            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        let canvas = Canvas::new(&self.pens, size.cx, size.cy)?;
+        let look = Look { song: &song, cover: cover.as_ref(), layout, scale, light, hover: self.hover, part: self.part };
+        canvas.draw(|t| paint(t, &self.pens, &look))?;
+        show(window, &canvas, x, y, self.seen)?;
+        if self.drawn.as_ref().is_none_or(|d| (&d.0.title, &d.0.artist) != (&song.title, &song.artist)) {
+            let name = HSTRING::from(format!("Mystify: {} ({})", song.title, song.artist));
+            let _ = unsafe { SetWindowTextW(window, PCWSTR(name.as_ptr())) };
         }
         self.drawn = Some(now);
         Ok(())
@@ -638,14 +747,16 @@ mod tests {
 
     #[test]
     fn it_takes_the_free_place() {
+        let at = |left, right, taken| free(&gaps(left, right, taken), 230);
         // Icons in the middle, a clock on the right.
-        assert_eq!(free(0, 1577, vec![(900, 940), (810, 850), (850, 900)], 230), Some((0, 810)));
+        assert_eq!(at(0, 1577, vec![(900, 940), (810, 850), (850, 900)]), Some((0, 810)));
+        assert_eq!(gaps(0, 1577, vec![(900, 940), (810, 900)]), [(0, 810), (940, 1577)]);
         // Icons on the left.
-        assert_eq!(free(0, 1577, vec![(0, 60), (60, 700)], 230), Some((700, 1577)));
+        assert_eq!(at(0, 1577, vec![(0, 60), (60, 700)]), Some((700, 1577)));
         // Hardly any room: the largest that is left.
-        assert_eq!(free(0, 1000, vec![(0, 40), (100, 960)], 230), Some((40, 100)));
-        assert_eq!(free(0, 1000, vec![(0, 1000)], 230), None);
-        assert_eq!(free(1920, 3500, vec![(2700, 2900)], 230), Some((1920, 2700)));
+        assert_eq!(at(0, 1000, vec![(0, 40), (100, 960)]), Some((40, 100)));
+        assert_eq!(at(0, 1000, vec![(0, 1000)]), None);
+        assert_eq!(at(1920, 3500, vec![(2700, 2900)]), Some((1920, 2700)));
     }
     #[test]
     fn its_size_follows_the_room() {
@@ -667,7 +778,12 @@ mod tests {
             }
             done()
         };
-        bar.show(Some(song));
+        let line = |from: u64, text: &str, meaning: &str| {
+            let half = text.find(' ').unwrap() as u32;
+            Line { from, until: from + 1300, text: text.into(), translation: Some(meaning.into()), words: vec![(0, half, from, from + 500), (half + 1, text.len() as u32, from + 500, from + 1300)] }
+        };
+        let lines = Arc::new((0..12u64).map(|n| if n % 2 == 0 { line(n * 1500, "Tell me how many roads it takes", "Me diz quantas estradas ainda faltam") } else { line(n * 1500, "Only the rain", "Só a chuva") }).collect::<Vec<_>>());
+        bar.show(Some(song), Some(Verse { lines, ms: 0., at: Instant::now(), playing: true }));
         let window = || HWND(bar.0.window.load(Relaxed) as _);
         let seen = || unsafe { !window().is_invalid() && IsWindowVisible(window()).as_bool() };
         assert!(wait(6., &seen), "free {:?}, or is something on the whole screen?", *lock(&bar.0.place));
@@ -678,8 +794,15 @@ mod tests {
             GetWindowRect(taskbar().unwrap(), &mut all).unwrap();
         }
         println!("{mine:?} on {all:?}, free {:?}", *lock(&bar.0.place));
+        let words = HWND(bar.0.words_window.load(Relaxed) as _);
+        let mut its = RECT::default();
+        unsafe { GetWindowRect(words, &mut its).unwrap() };
+        println!("lyrics {its:?}, free {:?}", *lock(&bar.0.words_place));
+        assert!(unsafe { IsWindowVisible(words).as_bool() } == lock(&bar.0.words_place).is_some());
+        assert!(its.left >= mine.right || its.right <= mine.left, "side by side");
+        std::thread::sleep(Duration::from_millis(std::env::var("STAY").map_or(0, |s| s.parse().unwrap())));
         assert!(mine.top >= all.top && mine.bottom <= all.bottom && mine.left >= all.left);
-        bar.show(None);
+        bar.show(None, None);
         assert!(wait(3., &|| !seen()));
         let gone = window();
         drop(bar);
@@ -695,12 +818,9 @@ mod tests {
         let pens = Pens::new().unwrap();
         for (name, room, scale, light, hover, title) in [("wide", 800., 2., false, 0., "Taste of the Divine"), ("hover", 800., 2., false, 1., "A very long title that has no room at all"), ("medium", 300., 2., false, 0., "Taste of the Divine"), ("small", 90., 2., false, 1., ""), ("light", 800., 2., true, 1., "Taste of the Divine"), ("one", 800., 1., false, 0., "Taste of the Divine")] {
             let layout = Layout::new(room, 40.).unwrap();
-            let c = Canvas::new((layout.width * scale) as i32, (layout.height * scale) as i32).unwrap();
-            c.draw(&pens, &Look { song: &song(title), cover: Some(&cover), layout, scale, light, hover, part: Some(Part::Toggle) }).unwrap();
-            let raw = unsafe { std::slice::from_raw_parts(c.bits, (c.size.cx * c.size.cy * 4) as usize) };
-            let under = if light { 238. } else { 14. };
-            let flat = raw.chunks_exact(4).flat_map(|p| { let a = 1. - p[3] as f32 / 255.; [2, 1, 0].map(|n| (p[n] as f32 + under * a) as u8) }).collect();
-            image::RgbImage::from_raw(c.size.cx as u32, c.size.cy as u32, flat).unwrap().save(out.join(format!("bar-{name}.png"))).unwrap();
+            let c = Canvas::new(&pens, (layout.width * scale) as i32, (layout.height * scale) as i32).unwrap();
+            c.draw(|t| paint(t, &pens, &Look { song: &song(title), cover: Some(&cover), layout, scale, light, hover, part: Some(Part::Toggle) })).unwrap();
+            c.picture(if light { 238. } else { 14. }).save(out.join(format!("bar-{name}.png"))).unwrap();
         }
     }
 }
