@@ -792,13 +792,38 @@ mod macos {
         None
     }
 
+    fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+        crate::block_on(async {
+            let mut resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+            if resp.content_length().is_some_and(|len| len > MAX_ART_BYTES as u64) {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.ok()? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_ART_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            (!bytes.is_empty()).then_some(bytes)
+        })
+    }
+
+    /// The file of a cover. Blocks, so not for the page.
+    pub fn cover_bytes(art: &str) -> Option<Vec<u8>> {
+        mystify_core::proxy::init_tls();
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().ok()?;
+        download(&client, &normalize_art_url(art)?)
+    }
+
     fn spawn_art_worker() -> (Option<mpsc::Sender<String>>, mpsc::Receiver<(String, Vec<u8>)>) {
         let (req_tx, req_rx) = mpsc::channel::<String>();
         let (res_tx, res_rx) = mpsc::channel::<(String, Vec<u8>)>();
         let spawned = std::thread::Builder::new()
             .name("macos-now-playing-art".into())
             .spawn(move || {
-                let Ok(client) = reqwest::blocking::Client::builder()
+                mystify_core::proxy::init_tls();
+                let Ok(client) = reqwest::Client::builder()
                     .timeout(Duration::from_secs(10))
                     .build()
                 else {
@@ -809,29 +834,9 @@ mod macos {
                     while let Ok(newer) = req_rx.try_recv() {
                         url = newer;
                     }
-                    let Ok(resp) = client.get(&url).send() else {
+                    let Some(bytes) = download(&client, &url) else {
                         continue;
                     };
-                    if !resp.status().is_success() {
-                        continue;
-                    }
-                    if resp
-                        .content_length()
-                        .is_some_and(|len| len > MAX_ART_BYTES as u64)
-                    {
-                        continue;
-                    }
-                    let mut bytes = Vec::new();
-                    if resp
-                        .take((MAX_ART_BYTES + 1) as u64)
-                        .read_to_end(&mut bytes)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if bytes.is_empty() || bytes.len() > MAX_ART_BYTES {
-                        continue;
-                    }
                     if res_tx.send((url, bytes)).is_err() {
                         break;
                     }
@@ -1225,7 +1230,7 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::Media;
+pub use macos::{cover_bytes, Media};
 
 #[cfg(target_os = "android")]
 pub use crate::android::Media;
@@ -1265,7 +1270,7 @@ fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn fetch_art_bytes(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>> {
+pub(crate) fn fetch_art_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     if let Some(uri) = url.strip_prefix(mystify_core::local_files::LOCAL_ART_PREFIX) {
         let path = mystify_core::local_files::path_for_uri(uri)?;
         let bytes = mystify_core::local_files::cover_art_for_path(&path)?;
@@ -1277,19 +1282,22 @@ pub(crate) fn fetch_art_bytes(client: &reqwest::blocking::Client, url: &str) -> 
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return None;
     }
-    let resp = client
-        .get(url)
-        .header("User-Agent", "Spotify/1.3.14.3042")
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().ok()?;
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    Some(bytes.to_vec())
+    crate::block_on(async {
+        let resp = client
+            .get(url)
+            .header("User-Agent", "Spotify/1.3.14.3042")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        Some(bytes.to_vec())
+    })
 }
 
 #[cfg(windows)]
@@ -1389,10 +1397,11 @@ impl Media {
         std::thread::Builder::new()
             .name("smtc-art".into())
             .spawn(move || {
-                let client = reqwest::blocking::Client::builder()
+                mystify_core::proxy::init_tls();
+                let client = reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(10))
                     .build()
-                    .unwrap_or_else(|_| reqwest::blocking::Client::new());
+                    .unwrap_or_else(|_| reqwest::Client::new());
                 while let Ok(mut job) = req_rx.recv() {
                     // Coalesce rapid skips so we only fetch the latest track's cover.
                     while let Ok(newer) = req_rx.try_recv() {
@@ -1564,7 +1573,8 @@ fn smtc_thumbnail_stream_is_readable_multiple_times() {
 #[cfg(all(test, windows))]
 #[test]
 fn local_art_prefix_for_unknown_uri_returns_none_without_http() {
-    let client = reqwest::blocking::Client::new();
+    mystify_core::proxy::init_tls();
+    let client = reqwest::Client::new();
     let url = format!(
         "{}spotify:local:Unknown:Album:Track:120",
         mystify_core::local_files::LOCAL_ART_PREFIX

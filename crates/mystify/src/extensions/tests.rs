@@ -240,7 +240,7 @@ async fn the_internet_needs_permission() {
     let meta = Meta::parse("a.js", "");
     all.runs.push(Run {
         id: 7, file: "a.js".into(), name: meta.name, code: "".into(), theme: false, network: false, library: false, playlists: false, handle: Some(b.handle), error: None, buttons: vec![], keys: vec![], menu_items: 0,
-        settings: vec![], colors: Default::default(), fetching: Default::default(), said: None,
+        settings: vec![], colors: Default::default(), status_badge: None, lyrics_provider: None, pages: vec![], fetching: Default::default(), said: None,
     });
     all.fetch(7, request);
     let Call::Notify { text, .. } = b.calls.recv_timeout(Duration::from_secs(20)).unwrap().1 else { panic!() };
@@ -310,7 +310,9 @@ fn the_examples_work() {
     while !matches!(b.next(), Call::Seek { ms } if (9_500..=10_500).contains(&ms)) {}
     for (file, code) in EXAMPLES {
         let m = Meta::parse(file, code);
-        assert!(!m.network && !m.description.is_empty() && m.name != file);
+        let expects_network = file == "animated-covers.js";
+        assert_eq!(m.network, expects_network, "{file}");
+        assert!(!m.description.is_empty() && m.name != file);
     }
 }
 /// Those that `docs/extensions.md` offers for download.
@@ -382,6 +384,37 @@ fn permissions_parse_and_autodetect() {
     assert_eq!((m.network, m.library, m.playlists), (false, false, false));
     let granted = Enabled { file: "d.js".into(), network: false, library: true, playlists: false };
     assert!(Meta::parse("d.js", "// @permission playlists\n1").needs_more(&granted));
+}
+
+#[test]
+fn normalize_url_and_update_url_header() {
+    assert_eq!(
+        normalize_install_url("https://github.com/user/repo/blob/main/ext.js").unwrap(),
+        "https://raw.githubusercontent.com/user/repo/main/ext.js"
+    );
+    assert!(normalize_install_url("http://example.com/ext.js").is_err());
+    assert!(normalize_install_url("https://example.com/has space.js").is_err());
+    assert!(normalize_install_url("").is_err());
+    let m = Meta::parse(
+        "test.js",
+        "// @name Test\n// @updateURL https://raw.githubusercontent.com/user/repo/main/test.js\n1",
+    );
+    assert_eq!(m.update_url, "https://raw.githubusercontent.com/user/repo/main/test.js");
+}
+
+#[test]
+fn parse_extension_lyrics_handles_synced_and_plain() {
+    let synced = parse_extension_lyrics(Some("[01:02.50] Hello\n[00:10.00] Intro"), None).unwrap();
+    assert_eq!(synced.sync_type, "LINE_SYNCED");
+    assert_eq!(synced.lines.len(), 2);
+    assert_eq!(synced.lines[0].start_ms, 10_000);
+    assert_eq!(synced.lines[0].words, "Intro");
+    assert_eq!(synced.lines[1].start_ms, 62_500);
+
+    let plain = parse_extension_lyrics(None, Some("Line one\nLine two")).unwrap();
+    assert_eq!(plain.sync_type, "UNSYNCED");
+    assert_eq!(plain.lines.len(), 2);
+    assert!(parse_extension_lyrics(Some(""), Some("   ")).is_none());
 }
 
 #[test]

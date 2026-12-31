@@ -19,6 +19,8 @@ struct ExtSnapshot {
     buttons: Vec<(String, Place)>,
     keys: Vec<String>,
     menu_items: usize,
+    pages_count: usize,
+    has_lyrics: bool,
     code_preview: String,
 }
 
@@ -69,6 +71,8 @@ impl Desk {
                 .unwrap_or_default(),
             keys: run.map(|r| r.keys.clone()).unwrap_or_default(),
             menu_items: run.map(|r| r.menu_items).unwrap_or(0),
+            pages_count: run.map(|r| r.pages.len()).unwrap_or(0),
+            has_lyrics: run.is_some_and(|r| r.lyrics_provider.is_some()),
             code_preview,
         }
     }
@@ -244,6 +248,70 @@ impl Desk {
             });
         }
         ui.space(4.);
+
+        // Community sharing shortcut + Install from URL bar.
+        let url_bar = row(ui, 36.);
+        let comm_w = button_width(ui, tr("Browse community"), 12.5, 42., 148.);
+        let inst_w = button_width(ui, tr("Install"), 12.5, 36., 82.);
+        let input_w = (url_bar.width() - comm_w - inst_w - 16.).max(100.);
+        let ur = ui.in_rect("ext-install-url", sub(url_bar, 0., 1., input_w, 34.), |ui| {
+            ui.add(
+                TextEdit::new(&mut self.v.ext_install_url)
+                    .hint("https://…/extension.js")
+                    .width(input_w),
+            )
+        });
+        self.v.editing |= ur.focused;
+        let can_install = !self.v.ext_install_url.trim().is_empty();
+        if pill(
+            ui,
+            "ext-install-go",
+            sub(url_bar, input_w + 8., 1., inst_w, 34.),
+            tr("Install"),
+            Some(Icon::Download),
+            can_install,
+        ) && can_install
+        {
+            let url = std::mem::take(&mut self.v.ext_install_url);
+            self.jobs.install_from_url(url, false, None);
+        }
+        if pill(
+            ui,
+            "ext-browse-community",
+            sub(url_bar, url_bar.width() - comm_w, 1., comm_w, 34.),
+            tr("Browse community"),
+            Some(Icon::ArrowsOut),
+            false,
+        ) {
+            ui.ctx
+                .host_commands
+                .push(rust_glass::context::HostCommand::OpenUrl(DISCUSSIONS_URL.into()));
+        }
+
+        // Registered Custom Native Pages from running extensions.
+        let custom_pages: Vec<(String, String, String)> = self
+            .extensions
+            .custom_pages()
+            .into_iter()
+            .map(|(_, id, title, icon)| (id.to_owned(), title.to_owned(), icon.to_owned()))
+            .collect();
+        if !custom_pages.is_empty() {
+            ui.space(2.);
+            let pr = row(ui, 32.);
+            let mut px = 0.;
+            for (pid, ptitle, picon) in custom_pages {
+                let cw = button_width(ui, &ptitle, 12.5, 40., 96.);
+                if px + cw > pr.width() {
+                    break;
+                }
+                let ic = if picon.is_empty() { Icon::Layers } else { icon_named(&picon) };
+                if pill(ui, ("ext-open-page", &pid), sub(pr, px, 1., cw, 30.), &ptitle, Some(ic), false) {
+                    self.go(Route::CustomPage(pid));
+                }
+                px += cw + 8.;
+            }
+        }
+        ui.space(2.);
 
         // Apply search query filter.
         let q = self.v.extensions_query.trim().to_lowercase();

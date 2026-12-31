@@ -102,6 +102,7 @@ impl ProxySettings {
 
     /// Starts an HTTP client with these settings instead of the current ones.
     pub fn client_builder(&self) -> reqwest::ClientBuilder {
+        init_tls();
         let builder = reqwest::Client::builder()
             .tcp_nodelay(true)
             .pool_max_idle_per_host(12)
@@ -166,8 +167,18 @@ pub fn set(settings: ProxySettings) -> Result<(), SpotifyError> {
     Ok(())
 }
 
+/// Installs the ring rustls CryptoProvider once per process before any TLS client is built.
+pub fn init_tls() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Starts an HTTP client that uses the current proxy. The app builds all of its clients here.
 pub fn client_builder() -> reqwest::ClientBuilder {
+    init_tls();
     current().client_builder()
 }
 

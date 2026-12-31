@@ -404,7 +404,7 @@ fn build(r: &Route) -> Option<Page> {
             recent_artists: ARTISTS.iter().take(6).map(artist_card).collect(),
             ..Default::default()
         })),
-        Route::Files | Route::Listening | Route::Discover | Route::Extensions(_) | Route::LikedBy(_) => None,
+        Route::Files | Route::Listening | Route::Discover | Route::Extensions(_) | Route::LikedBy(_) | Route::CustomPage(_) => None,
     }
 }
 /// What Spotify would find similar to anything.

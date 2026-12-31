@@ -13,6 +13,8 @@ pub(super) enum Change {
     Start(Box<Play>),
     Progress(u64, u64, bool),
     Clear,
+    #[serde(skip)]
+    Load,
 }
 
 pub(super) enum Event {
@@ -36,20 +38,24 @@ impl Journal {
                 let _ = out.send(event);
                 tray::wake();
             };
-            match read(&path) {
-                Ok(log) => notify(Event::Loaded(log)),
-                Err(_) => notify(Event::Error("Could not read local listening history.")),
-            }
+            // Start in append-only mode; full history is loaded lazily on demand.
             for change in rx {
-                if matches!(change, Change::Clear) {
-                    match remove(&path).and(remove(&path.with_extension("tmp"))) {
+                match change {
+                    Change::Load => match read(&path) {
+                        Ok(log) => notify(Event::Loaded(log)),
+                        Err(_) => notify(Event::Error("Could not read local listening history.")),
+                    },
+                    Change::Clear => match remove(&path).and(remove(&path.with_extension("tmp"))) {
                         Ok(()) => notify(Event::Cleared),
                         Err(_) => {
                             notify(Event::Error("Could not delete listening history on disk. Try clearing it again."))
                         }
+                    },
+                    _ => {
+                        if append(&path, &change).is_err() {
+                            notify(Event::Error("Could not save local listening history."));
+                        }
                     }
-                } else if append(&path, &change).is_err() {
-                    notify(Event::Error("Could not save local listening history."));
                 }
             }
         })?;
@@ -125,6 +131,7 @@ fn read(path: &Path) -> io::Result<VecDeque<Play>> {
                 }
             }
             Change::Clear => log.clear(),
+            Change::Load => {}
         }
     }
     if trim {

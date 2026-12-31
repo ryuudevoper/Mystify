@@ -11,15 +11,18 @@ use std::time::SystemTime;
 
 mod bridge;
 mod engine;
+mod pages;
 mod ui;
+use pages::CustomPageDef;
 use ui::fields::Act;
 
 const README: &str = include_str!("README.md");
-const EXAMPLES: [(&str, &str); 4] = [
+const EXAMPLES: [(&str, &str); 5] = [
     ("skip-explicit.js", include_str!("examples/skip-explicit.js")),
     ("bookmarks.js", include_str!("examples/bookmarks.js")),
     ("cover-accent.js", include_str!("examples/cover-accent.js")),
     ("song-sections.js", include_str!("examples/song-sections.js")),
+    ("animated-covers.js", include_str!("examples/animated-covers.js")),
 ];
 const LARGEST: u64 = 2 << 20;
 /// How many songs of the queue extensions see.
@@ -53,6 +56,7 @@ pub struct Meta {
     pub author: String,
     pub icon: String,
     pub homepage: String,
+    pub update_url: String,
     pub tags: Vec<String>,
     pub images: Vec<String>,
     pub examples: Vec<String>,
@@ -102,6 +106,12 @@ impl Meta {
                     let url = value.trim();
                     if url.starts_with("https://") {
                         meta.homepage = url.chars().take(240).collect();
+                    }
+                }
+                "updateurl" | "update-url" if meta.update_url.is_empty() => {
+                    let url = value.trim();
+                    if url.starts_with("https://") {
+                        meta.update_url = url.chars().take(512).collect();
                     }
                 }
                 "category" | "tag" | "tags" => {
@@ -267,6 +277,8 @@ fn found(file: &str, code: &str, bundled: bool) -> Found {
     Found { file: file.into(), meta: Meta::parse(file, code), code: code.into(), bundled }
 }
 
+pub const DISCUSSIONS_URL: &str = "https://github.com/Angelydapeely56/Mystify/discussions";
+
 pub fn folder() -> PathBuf {
     user_data::data_dir().join("extensions")
 }
@@ -327,6 +339,9 @@ struct Run {
     menu_items: usize,
     settings: Vec<SettingField>,
     colors: css::CustomTheme,
+    status_badge: Option<(String, Option<Color>)>,
+    lyrics_provider: Option<String>,
+    pages: Vec<CustomPageDef>,
     fetching: Arc<std::sync::atomic::AtomicUsize>,
     said: Option<Instant>,
 }
@@ -386,6 +401,8 @@ pub struct Extensions {
     http: Option<reqwest::Client>,
     /// Which extension cards are expanded in Settings → Extensions.
     expanded: HashSet<String>,
+    lyrics_req_seq: u64,
+    pending_lyrics: HashMap<u64, String>,
 }
 impl Default for Extensions {
     fn default() -> Self {
@@ -406,6 +423,8 @@ impl Default for Extensions {
             seen: Seen::new(),
             http: None,
             expanded: HashSet::new(),
+            lyrics_req_seq: 0,
+            pending_lyrics: HashMap::new(),
         }
     }
 }
@@ -454,6 +473,55 @@ impl Extensions {
         }
         self.scanned = None;
         Ok(())
+    }
+    pub fn clear_log(&self, file: &str) {
+        let _ = std::fs::remove_file(data_folder().join(format!("{file}.log")));
+    }
+    pub fn status_badge(&self) -> Option<(&str, Option<Color>)> {
+        self.runs
+            .iter()
+            .rev()
+            .find_map(|r| r.status_badge.as_ref().map(|(t, c)| (t.as_str(), *c)))
+    }
+    pub fn custom_pages(&self) -> Vec<(u64, &str, &str, &str)> {
+        let mut out = Vec::new();
+        for r in &self.runs {
+            for p in &r.pages {
+                out.push((r.id, p.id.as_str(), p.title.as_str(), p.icon.as_str()));
+            }
+        }
+        out
+    }
+    pub fn send_page_action(&self, run_id: u64, id: &str, action: &str) {
+        if let Some(r) = self.runs.iter().find(|r| r.id == run_id) {
+            r.send(json!({ "type": "page_action", "id": id, "action": action }));
+        }
+    }
+    pub fn has_lyrics_provider(&self) -> bool {
+        self.runs.iter().any(|r| r.handle.is_some() && r.lyrics_provider.is_some())
+    }
+    pub fn request_lyrics(&mut self, uri: &str, track: &Track) -> bool {
+        let Some(run) = self.runs.iter().find(|r| r.handle.is_some() && r.lyrics_provider.is_some()) else {
+            return false;
+        };
+        self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1).max(1);
+        let req_id = self.lyrics_req_seq;
+        if self.pending_lyrics.len() > 32 {
+            self.pending_lyrics.clear();
+        }
+        self.pending_lyrics.insert(req_id, uri.to_owned());
+        run.send(json!({
+            "type": "lyrics_fetch",
+            "req_id": req_id,
+            "track": {
+                "uri": track.uri,
+                "title": track.title,
+                "artist": track.artist_names,
+                "album": track.album.as_ref().map(|a| a.name.as_str()).unwrap_or(""),
+                "duration_ms": track.duration_ms,
+            }
+        }));
+        true
     }
     pub fn read_log(&self, file: &str) -> String {
         let path = data_folder().join(format!("{file}.log"));
@@ -649,6 +717,9 @@ impl Extensions {
                 menu_items: 0,
                 settings: Vec::new(),
                 colors: Default::default(),
+                status_badge: None,
+                lyrics_provider: None,
+                pages: Vec::new(),
                 fetching: Default::default(),
                 said: None,
             });
@@ -876,7 +947,7 @@ impl Desk {
         if self.extra.extensions.is_empty() && self.extensions.theme.is_none() && self.extensions.runs.is_empty() && !viewing_extensions {
             return;
         }
-        self.extensions.look(Duration::from_secs(if viewing_extensions { 1 } else { 3 }));
+        self.extensions.look(Duration::from_secs(if viewing_extensions || !self.extensions.runs.is_empty() { 1 } else { 3 }));
         // Local playback goes on without frames, and `audio` is from the last one.
         let audio = if self.v.connect_remote.is_empty() { self.local.clone() } else { self.audio.clone() };
         self.tell_extensions(&audio);
@@ -1027,6 +1098,9 @@ impl Desk {
             r.menu_items = 0;
             r.settings.clear();
             r.colors = Default::default();
+            r.status_badge = None;
+            r.lyrics_provider = None;
+            r.pages.clear();
             if let Some(end) = end {
                 r.error = Some(end);
                 if let Some(ctx) = ctx {
@@ -1073,6 +1147,108 @@ impl Desk {
             Call::RemoveButton { id } => r.buttons.retain(|b| b.id != id),
             Call::MenuItems { count } => r.menu_items = count,
             Call::Keys { keys } => r.keys = keys,
+            Call::SetStatusBadge { text, color } => {
+                r.status_badge = text
+                    .map(|t| plain(&t, 36))
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (t, color.as_deref().and_then(css::parse_color)));
+            }
+            Call::SetCoverImage { url } => {
+                let current_uri = self.audio.now_playing.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+                self.v.ext_cover_image = url
+                    .map(|u| u.trim().to_owned())
+                    .filter(|u| u.starts_with("https://") && !current_uri.is_empty())
+                    .map(|u| {
+                        (
+                            current_uri,
+                            ImageSet {
+                                sources: vec![ImageSource {
+                                    url: u,
+                                    width: Some(640),
+                                    height: Some(640),
+                                }],
+                            },
+                        )
+                    });
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            }
+            Call::SetCoverVideo { url } => {
+                let allowed_net = r.network;
+                let current_uri = self.audio.now_playing.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+                match url.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()) {
+                    None => {
+                        // Only drop a video an extension set, never a Canvas.
+                        if let Some(ctx) = ctx.filter(|_| self.movie.external) {
+                            self.movie.release_video(ctx);
+                            self.movie.external = false;
+                            self.movie.available = None;
+                        }
+                    }
+                    Some(_) if !allowed_net => {
+                        r.error = Some("This extension needs network permission to load cover video.".into());
+                    }
+                    Some(u) if u.starts_with("https://") && !current_uri.is_empty() => {
+                        self.movie.uri = current_uri.clone();
+                        self.movie.available = Some(true);
+                        self.movie.external = true;
+                        if let Some(task) = self.movie.meta_task.take() {
+                            task.abort();
+                        }
+                        let token = self.movie.next_token();
+                        self.movie.task = Some(self.jobs.ext_cover_video(current_uri, u, token));
+                    }
+                    Some(_) => {}
+                }
+            }
+            Call::RegisterLyricsProvider { name } => {
+                r.lyrics_provider = Some(name.map(|n| plain(&n, 48)).filter(|n| !n.is_empty()).unwrap_or_else(|| r.name.clone()));
+            }
+            Call::LyricsResult { req_id, synced, plain: plain_text } => {
+                if let Some(uri) = self.extensions.pending_lyrics.remove(&req_id) {
+                    if let Some(lyrics) = parse_extension_lyrics(synced.as_deref(), plain_text.as_deref()) {
+                        let route = Route::Lyrics(uri);
+                        self.errors.remove(&route);
+                        self.pages.insert(route, Arc::new(Page::Lyrics(lyrics)));
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            Call::RegisterPage { id, title, icon } => {
+                let clean_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(48).collect();
+                if !clean_id.is_empty() {
+                    let clean_title = plain(&title, 64);
+                    if let Some(p) = r.pages.iter_mut().find(|p| p.id == clean_id) {
+                        p.title = clean_title;
+                        p.icon = icon;
+                    } else if r.pages.len() < 8 {
+                        r.pages.push(CustomPageDef {
+                            id: clean_id,
+                            title: clean_title,
+                            icon,
+                            blocks: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Call::PageContent { id, mut blocks } => {
+                blocks.truncate(40);
+                if let Some(p) = r.pages.iter_mut().find(|p| p.id == id) {
+                    p.blocks = blocks;
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            Call::OpenPage { id } => {
+                let clean_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(48).collect();
+                if !clean_id.is_empty() {
+                    self.go(Route::CustomPage(clean_id));
+                }
+            }
             Call::SettingsSchema { mut fields } => {
                 fields.truncate(64);
                 r.settings = fields;
@@ -1567,6 +1743,151 @@ pub fn install(from: &std::path::Path, dir: &std::path::Path) -> std::io::Result
     }
     std::fs::write(to, code)?;
     Ok(name)
+}
+
+pub fn normalize_install_url(raw: &str) -> Result<String, &'static str> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 512 || url.chars().any(char::is_whitespace) {
+        return Err("Enter a valid HTTPS URL.");
+    }
+    if !url.starts_with("https://") {
+        return Err("Only HTTPS URLs are allowed.");
+    }
+    if let Some(rest) = url.strip_prefix("https://github.com/") {
+        if let Some((repo_part, blob_rest)) = rest.split_once("/blob/") {
+            if repo_part.split('/').count() == 2 && !blob_rest.is_empty() {
+                return Ok(format!("https://raw.githubusercontent.com/{repo_part}/{blob_rest}"));
+            }
+        }
+    }
+    Ok(url.to_owned())
+}
+
+pub fn fetch_remote_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let normalized = normalize_install_url(url)?;
+    let parsed = reqwest::Url::parse(&normalized).map_err(|_| "Invalid URL".to_owned())?;
+    allowed(&parsed)?;
+    let http = client();
+    crate::block_on(async move {
+        let mut resp = http
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+            .error_for_status()
+            .map_err(|e| e.without_url().to_string())?;
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            return Err("File is too large.".into());
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err("File is too large.".into());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    })
+}
+
+pub fn fetch_remote_text(url: &str, max_bytes: usize) -> Result<String, String> {
+    let bytes = fetch_remote_bytes(url, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| "Downloaded file is not valid UTF-8 text.".into())
+}
+
+pub fn safe_filename_from_url(url: &str, ext: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.rsplit('/').next().unwrap_or("item");
+    let stem = last.strip_suffix(ext).unwrap_or(last);
+    let mut clean: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(48)
+        .collect();
+    if clean.is_empty() || clean.starts_with('.') {
+        clean = "installed".to_owned();
+    }
+    format!("{clean}{ext}")
+}
+
+/// Writes downloaded extension code to `dir` (backing up prior version if changed).
+/// Returns `(file_name, changed)`.
+pub fn write_downloaded_file(
+    url: &str,
+    ext: &str,
+    code: &str,
+    dir: &std::path::Path,
+    update_file: Option<&str>,
+) -> Result<(String, bool), String> {
+    let name = match update_file.filter(|f| !f.is_empty() && !f.contains(['/', '\\'])) {
+        Some(f) => f.to_owned(),
+        None => safe_filename_from_url(url, ext),
+    };
+    if code.len() as u64 > LARGEST {
+        return Err("File is too large.".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let to = dir.join(&name);
+    if to.exists() {
+        if let Ok(prev) = std::fs::read_to_string(&to) {
+            if prev == code {
+                return Ok((name, false));
+            }
+            let _ = std::fs::copy(&to, dir.join(format!("{name}.bak")));
+        }
+    }
+    std::fs::write(&to, code.as_bytes()).map_err(|e| e.to_string())?;
+    Ok((name, true))
+}
+
+/// Parses LRC `[mm:ss.xx]` synced lyrics or plain multi-line lyrics returned by an extension.
+pub fn parse_extension_lyrics(
+    synced: Option<&str>,
+    plain: Option<&str>,
+) -> Option<mystify_core::lyrics::Lyrics> {
+    if let Some(raw) = synced.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut lines = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('[') {
+                if let Some((ts, words)) = rest.split_once(']') {
+                    if let Some((min_s, sec_s)) = ts.split_once(':') {
+                        if let (Ok(min), Ok(sec)) = (min_s.trim().parse::<u64>(), sec_s.trim().parse::<f64>()) {
+                            let ms = min.saturating_mul(60_000).saturating_add((sec.max(0.) * 1000.).round() as u64);
+                            lines.push(mystify_core::lyrics::LyricLine {
+                                start_ms: ms,
+                                words: words.trim().to_owned(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !lines.is_empty() {
+            lines.sort_by_key(|l| l.start_ms);
+            return Some(mystify_core::lyrics::Lyrics {
+                sync_type: "LINE_SYNCED".into(),
+                lines,
+                provider: Some("Extension".into()),
+                ..Default::default()
+            });
+        }
+    }
+    let raw = plain.map(str::trim).filter(|s| !s.is_empty())?;
+    let lines: Vec<mystify_core::lyrics::LyricLine> = raw
+        .lines()
+        .map(|l| mystify_core::lyrics::LyricLine {
+            words: l.trim().to_owned(),
+            ..Default::default()
+        })
+        .collect();
+    (!lines.is_empty()).then(|| mystify_core::lyrics::Lyrics {
+        sync_type: "UNSYNCED".into(),
+        lines,
+        provider: Some("Extension".into()),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

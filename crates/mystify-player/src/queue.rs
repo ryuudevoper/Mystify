@@ -262,6 +262,48 @@ impl QueueModel {
         self.context_tracks.extend(tracks);
     }
 
+    /// Appends additional unique tracks to the active context (e.g., full artist discography).
+    pub fn extend_context(&mut self, context_uri: &str, tracks: Vec<Track>) -> usize {
+        if context_uri.is_empty() || self.context_uri != context_uri || tracks.is_empty() {
+            return 0;
+        }
+        let mut added = Vec::new();
+        for t in tracks {
+            if t.uri.is_empty()
+                || !t.is_playable()
+                || self.is_blocked(&t)
+                || !self.seen_uris.insert(t.uri.clone())
+            {
+                continue;
+            }
+            let idx = self.context_tracks.len();
+            self.context_tracks.push(t);
+            added.push(idx);
+        }
+        if added.is_empty() {
+            return 0;
+        }
+        if self.shuffle && self.shuffle_order.len() + added.len() == self.context_tracks.len() {
+            self.shuffle_order.extend(added.iter().copied());
+            let tail_start = (self.shuffle_pos + 1).min(self.shuffle_order.len());
+            let tail = &mut self.shuffle_order[tail_start..];
+            let mut seed = self
+                .revision
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(tail.len() as u64);
+            for i in (1..tail.len()).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (seed as usize) % (i + 1);
+                tail.swap(i, j);
+            }
+        }
+        if self.smart_active() {
+            self.smart_order
+                .extend(added.iter().copied().map(SmartSlot::Context));
+        }
+        added.len()
+    }
+
     /// Appends an autoplay continuation, skipping tracks already seen in this
     /// context/continuation. Returns the number of newly added tracks.
     pub fn append_autoplay(&mut self, tracks: Vec<Track>) -> usize {

@@ -182,6 +182,27 @@ impl DeviceKind {
             _ => Self::Unknown,
         }
     }
+    fn from_web_type(kind: &str) -> Self {
+        match kind.to_ascii_lowercase().as_str() {
+            "computer" => Self::Computer,
+            "tablet" => Self::Tablet,
+            "smartphone" => Self::Phone,
+            "speaker" => Self::Speaker,
+            "tv" => Self::Tv,
+            "avr" => Self::Avr,
+            "stb" => Self::Stb,
+            "audiodongle" => Self::AudioDongle,
+            "gameconsole" => Self::GameConsole,
+            "castvideo" => Self::CastVideo,
+            "castaudio" => Self::CastAudio,
+            "automobile" => Self::Automobile,
+            "smartwatch" => Self::Smartwatch,
+            "chromebook" => Self::Chromebook,
+            "carthing" => Self::CarThing,
+            "homething" => Self::HomeThing,
+            _ => Self::Unknown,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Computer => "Computer",
@@ -453,6 +474,86 @@ fn cluster_view(c: &Cluster, local_id: &str) -> ClusterView {
         player: remote_player(&c.player_state),
         devices,
         changed_timestamp_ms: c.changed_timestamp_ms,
+    }
+}
+
+fn parse_web_devices(v: &Value, active: &str, local_id: &str) -> Vec<DeviceView> {
+    let Some(arr) = v.get("devices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|d| {
+            let id = d.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            if d.get("is_private_session").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let name = d
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| tr("Device"));
+            let kind = d
+                .get("type")
+                .and_then(Value::as_str)
+                .map(DeviceKind::from_web_type)
+                .unwrap_or_default();
+            let restricted = d
+                .get("is_restricted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let supports_volume = d
+                .get("supports_volume")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let volume_pct = d
+                .get("volume_percent")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(100) as u32;
+            let is_active = d.get("is_active").and_then(Value::as_bool).unwrap_or(false)
+                || (!active.is_empty() && id == active);
+            Some(DeviceView {
+                id: id.into(),
+                name: name.into(),
+                kind,
+                volume_raw: (volume_pct * 65535 + 50) / 100,
+                is_active,
+                is_self: id == local_id,
+                is_offline: false,
+                can_play: true,
+                can_be_controlled: !restricted,
+                can_transfer: !restricted,
+                disable_volume: !supports_volume,
+                brand: String::new(),
+                model: String::new(),
+            })
+        })
+        .collect()
+}
+
+fn merge_web_devices(view: &mut ClusterView, web: &[DeviceView], local_id: &str) {
+    let mut added = false;
+    for d in web {
+        if d.id == local_id || view.devices.iter().any(|existing| existing.id == d.id) {
+            continue;
+        }
+        let mut entry = d.clone();
+        entry.is_active = (!view.active_device_id.is_empty() && entry.id == view.active_device_id)
+            || (view.active_device_id.is_empty() && d.is_active);
+        view.devices.push(entry);
+        added = true;
+    }
+    if added {
+        view.devices.sort_by(|a, b| {
+            b.is_active
+                .cmp(&a.is_active)
+                .then_with(|| a.is_offline.cmp(&b.is_offline))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
     }
 }
 
@@ -754,21 +855,97 @@ impl Client {
         .map(|_| ())
     }
 
-    async fn transfer(&self, from: &str, to: &str, paused: bool) -> Result<()> {
-        let body = json!({
-            "transfer_options": {
-                "restore_paused": if paused { "pause" } else { "resume" },
-                "restore_position": "extrapolate",
+    async fn web_devices(&self, active: &str) -> Result<Vec<DeviceView>> {
+        let mut token = self.session.token().await.map_err(|_| "Sign in again")?;
+        for attempt in 0..2 {
+            let resp = self
+                .http
+                .get("https://api.spotify.com/v1/me/player/devices")
+                .bearer_auth(&token)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|_| "Connect unavailable")?;
+            match resp.status().as_u16() {
+                200..=299 => {
+                    let body: Value = resp.json().await.map_err(|_| "Incomplete response")?;
+                    return Ok(parse_web_devices(&body, active, &self.id));
+                }
+                401 if attempt == 0 => {
+                    diagnostic("Web devices HTTP", 401);
+                    let _ = self.session.refresh_after_unauthorized(&token).await;
+                    token = self.session.token().await.map_err(|_| "Sign in again")?;
+                }
+                429 => {
+                    diagnostic("Web devices HTTP", 429);
+                    return Err("Rate limited");
+                }
+                403 | 404 => return Ok(Vec::new()),
+                status => {
+                    diagnostic("Web devices HTTP", status as u64);
+                    return Ok(Vec::new());
+                }
             }
-        });
-        self.json_request(
-            reqwest::Method::POST,
-            &format!("connect/transfer/from/{}/to/{}", from, to),
-            &body,
-            true,
-        )
-        .await
-        .map(|_| ())
+        }
+        Ok(Vec::new())
+    }
+
+    async fn web_transfer(&self, to: &str, paused: bool) -> Result<()> {
+        let token = self.session.token().await.map_err(|_| "Sign in again")?;
+        let resp = self
+            .http
+            .put("https://api.spotify.com/v1/me/player")
+            .bearer_auth(&token)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&json!({
+                "device_ids": [to],
+                "play": !paused,
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "Connect request timed out"
+                } else {
+                    "Connect unavailable"
+                }
+            })?;
+        match resp.status().as_u16() {
+            200..=299 => Ok(()),
+            401 => {
+                let _ = self.session.refresh_after_unauthorized(&token).await;
+                Err("Refreshing session")
+            }
+            403 => Err("Connect access denied"),
+            429 => Err("Rate limited"),
+            _ => Err("Connect request failed"),
+        }
+    }
+
+    async fn transfer(&self, from: &str, to: &str, paused: bool) -> Result<()> {
+        if !from.is_empty() {
+            let body = json!({
+                "transfer_options": {
+                    "restore_paused": if paused { "pause" } else { "resume" },
+                    "restore_position": "extrapolate",
+                }
+            });
+            match self
+                .json_request(
+                    reqwest::Method::POST,
+                    &format!("connect/transfer/from/{}/to/{}", from, to),
+                    &body,
+                    true,
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err("Rate limited") => return Err("Rate limited"),
+                Err(_) => {}
+            }
+        }
+        self.web_transfer(to, paused).await
     }
 
     async fn set_volume(&self, target: &str, raw: u32) -> Result<()> {
@@ -828,6 +1005,7 @@ enum Request {
 
 pub struct Receiver {
     enabled: watch::Sender<bool>,
+    private_session: watch::Sender<bool>,
     commands: tokio::sync::mpsc::UnboundedSender<Request>,
     state: watch::Receiver<ConnectState>,
     seen: bool,
@@ -847,14 +1025,22 @@ fn set_error(tx: &watch::Sender<ConnectState>, error: &str) {
     });
 }
 
+type WebDevicesCache = Arc<std::sync::Mutex<(Vec<DeviceView>, Option<Instant>)>>;
+
+fn cached_web_devices(cache: &WebDevicesCache) -> Vec<DeviceView> {
+    cache.lock().ok().map(|g| g.0.clone()).unwrap_or_default()
+}
+
 fn publish_cluster(
     tx: &watch::Sender<ConnectState>,
     cluster: &Cluster,
     local_id: &str,
     status: Option<&str>,
+    web: &[DeviceView],
 ) -> bool {
     note_server_time(cluster.server_timestamp_ms);
-    let view = cluster_view(cluster, local_id);
+    let mut view = cluster_view(cluster, local_id);
+    merge_web_devices(&mut view, web, local_id);
     let remote = view.active_is_remote(local_id);
     tx.send_modify(|s| {
         s.connected = true;
@@ -866,6 +1052,49 @@ fn publish_cluster(
         s.revision = s.revision.wrapping_add(1);
     });
     remote
+}
+
+fn apply_web_devices(tx: &watch::Sender<ConnectState>, web: &[DeviceView], local_id: &str) {
+    tx.send_modify(|s| {
+        if let Some(cluster) = s.cluster.as_mut() {
+            merge_web_devices(cluster, web, local_id);
+            s.revision = s.revision.wrapping_add(1);
+        }
+    });
+}
+
+async fn refresh_web_devices_if_due(
+    client: &Client,
+    view: &watch::Sender<ConnectState>,
+    cache: &WebDevicesCache,
+    force: bool,
+) {
+    let cooldown = if force {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(30)
+    };
+    let due = cache
+        .lock()
+        .ok()
+        .is_some_and(|g| g.1.is_none_or(|at| at.elapsed() >= cooldown));
+    if !due {
+        return;
+    }
+    let active = view
+        .borrow()
+        .cluster
+        .as_ref()
+        .map(|c| c.active_device_id.clone())
+        .unwrap_or_default();
+    if let Ok(devices) = client.web_devices(&active).await {
+        if let Ok(mut g) = cache.lock() {
+            *g = (devices.clone(), Some(Instant::now()));
+        }
+        apply_web_devices(view, &devices, &client.id);
+    } else if let Ok(mut g) = cache.lock() {
+        g.1 = Some(Instant::now());
+    }
 }
 
 fn optimistic_command(tx: &watch::Sender<ConnectState>, target: &str, cmd: &Value) {
@@ -942,8 +1171,16 @@ fn optimistic_volume(tx: &watch::Sender<ConnectState>, target: &str, raw: u32) {
 }
 
 impl Receiver {
-    pub fn spawn(session: AuthSession, jobs: Jobs, player: Player, id: String, on: bool) -> Self {
+    pub fn spawn(
+        session: AuthSession,
+        jobs: Jobs,
+        player: Player,
+        id: String,
+        on: bool,
+        private_session: bool,
+    ) -> Self {
         let (enabled, mut flag) = watch::channel(on);
+        let (private_tx, mut private_rx) = watch::channel(private_session);
         let initial = ConnectState {
             local_id: id.clone(),
             enabled: on,
@@ -971,6 +1208,7 @@ impl Receiver {
                 // What was asked for while there was no connection.
                 let mut held: Vec<(Instant, Request)> = Vec::new();
                 let mut publisher = state::Publisher::new(&id, player.snapshot());
+                publisher.set_private_session(*private_rx.borrow());
                 while *flag.borrow() {
                     tx.send_modify(|s| {
                         s.enabled = true;
@@ -993,7 +1231,7 @@ impl Receiver {
                             let result = tokio::select! {
                                 biased;
                                 _ = flag.changed() => None,
-                                r = link.listen(&jobs, &player, &tx, &mut publisher, &mut cmd_rx, waiting) => Some(r),
+                                r = link.listen(&jobs, &player, &tx, &mut publisher, &mut cmd_rx, &mut private_rx, waiting) => Some(r),
                             };
                             let Some(result) = result else {
                                 diagnostic("Disabled", 0);
@@ -1055,6 +1293,7 @@ impl Receiver {
         });
         Self {
             enabled,
+            private_session: private_tx,
             commands,
             state,
             seen: false,
@@ -1064,6 +1303,9 @@ impl Receiver {
 
     pub fn enable(&self, on: bool) {
         self.enabled.send_replace(on);
+    }
+    pub fn set_private_session(&self, on: bool) {
+        self.private_session.send_replace(on);
     }
     pub fn close(&self) {
         if !*self.enabled.borrow() {
@@ -1174,7 +1416,7 @@ impl Receiver {
         }
     }
     pub fn transfer(&self, from: &str, to: &str, paused: bool) {
-        if from.is_empty() || to.is_empty() || from == to {
+        if to.is_empty() || from == to {
             return;
         }
         let _ = self.commands.send(Request::Transfer {
@@ -1302,12 +1544,22 @@ impl Link {
         view: &watch::Sender<ConnectState>,
         state: &mut state::Publisher,
         commands_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+        private_rx: &mut watch::Receiver<bool>,
         waiting: Vec<Request>,
     ) -> Result<()> {
         let id = self.client.id.clone();
         let conn_id = self.client.connection.clone();
         view.send_modify(|s| s.connection_id = conn_id.clone());
-        let cluster = self.put(&initial(&id, player.snapshot().volume)).await?;
+        let mut init_req = initial(&id, player.snapshot().volume);
+        let is_private = *private_rx.borrow_and_update();
+        init_req
+            .device
+            .mut_or_insert_default()
+            .device_info
+            .mut_or_insert_default()
+            .is_private_session = is_private;
+        state.set_private_session(is_private);
+        let cluster = self.put(&init_req).await?;
         if cluster.device.get(&id).is_none_or(|d| d.is_offline) {
             return Err("Device registration failed");
         }
@@ -1316,17 +1568,21 @@ impl Link {
             diagnostic("Handoff during reconnect", 0);
             player.send(PlayerCommand::SetPaused(true));
         }
+        let web_cache: WebDevicesCache = Arc::new(std::sync::Mutex::new((Vec::new(), None)));
         let mut remote_active = publish_cluster(
             view,
             &cluster,
             &id,
             Some(tr("Ready · Select Mystify in Spotify on your phone")),
+            &[],
         );
         jobs.jam_refresh(Some(id.clone()), Some(conn_id));
         let (wire_tx, mut wire_rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
         let worker = self.client.clone();
         let worker_view = view.clone();
+        let worker_web = web_cache.clone();
         tokio::spawn(async move {
+            refresh_web_devices_if_due(&worker, &worker_view, &worker_web, true).await;
             let mut moving: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(req) = wire_rx.recv().await {
                 // Only the last choice counts.
@@ -1336,10 +1592,10 @@ impl Link {
                     }
                 }
                 if let Request::Transfer { from, to, paused } = req {
-                    let (client, view) = (worker.clone(), worker_view.clone());
-                    moving = Some(tokio::spawn(async move { move_playback(&client, &view, &from, &to, paused).await }));
+                    let (client, view, web) = (worker.clone(), worker_view.clone(), worker_web.clone());
+                    moving = Some(tokio::spawn(async move { move_playback(&client, &view, &from, &to, paused, &web).await }));
                 } else {
-                    handle_request(req, &worker, &worker_view).await;
+                    handle_request(req, &worker, &worker_view, &worker_web).await;
                 }
             }
         });
@@ -1352,6 +1608,7 @@ impl Link {
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_check = Instant::now();
         let mut last_refresh = Instant::now();
+        let mut refresh_backoff = None::<Instant>;
         let mut ping = None::<Instant>;
         let mut patience = Duration::from_secs(10);
         let mut last_state = None;
@@ -1374,6 +1631,10 @@ impl Link {
                     let _ = wire_tx.send(req);
                     continue;
                 }
+                Ok(()) = private_rx.changed() => {
+                    state.set_private_session(*private_rx.borrow_and_update());
+                    continue;
+                }
                 _ = tick.tick() => {
                     if ping.is_some_and(|p| p.elapsed() > patience) {
                         return Err("Dealer heartbeat timed out");
@@ -1385,7 +1646,8 @@ impl Link {
                         } else {
                             let cluster = self.put(&state.request).await?;
                             state.delivered();
-                            remote_active = publish_cluster(view, &cluster, &id, None);
+                            let web = cached_web_devices(&web_cache);
+                            remote_active = publish_cluster(view, &cluster, &id, None, &web);
                             if state.observe(&cluster) {
                                 diagnostic("Handoff after state update", 0);
                                 player.send(PlayerCommand::SetPaused(true));
@@ -1416,7 +1678,8 @@ impl Link {
                                     continue;
                                 }
                             };
-                            remote_active = publish_cluster(view, &cluster, &id, None);
+                            let web = cached_web_devices(&web_cache);
+                            remote_active = publish_cluster(view, &cluster, &id, None, &web);
                             if state.observe(&cluster) {
                                 diagnostic("Handoff on pause", 0);
                                 player.send(PlayerCommand::SetPaused(true));
@@ -1426,18 +1689,27 @@ impl Link {
                             }
                         }
                         let every = if remote_active {
-                            Duration::from_secs(3)
+                            Duration::from_secs(12)
                         } else {
-                            Duration::from_secs(15)
+                            Duration::from_secs(60)
                         };
-                        if last_refresh.elapsed() >= every {
+                        let backed_off = refresh_backoff.is_some_and(|until| Instant::now() < until);
+                        if !backed_off && last_refresh.elapsed() >= every {
                             last_refresh = Instant::now();
-                            if let Ok(cluster) = self.cluster().await {
-                                remote_active = publish_cluster(view, &cluster, &id, None);
-                                if state.observe(&cluster) {
-                                    diagnostic("Handoff on refresh", 0);
-                                    player.send(PlayerCommand::SetPaused(true));
+                            match self.cluster().await {
+                                Ok(cluster) => {
+                                    refresh_backoff = None;
+                                    let web = cached_web_devices(&web_cache);
+                                    remote_active = publish_cluster(view, &cluster, &id, None, &web);
+                                    if state.observe(&cluster) {
+                                        diagnostic("Handoff on refresh", 0);
+                                        player.send(PlayerCommand::SetPaused(true));
+                                    }
                                 }
+                                Err("Rate limited") => {
+                                    refresh_backoff = Some(Instant::now() + Duration::from_secs(120));
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -1482,7 +1754,8 @@ impl Link {
                     };
                     if uri == "cluster" {
                         if let Ok(update) = ClusterUpdate::parse_from_bytes(&bytes) {
-                            remote_active = publish_cluster(view, &update.cluster, &id, None);
+                            let web = cached_web_devices(&web_cache);
+                            remote_active = publish_cluster(view, &update.cluster, &id, None, &web);
                             if state.observe(&update.cluster) {
                                 diagnostic("Handoff to another device", 0);
                                 player.send(PlayerCommand::SetPaused(true));
@@ -1547,7 +1820,7 @@ impl Link {
 
 /// Moves what plays to another device, and asks again when that did not take it up: a phone or a
 /// computer that slept only comes back with the first request.
-async fn move_playback(client: &Client, view: &watch::Sender<ConnectState>, from: &str, to: &str, paused: bool) {
+async fn move_playback(client: &Client, view: &watch::Sender<ConnectState>, from: &str, to: &str, paused: bool, web_cache: &WebDevicesCache) {
     let mut seen = view.subscribe();
     let mut problem = "Device did not answer";
     for _ in 0..3 {
@@ -1562,7 +1835,7 @@ async fn move_playback(client: &Client, view: &watch::Sender<ConnectState>, from
             }
             if timeout(Duration::from_millis(900), seen.changed()).await.is_err() {
                 if let Ok(cluster) = client.cluster().await {
-                    publish_cluster(view, &cluster, &client.id, None);
+                    publish_cluster(view, &cluster, &client.id, None, &cached_web_devices(web_cache));
                 }
             }
             let state = view.borrow();
@@ -1577,14 +1850,23 @@ async fn move_playback(client: &Client, view: &watch::Sender<ConnectState>, from
     set_error(view, problem)
 }
 
-async fn handle_request(req: Request, client: &Client, view: &watch::Sender<ConnectState>) {
+async fn handle_request(
+    req: Request,
+    client: &Client,
+    view: &watch::Sender<ConnectState>,
+    web_cache: &WebDevicesCache,
+) {
     match req {
-        Request::Refresh => match client.cluster().await {
-            Ok(cluster) => {
-                publish_cluster(view, &cluster, &client.id, None);
+        Request::Refresh => {
+            match client.cluster().await {
+                Ok(cluster) => {
+                    let web = cached_web_devices(web_cache);
+                    publish_cluster(view, &cluster, &client.id, None, &web);
+                }
+                Err(e) => set_error(view, e),
             }
-            Err(e) => set_error(view, e),
-        },
+            refresh_web_devices_if_due(client, view, web_cache, true).await;
+        }
         Request::Command { target, command } => {
             match client.send_command(&target, &command).await {
                 Ok(()) => optimistic_command(view, &target, &command),
@@ -1612,7 +1894,7 @@ async fn handle_request(req: Request, client: &Client, view: &watch::Sender<Conn
             let _ = completion.send(ack);
         }
         // Goes on beside the others, see `move_playback`.
-        Request::Transfer { from, to, paused } => move_playback(client, view, &from, &to, paused).await,
+        Request::Transfer { from, to, paused } => move_playback(client, view, &from, &to, paused, web_cache).await,
         Request::Volume { target, raw } => match client.set_volume(&target, raw).await {
             Ok(()) => optimistic_volume(view, &target, raw),
             Err("Volume is controlled on the device") => {}
@@ -1634,6 +1916,38 @@ mod tests {
         assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(http_date("Thu, 29 Feb 2024 23:59:59 GMT"), Some(1_709_251_199_000));
         assert_eq!(http_date("yesterday"), None);
+    }
+    #[test]
+    fn merge_web_devices_preserves_active_flag_when_cluster_active_is_empty() {
+        let mut view = ClusterView {
+            active_device_id: String::new(),
+            devices: Vec::new(),
+            ..Default::default()
+        };
+        let web = vec![
+            DeviceView {
+                id: "echo".into(),
+                name: "Echo Dot".into(),
+                kind: DeviceKind::Speaker,
+                is_active: true,
+                can_play: true,
+                can_transfer: true,
+                ..Default::default()
+            },
+            DeviceView {
+                id: "local".into(),
+                name: "This PC".into(),
+                kind: DeviceKind::Computer,
+                is_active: false,
+                can_play: true,
+                can_transfer: true,
+                ..Default::default()
+            },
+        ];
+        merge_web_devices(&mut view, &web, "local");
+        assert_eq!(view.devices.len(), 1);
+        assert_eq!(view.devices[0].id, "echo");
+        assert!(view.devices[0].is_active);
     }
 
     #[test]
@@ -1911,9 +2225,10 @@ mod tests {
             Ok(())
         };
         let mut state = state::Publisher::new(&id, player.snapshot());
+        let (_private_tx, mut private_rx) = watch::channel(false);
         let receiver = async {
             tokio::select! {
-                r = target.listen(&jobs,&player,&tx,&mut state,&mut cmd_rx,Vec::new()) => return r,
+                r = target.listen(&jobs,&player,&tx,&mut state,&mut cmd_rx,&mut private_rx,Vec::new()) => return r,
                 _ = disconnect => {}
             }
             target.close().await?;
@@ -1921,7 +2236,7 @@ mod tests {
             tx.send_modify(|s| s.status = "Connecting…".into());
             let _ = reopened.send(());
             target
-                .listen(&jobs, &player, &tx, &mut state, &mut cmd_rx, Vec::new())
+                .listen(&jobs, &player, &tx, &mut state, &mut cmd_rx, &mut private_rx, Vec::new())
                 .await
         };
         let outcome = tokio::select! {
@@ -1986,5 +2301,62 @@ mod tests {
                 && desktop.name == "Mystify"
                 && desktop.capabilities.is_controllable
         );
+    }
+
+    #[test]
+    fn parses_and_merges_idle_web_api_echo_devices_without_duplicates() {
+        let body = json!({
+            "devices": [
+                {
+                    "id": "echo-1",
+                    "is_active": false,
+                    "is_private_session": false,
+                    "is_restricted": false,
+                    "name": "Living Room Echo",
+                    "supports_volume": true,
+                    "type": "Speaker",
+                    "volume_percent": 50
+                },
+                {
+                    "id": "existing-1",
+                    "is_active": false,
+                    "is_private_session": false,
+                    "is_restricted": false,
+                    "name": "Duplicate Name",
+                    "supports_volume": true,
+                    "type": "Computer",
+                    "volume_percent": 100
+                },
+                {
+                    "id": "private-1",
+                    "is_private_session": true,
+                    "name": "Hidden",
+                    "type": "Smartphone"
+                }
+            ]
+        });
+        let web = parse_web_devices(&body, "existing-1", "desk-1");
+        assert_eq!(web.len(), 2);
+        assert_eq!(web[0].name, "Living Room Echo");
+        assert_eq!(web[0].kind, DeviceKind::Speaker);
+        assert!(web[0].can_transfer && !web[0].disable_volume);
+        assert_eq!(web[0].volume_raw, 32768);
+
+        let mut cluster = ClusterView {
+            active_device_id: "existing-1".into(),
+            devices: vec![DeviceView {
+                id: "existing-1".into(),
+                name: "Live PC".into(),
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        merge_web_devices(&mut cluster, &web, "desk-1");
+        assert_eq!(cluster.devices.len(), 2);
+        assert_eq!(cluster.devices[0].id, "existing-1");
+        assert_eq!(cluster.devices[0].name, "Live PC");
+        assert_eq!(cluster.devices[1].id, "echo-1");
+        assert_eq!(cluster.devices[1].name, "Living Room Echo");
     }
 }

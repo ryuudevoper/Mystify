@@ -158,7 +158,7 @@ impl Desk {
                         }
                     }
                 }
-                SettingKind::Number => {
+                SettingKind::Number | SettingKind::Slider => {
                     let min = field.min.unwrap_or(0.) as f32;
                     let max = field.max.unwrap_or(100.).max(min as f64 + 0.001) as f32;
                     let step = field.step.unwrap_or(1.).max(0.001) as f32;
@@ -193,6 +193,28 @@ impl Desk {
                             ((cur as f64 / step as f64).round() * step as f64 * 10000.).round()
                                 / 10000.;
                         acts.push(Act::Set(run_id, field.id.clone(), json!(rounded)));
+                    }
+                }
+                SettingKind::Color => {
+                    let raw = field.value.as_str().unwrap_or("#1DB954");
+                    let mut color = css::parse_color(raw).unwrap_or(accent_color());
+                    let b = self.setting_with(ui, &field.label, 148.);
+                    text(
+                        ui,
+                        sub(b, 0., 0., 92., 34.),
+                        &format!("#{:06X}", color.to_hex()),
+                        13.5,
+                        Weight::Medium,
+                        MUTED,
+                    );
+                    let r = ui.in_rect(&key, sub(b, 98., 2., 46., 30.), |ui| ui.color_picker(&mut color));
+                    ui.ctx.access_label(r.id, &field.label);
+                    if r.changed() {
+                        acts.push(Act::Set(
+                            run_id,
+                            field.id.clone(),
+                            json!(format!("#{:06X}", color.to_hex())),
+                        ));
                     }
                 }
                 SettingKind::Playlist => {

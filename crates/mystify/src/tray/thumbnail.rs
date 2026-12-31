@@ -11,8 +11,8 @@ use windows::{
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
         UI::{
             Shell::{
-                ITaskbarList3, TaskbarList, THBF_ENABLED, THBF_HIDDEN, THBN_CLICKED, THB_FLAGS,
-                THB_ICON, THB_TOOLTIP, THUMBBUTTON,
+                ITaskbarList3, TaskbarList, THBF_DISABLED, THBF_ENABLED, THBF_HIDDEN,
+                THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
             },
             WindowsAndMessaging::{
                 CreateIcon, DestroyIcon, GetForegroundWindow, IsIconic, IsWindowVisible,
@@ -25,11 +25,14 @@ use windows::{
 const PREVIOUS: u32 = 1;
 const TOGGLE: u32 = 2;
 const NEXT: u32 = 3;
+const LIKE: u32 = 4;
 
 thread_local! {
     static READY: Cell<Option<HWND>> = const { Cell::new(None) };
     // None until a player session is available, and again after sign-out.
     static PLAYING: Cell<Option<bool>> = const { Cell::new(None) };
+    // None when no likeable track is loaded; Some(true/false) for saved state.
+    static LIKED: Cell<Option<bool>> = const { Cell::new(None) };
     static LAST_MONITOR: Cell<isize> = const { Cell::new(0) };
     static IN_SIZE_MOVE: Cell<bool> = const { Cell::new(false) };
 }
@@ -46,6 +49,7 @@ pub fn command(wp: WPARAM) -> Option<Command> {
         PREVIOUS => Some(Command::Previous),
         TOGGLE => Some(Command::Toggle),
         NEXT => Some(Command::Next),
+        LIKE => Some(Command::Like),
         _ => None,
     }
 }
@@ -94,12 +98,18 @@ impl Drop for Glyph {
     }
 }
 
-fn button(id: u32, icon: &Glyph, tip: &str, enabled: bool) -> THUMBBUTTON {
+fn button(id: u32, icon: &Glyph, tip: &str, visible: bool, interactive: bool) -> THUMBBUTTON {
     let mut button = THUMBBUTTON {
         dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
         iId: id,
         hIcon: icon.0,
-        dwFlags: if enabled { THBF_ENABLED } else { THBF_HIDDEN },
+        dwFlags: if !visible {
+            THBF_HIDDEN
+        } else if interactive {
+            THBF_ENABLED
+        } else {
+            THBF_DISABLED
+        },
         ..Default::default()
     };
     for (dst, unit) in button.szTip.iter_mut().take(259).zip(tip.encode_utf16()) {
@@ -111,18 +121,26 @@ fn button(id: u32, icon: &Glyph, tip: &str, enabled: bool) -> THUMBBUTTON {
 fn publish(window: HWND, add: bool) -> Result<()> {
     let playing = PLAYING.get();
     let enabled = playing.is_some();
+    let liked = LIKED.get();
+    let (like_glyph, like_label) = if liked == Some(true) {
+        (Icon::CheckCircle, tr("Remove from Liked Songs"))
+    } else {
+        (Icon::PlusCircle, tr("Save to Liked Songs"))
+    };
     let (glyph, label) = if playing == Some(true) {
         (Icon::Pause, tr("Pause"))
     } else {
         (Icon::Play, tr("Play"))
     };
-    let previous = Glyph::new(Icon::Backward)?;
+    let like = Glyph::new(like_glyph)?;
+    let previous = Glyph::new(Icon::SkipBack)?;
     let toggle = Glyph::new(glyph)?;
-    let next = Glyph::new(Icon::Forward)?;
+    let next = Glyph::new(Icon::SkipForward)?;
     let buttons = [
-        button(PREVIOUS, &previous, tr("Previous track"), enabled),
-        button(TOGGLE, &toggle, label, enabled),
-        button(NEXT, &next, tr("Next track"), enabled),
+        button(LIKE, &like, like_label, enabled, liked.is_some()),
+        button(PREVIOUS, &previous, tr("Previous track"), enabled, enabled),
+        button(TOGGLE, &toggle, label, enabled, enabled),
+        button(NEXT, &next, tr("Next track"), enabled, enabled),
     ];
     // winit initializes OLE on the window thread. Explorer copies the icons during the call.
     unsafe {
@@ -211,9 +229,16 @@ pub fn status(playing: Option<bool>) {
     }
 }
 
+pub fn liked(saved: Option<bool>) {
+    if LIKED.replace(saved) != saved {
+        refresh();
+    }
+}
+
 pub fn reset() {
     READY.set(None);
     PLAYING.set(None);
+    LIKED.set(None);
     LAST_MONITOR.set(0);
     IN_SIZE_MOVE.set(false);
 }
@@ -224,14 +249,23 @@ mod tests {
 
     #[test]
     fn buttons_have_native_icons_and_terminated_tooltips() -> Result<()> {
-        for glyph in [Icon::Backward, Icon::Play, Icon::Pause, Icon::Forward] {
+        for glyph in [
+            Icon::PlusCircle,
+            Icon::CheckCircle,
+            Icon::SkipBack,
+            Icon::Play,
+            Icon::Pause,
+            Icon::SkipForward,
+        ] {
             let icon = Glyph::new(glyph)?;
-            let shown = button(TOGGLE, &icon, "Пауза", true);
+            let shown = button(TOGGLE, &icon, "Пауза", true, true);
             assert!(!shown.hIcon.0.is_null());
             assert_eq!(shown.dwFlags, THBF_ENABLED);
             assert_eq!(String::from_utf16_lossy(&shown.szTip[..5]), "Пауза");
             assert_eq!(shown.szTip[5], 0);
-            let hidden = button(TOGGLE, &icon, &"x".repeat(300), false);
+            let disabled = button(LIKE, &icon, "Save", true, false);
+            assert_eq!(disabled.dwFlags, THBF_DISABLED);
+            let hidden = button(TOGGLE, &icon, &"x".repeat(300), false, false);
             assert_eq!(hidden.dwFlags, THBF_HIDDEN);
             assert_eq!(hidden.szTip[259], 0);
         }
@@ -241,6 +275,7 @@ mod tests {
     #[test]
     fn only_thumbnail_clicks_dispatch_playback_commands() {
         let click = |id| command(WPARAM(((THBN_CLICKED << 16) | id) as usize));
+        assert_eq!(click(LIKE), Some(Command::Like));
         assert_eq!(click(PREVIOUS), Some(Command::Previous));
         assert_eq!(click(TOGGLE), Some(Command::Toggle));
         assert_eq!(click(NEXT), Some(Command::Next));

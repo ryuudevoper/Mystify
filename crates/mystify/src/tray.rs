@@ -7,6 +7,7 @@ pub enum Command {
     Toggle,
     Next,
     Previous,
+    Like,
     #[cfg_attr(windows, allow(dead_code))]
     Quit,
 }
@@ -30,7 +31,7 @@ pub fn wake() {
 pub use imp::raise_running;
 
 /// Brings the window back, also from the tray.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn show() {
     imp::push(Command::Show)
 }
@@ -45,6 +46,17 @@ pub fn toggle() {
 #[cfg(windows)]
 pub fn push(command: Command) {
     imp::push(command)
+}
+/// Shows the name and cover of a song in the menu bar instead of the note.
+#[cfg(target_os = "macos")]
+pub fn song(song: Option<(&str, Option<objc2::rc::Retained<objc2_app_kit::NSImage>>)>) {
+    imp::song(song)
+}
+
+/// Whether macOS shows no icon because the menu bar is full.
+#[cfg(target_os = "macos")]
+pub fn crowded_out() -> bool {
+    imp::crowded_out()
 }
 
 pub fn next() -> Option<Command> {
@@ -76,6 +88,12 @@ pub fn request_quit(hwnd: isize) {
 #[cfg(windows)]
 pub fn request_show(hwnd: isize) -> bool {
     imp::request_show(hwnd)
+}
+
+/// Gives a link to the copy that owns `hwnd`. Returns whether it took it.
+#[cfg(windows)]
+pub fn request_link(hwnd: isize, link: &str) -> bool {
+    imp::request_link(hwnd, link)
 }
 
 pub fn shutdown() {
@@ -516,14 +534,14 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::Command;
-    use crate::i18n::tr;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Sel};
-    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, MainThreadOnly};
     use objc2_app_kit::{
-        NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+        NSApplication, NSCellImagePosition, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
+        NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWindowOcclusionState,
     };
-    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSSize, NSString};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -535,7 +553,7 @@ mod imp {
     static VISIBLE: AtomicBool = AtomicBool::new(true);
     static QUEUE: Mutex<VecDeque<Command>> = Mutex::new(VecDeque::new());
 
-    fn push(command: Command) {
+    pub fn push(command: Command) {
         if let Ok(mut queue) = QUEUE.lock() {
             if queue.len() < 8 {
                 queue.push_back(command);
@@ -573,6 +591,24 @@ mod imp {
             fn previous(&self, _sender: Option<&AnyObject>) {
                 push(Command::Previous);
             }
+            /// The song opens with a click, the menu with the right button or while nothing plays.
+            #[unsafe(method(iconClicked:))]
+            fn clicked(&self, _sender: Option<&AnyObject>) {
+                let mtm = self.mtm();
+                let Some((item, menu)) = TRAY.with(|t| t.borrow().as_ref().map(|t| (t.item.clone(), t.menu.clone()))) else {
+                    return;
+                };
+                let Some(button) = item.button(mtm) else { return };
+                let other = NSApplication::sharedApplication(mtm).currentEvent().is_some_and(|e| {
+                    e.r#type() == NSEventType::RightMouseUp || e.modifierFlags().contains(NSEventModifierFlags::Control)
+                });
+                if other || !crate::now_playing::toggle_popover(&button) {
+                    // Only while it is open: with a menu the icon would never report a click.
+                    item.setMenu(Some(&menu));
+                    unsafe { button.performClick(None) };
+                    item.setMenu(None);
+                }
+            }
             #[unsafe(method(quitMystify:))]
             fn quit(&self, _sender: Option<&AnyObject>) {
                 EXITING.store(true, Ordering::Relaxed);
@@ -590,12 +626,13 @@ mod imp {
 
     struct MacTray {
         item: Retained<NSStatusItem>,
-        _delegate: Retained<TrayDelegate>,
-        _menu: Retained<NSMenu>,
+        delegate: Retained<TrayDelegate>,
+        menu: Retained<NSMenu>,
         visibility: Retained<NSMenuItem>,
         play: Retained<NSMenuItem>,
         next: Retained<NSMenuItem>,
         previous: Retained<NSMenuItem>,
+        playback: Retained<NSMenuItem>,
         quit: Retained<NSMenuItem>,
     }
 
@@ -665,6 +702,9 @@ mod imp {
             sel!(previousTrack:),
             target,
         );
+        let playback = NSMenuItem::new(mtm);
+        menu.addItem(&playback);
+        sync_playback(&playback, mtm);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = menu_item(
             &menu,
@@ -673,16 +713,23 @@ mod imp {
             sel!(quitMystify:),
             target,
         );
-        item.setMenu(Some(&menu));
+        if let Some(button) = item.button(mtm) {
+            unsafe {
+                button.setTarget(Some(target));
+                button.setAction(Some(sel!(iconClicked:)));
+            }
+            button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        }
         TRAY.with(|cell| {
             *cell.borrow_mut() = Some(MacTray {
                 item,
-                _delegate: delegate,
-                _menu: menu,
+                delegate,
+                menu,
                 visibility,
                 play,
                 next,
                 previous,
+                playback,
                 quit,
             })
         });
@@ -691,6 +738,12 @@ mod imp {
 
     pub fn next() -> Option<Command> {
         QUEUE.lock().ok()?.pop_front()
+    }
+
+    fn sync_playback(item: &NSMenuItem, mtm: MainThreadMarker) {
+        let menu = crate::menubar::playback(mtm);
+        item.setTitle(&menu.title());
+        item.setSubmenu(Some(&menu));
     }
 
     fn sync_visibility(tray: &MacTray) {
@@ -706,6 +759,9 @@ mod imp {
         TRAY.with(|cell| {
             if let Some(tray) = &*cell.borrow() {
                 sync_visibility(tray);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    sync_playback(&tray.playback, mtm);
+                }
                 let play = if PLAYING.load(Ordering::Relaxed) {
                     crate::i18n::tr("Pause")
                 } else {
@@ -739,6 +795,39 @@ mod imp {
                     sync_visibility(tray);
                 }
             }
+        });
+    }
+
+    pub fn crowded_out() -> bool {
+        TRAY.with(|cell| {
+            let tray = cell.borrow();
+            let window = tray.as_ref().filter(|t| t.item.isVisible()).and_then(|t| t.item.button(t.delegate.mtm())?.window());
+            window.is_some_and(|w| !w.occlusionState().contains(NSWindowOcclusionState::Visible))
+        })
+    }
+
+    pub fn song(song: Option<(&str, Option<Retained<NSImage>>)>) {
+        TRAY.with(|cell| {
+            let tray = cell.borrow();
+            let Some(button) = tray.as_ref().and_then(|t| t.item.button(t.delegate.mtm())) else {
+                return;
+            };
+            let (title, image) = song.map_or(("♪", None), |(title, image)| (title, image));
+            // A copy, because the card shows the same picture large.
+            let image = image.map(|i| {
+                let small: Retained<NSImage> = unsafe { msg_send![&*i, copy] };
+                small.setSize(NSSize::new(18., 18.));
+                small
+            });
+            let title = match (image.is_some(), title) {
+                (true, "") => String::new(),
+                (true, title) => format!(" {title}"),
+                (false, "") => "♪".into(),
+                (false, title) => title.into(),
+            };
+            button.setImage(image.as_deref());
+            button.setImagePosition(NSCellImagePosition::ImageLeft);
+            button.setTitle(&NSString::from_str(&title));
         });
     }
 
@@ -785,6 +874,7 @@ mod imp {
         core::PCWSTR,
         Win32::{
             Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+            System::DataExchange::COPYDATASTRUCT,
             UI::{
                 Shell::{
                     DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
@@ -796,7 +886,7 @@ mod imp {
                     PostMessageW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
                     SetForegroundWindow, TrackPopupMenu, HICON, ICON_SMALL, IDI_APPLICATION,
                     MF_SEPARATOR, MF_STRING, SMTO_ABORTIFHUNG, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-                    TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+                    TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DPICHANGED, WM_ENTERSIZEMOVE,
                     WM_EXITSIZEMOVE, WM_GETICON, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY,
                     WM_NULL, WM_RBUTTONUP, WM_WINDOWPOSCHANGED,
                 },
@@ -808,6 +898,8 @@ mod imp {
     const CALLBACK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
     const QUIT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
     const SHOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
+    /// Marks a `spotify:` link among the data other programs send.
+    const LINK: usize = 0x4d79_4c6b;
     const SUBCLASS_ID: usize = 2;
 
     static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -1007,6 +1099,15 @@ mod imp {
             show_window(window.0 as isize);
             return LRESULT(1);
         }
+        if msg == WM_COPYDATA {
+            let data = &*(lp.0 as *const COPYDATASTRUCT);
+            if data.dwData == LINK && data.cbData < 1024 && !data.lpData.is_null() {
+                let bytes = std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
+                crate::links::put(&String::from_utf8_lossy(bytes));
+                show_window(window.0 as isize);
+                return LRESULT(1);
+            }
+        }
         let taskbar = TASKBAR_CREATED.load(Ordering::Relaxed);
         if taskbar != 0 && msg == taskbar {
             ACTIVE.store(add_icon(), Ordering::Relaxed);
@@ -1110,6 +1211,23 @@ mod imp {
         if raw != 0 {
             let _ = unsafe { PostMessageW(Some(hwnd(raw)), QUIT, WPARAM(0), LPARAM(0)) };
         }
+    }
+
+    pub fn request_link(raw: isize, link: &str) -> bool {
+        let data = COPYDATASTRUCT { dwData: LINK, cbData: link.len() as u32, lpData: link.as_ptr() as *mut _ };
+        let mut taken = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd(raw),
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM(&data as *const _ as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut taken),
+            );
+        }
+        taken == 1
     }
 
     pub fn request_show(raw: isize) -> bool {

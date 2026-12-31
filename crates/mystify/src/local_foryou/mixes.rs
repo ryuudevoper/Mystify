@@ -18,8 +18,8 @@ pub(super) struct Mix {
 }
 
 /// A number from 0 to 1 that stays the same for a song on one day, and changes from day to day.
-fn jitter(uri: &str, day: u64, salt: u64) -> f32 {
-    (uri.bytes().fold(day ^ salt, |h, b| h.wrapping_mul(1_099_511_628_211).wrapping_add(b as u64)) % 997) as f32 / 997.
+fn jitter(uri: &str, day: u64, variant: u64) -> f32 {
+    (uri.bytes().fold(day ^ variant, |h, b| h.wrapping_mul(1_099_511_628_211).wrapping_add(b as u64)) % 997) as f32 / 997.
 }
 
 fn artists_of(ts: &[Track], songs: &[usize]) -> String {
@@ -40,7 +40,7 @@ fn artists_of(ts: &[Track], songs: &[usize]) -> String {
 /// Every mix there is material for. `day` is the number of the day, so the shuffled ones change daily.
 pub(super) fn build(ts: &[Track], stats: &HashMap<String, Stat>, day: u64) -> Vec<Mix> {
     let stat = |i: usize| stats.get(&ts[i].uri).copied().unwrap_or_default();
-    let shuffled = |salt: u64| move |a: &usize, b: &usize| jitter(&ts[*b].uri, day, salt).total_cmp(&jitter(&ts[*a].uri, day, salt));
+    let shuffled = |variant: u64| move |a: &usize, b: &usize| jitter(&ts[*b].uri, day, variant).total_cmp(&jitter(&ts[*a].uri, day, variant));
     let mut mixes = Vec::new();
     let mut add = |name: String, mut songs: Vec<usize>, color: u32| {
         if songs.len() >= MIN_SONGS {

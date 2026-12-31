@@ -108,6 +108,7 @@ fn journal_recovers_checkpoints_and_clear_removes_account_data() {
         log.observe(&state, true, start + Duration::from_secs(62));
     }
     let journal = journal::Journal::open(path.clone()).unwrap();
+    journal.send(journal::Change::Load).unwrap();
     let journal::Event::Loaded(log) = journal.events.recv_timeout(Duration::from_secs(5)).unwrap() else {
         panic!("expected saved log");
     };
@@ -116,4 +117,41 @@ fn journal_recovers_checkpoints_and_clear_removes_account_data() {
     journal.send(journal::Change::Clear).unwrap();
     drop(journal);
     assert!(!path.exists());
+}
+
+#[test]
+fn lazy_load_merges_without_duplicates_and_unloads_safely() {
+    let path = std::env::temp_dir().join(format!("mystify-lazy-{}.jsonl", uuid::Uuid::new_v4()));
+    {
+        let mut log = Listening::default();
+        log.journal = Some(journal::Journal::open(path.clone()).unwrap());
+        let mut state = playing();
+        let now = Instant::now();
+        log.observe(&state, true, now);
+        state.playback_generation += 1;
+        log.observe(&state, true, now + Duration::from_secs(1));
+        assert_eq!(log.plays.len(), 2);
+        assert!(!log.full_loaded);
+        // Trigger lazy load and verify deduplicated merge.
+        log.ensure_loaded();
+        let journal::Event::Loaded(loaded) = log
+            .journal
+            .as_ref()
+            .unwrap()
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected loaded event");
+        };
+        log.merge_loaded(loaded);
+        assert!(log.full_loaded);
+        assert_eq!(log.plays.len(), 2);
+        // Unload after idle timeout leaves active/recent intact and resets flag.
+        log.unload_if_idle(now + Duration::from_secs(10));
+        assert!(log.full_loaded);
+        log.unload_if_idle(now + Duration::from_secs(80));
+        assert!(!log.full_loaded);
+    }
+    let _ = std::fs::remove_file(path);
 }

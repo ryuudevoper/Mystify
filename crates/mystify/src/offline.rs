@@ -645,7 +645,7 @@ impl Desk {
             return shift;
         };
         let (label, tip) = download_labels(done, total, canceling);
-        let b = sub(a, a.width() * 0.5 - 16., 56., 32., 32.);
+        let b = sub(a, a.width() * 0.5 - 16., 50., 32., 32.);
         let id = ui.make_id("rail-download");
         let r = ui.interact(id, b, Sense::Click);
         if r.hovered {

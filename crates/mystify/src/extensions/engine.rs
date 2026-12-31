@@ -76,6 +76,8 @@ pub enum SettingKind {
     Secret,
     Select,
     Number,
+    Slider,
+    Color,
     Playlist,
     Button,
 }
@@ -130,6 +132,50 @@ pub struct ModalButton {
     pub danger: bool,
     #[serde(default)]
     pub disabled: bool,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PageStat {
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub fraction: Option<f32>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PageButton {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub primary: bool,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PageCard {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub image: String,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PageTrack {
+    pub uri: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PageBlock {
+    Heading { text: String },
+    Text { text: String, #[serde(default)] muted: bool },
+    Stats { items: Vec<PageStat> },
+    Buttons { items: Vec<PageButton> },
+    Cards { items: Vec<PageCard> },
+    Tracks { items: Vec<PageTrack> },
 }
 /// What an extension can ask for. This list is all there is.
 #[derive(Debug, Deserialize, PartialEq)]
@@ -267,6 +313,33 @@ pub enum Call {
     },
     CatalogTempos { id: u64, uris: Vec<String> },
     Profile { id: u64 },
+    SetCoverVideo { #[serde(default)] url: Option<String> },
+    SetCoverImage { #[serde(default)] url: Option<String> },
+    SetStatusBadge {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    RegisterLyricsProvider { #[serde(default)] name: Option<String> },
+    LyricsResult {
+        req_id: u64,
+        #[serde(default)]
+        synced: Option<String>,
+        #[serde(default)]
+        plain: Option<String>,
+    },
+    RegisterPage {
+        id: String,
+        title: String,
+        #[serde(default)]
+        icon: String,
+    },
+    PageContent {
+        id: String,
+        blocks: Vec<PageBlock>,
+    },
+    OpenPage { id: String },
     Error { message: String },
     /// The extension is over, with the reason unless it was told to stop.
     #[serde(skip)]

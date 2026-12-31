@@ -128,7 +128,7 @@ async fn everything_fits_a_phone() {
     w.events(&[E::Back]);
     w.wait().await;
     assert_eq!(w.desk().route, Route::Settings);
-    w.desk().updater.simulated_update = Some(true);
+    w.desk().updater.simulate_update(Some("99.0.0"));
     w.desk().updater.check_now();
     w.wait().await;
     w.save("phone-12-update");

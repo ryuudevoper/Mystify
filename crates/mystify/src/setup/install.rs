@@ -95,6 +95,7 @@ pub fn sync_version(exe: &Path) -> bool {
             }
         }
     }
+    crate::autostart::retarget_to(exe);
     true
 }
 
@@ -225,6 +226,10 @@ impl Locations {
             key.set_u32("DesktopShortcut", self.desktop.is_some() as u32)?;
             drop(key);
             txn.commit()?;
+            // A temporary test installation must never redirect the user's startup entry.
+            if self.key == KEY {
+                crate::autostart::retarget_to(&exe);
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -344,6 +349,7 @@ fn remove_installed() -> Result<()> {
         fs::rename(&retired, &exe)?;
         return Err(e.into());
     }
+    let _ = crate::links::clear_for(&exe);
     // The running image stays locked until this window exits. Pass paths as
     // data, and remove only our renamed image and its now-empty directory.
     let cleanup = Command::new(helper)

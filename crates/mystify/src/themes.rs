@@ -397,58 +397,63 @@ impl Desk {
             let custom_glass = self.extra.glass_blur.is_some()
                 || self.extra.glass_opacity.is_some()
                 || self.extra.glass_tint_strength.is_some();
-            let mut blur = self.extra.glass_blur.unwrap_or(ui.ctx.theme.thick.blur).clamp(0., 64.);
-            let blur_rect = self.setting(ui, tr("Glass blur"));
-            let blur_r = ui.in_rect("glass-blur-slider", sub(blur_rect, 0., 2., (blur_rect.width() - 56.).max(80.), 32.), |ui| {
-                ui.add(Slider::new(&mut blur, 0.0..=64.0).width((blur_rect.width() - 56.).max(80.)).scale(0.59).step(1.0).tint(accent_color()))
-            });
-            right(ui, sub(blur_rect, blur_rect.width() - 52., 0., 52., 34.), &format!("{:.0} px", blur), 13., Weight::Medium, MUTED);
-            if blur_r.changed() {
-                self.extra.glass_blur = Some(blur.round());
-                if blur_r.held {
-                    self.v.color_dirty = true;
-                } else {
-                    self.save();
-                }
-            }
-            let mut opacity = (self.extra.glass_opacity.unwrap_or(ui.ctx.theme.glass_tint) * 100.).clamp(0., 100.);
-            let op_rect = self.setting(ui, tr("Glass opacity"));
-            let op_r = ui.in_rect("glass-opacity-slider", sub(op_rect, 0., 2., (op_rect.width() - 56.).max(80.), 32.), |ui| {
-                ui.add(Slider::new(&mut opacity, 0.0..=100.0).width((op_rect.width() - 56.).max(80.)).scale(0.59).step(1.0).tint(accent_color()))
-            });
-            right(ui, sub(op_rect, op_rect.width() - 52., 0., 52., 34.), &format!("{:.0}%", opacity), 13., Weight::Medium, MUTED);
-            if op_r.changed() {
-                self.extra.glass_opacity = Some((opacity.round() / 100.).clamp(0., 1.));
-                if op_r.held {
-                    self.v.color_dirty = true;
-                } else {
-                    self.save();
-                }
-            }
-            let mut tint = (self.extra.glass_tint_strength.unwrap_or(0.) * 100.).clamp(0., 100.);
-            let tint_rect = self.setting(ui, tr("Glass tint"));
-            let tint_r = ui.in_rect("glass-tint-slider", sub(tint_rect, 0., 2., (tint_rect.width() - 56.).max(80.), 32.), |ui| {
-                ui.add(Slider::new(&mut tint, 0.0..=100.0).width((tint_rect.width() - 56.).max(80.)).scale(0.59).step(1.0).tint(accent_color()))
-            });
-            right(ui, sub(tint_rect, tint_rect.width() - 52., 0., 52., 34.), &format!("{:.0}%", tint), 13., Weight::Medium, MUTED);
-            if tint_r.changed() {
-                self.extra.glass_tint_strength = Some((tint.round() / 100.).clamp(0., 1.));
-                if tint_r.held {
-                    self.v.color_dirty = true;
-                } else {
-                    self.save();
-                }
-            }
-            if custom_glass {
-                let reset_row = row(ui, 34.);
-                let rw = button_width(ui, tr("Reset glass"), 13., 28., 96.);
-                if pill(ui, "reset-glass-sliders", sub(reset_row, reset_row.width() - rw, 1., rw, 30.), tr("Reset glass"), None, false) {
-                    self.extra.glass_blur = None;
-                    self.extra.glass_opacity = None;
-                    self.extra.glass_tint_strength = None;
-                    self.save();
-                    ui.ctx.request_repaint();
-                }
+            let glass_state = if custom_glass { tr("Custom") } else { tr("Default") };
+            if self.fold(ui, "glass-tuning", tr("Glass appearance"), glass_state) {
+                self.fold_body(ui, |this, ui| {
+                    let mut blur = this.extra.glass_blur.unwrap_or(ui.ctx.theme.thick.blur).clamp(0., 64.);
+                    let blur_rect = this.setting(ui, tr("Glass blur"));
+                    let blur_r = ui.in_rect("glass-blur-slider", sub(blur_rect, 0., 2., (blur_rect.width() - 56.).max(80.), 32.), |ui| {
+                        ui.add(Slider::new(&mut blur, 0.0..=64.0).width((blur_rect.width() - 56.).max(80.)).scale(0.59).step(1.0).tint(accent_color()))
+                    });
+                    right(ui, sub(blur_rect, blur_rect.width() - 52., 0., 52., 34.), &format!("{:.0} px", blur), 13., Weight::Medium, MUTED);
+                    if blur_r.changed() {
+                        this.extra.glass_blur = Some(blur.round());
+                        if blur_r.held {
+                            this.v.color_dirty = true;
+                        } else {
+                            this.save();
+                        }
+                    }
+                    let mut opacity = (this.extra.glass_opacity.unwrap_or(ui.ctx.theme.glass_tint) * 100.).clamp(0., 100.);
+                    let op_rect = this.setting(ui, tr("Glass opacity"));
+                    let op_r = ui.in_rect("glass-opacity-slider", sub(op_rect, 0., 2., (op_rect.width() - 56.).max(80.), 32.), |ui| {
+                        ui.add(Slider::new(&mut opacity, 0.0..=100.0).width((op_rect.width() - 56.).max(80.)).scale(0.59).step(1.0).tint(accent_color()))
+                    });
+                    right(ui, sub(op_rect, op_rect.width() - 52., 0., 52., 34.), &format!("{:.0}%", opacity), 13., Weight::Medium, MUTED);
+                    if op_r.changed() {
+                        this.extra.glass_opacity = Some((opacity.round() / 100.).clamp(0., 1.));
+                        if op_r.held {
+                            this.v.color_dirty = true;
+                        } else {
+                            this.save();
+                        }
+                    }
+                    let mut tint = (this.extra.glass_tint_strength.unwrap_or(0.) * 100.).clamp(0., 100.);
+                    let tint_rect = this.setting(ui, tr("Glass tint"));
+                    let tint_r = ui.in_rect("glass-tint-slider", sub(tint_rect, 0., 2., (tint_rect.width() - 56.).max(80.), 32.), |ui| {
+                        ui.add(Slider::new(&mut tint, 0.0..=100.0).width((tint_rect.width() - 56.).max(80.)).scale(0.59).step(1.0).tint(accent_color()))
+                    });
+                    right(ui, sub(tint_rect, tint_rect.width() - 52., 0., 52., 34.), &format!("{:.0}%", tint), 13., Weight::Medium, MUTED);
+                    if tint_r.changed() {
+                        this.extra.glass_tint_strength = Some((tint.round() / 100.).clamp(0., 1.));
+                        if tint_r.held {
+                            this.v.color_dirty = true;
+                        } else {
+                            this.save();
+                        }
+                    }
+                    if custom_glass {
+                        let reset_row = row(ui, 34.);
+                        let rw = button_width(ui, tr("Reset glass"), 13., 28., 96.);
+                        if pill(ui, "reset-glass-sliders", sub(reset_row, reset_row.width() - rw, 1., rw, 30.), tr("Reset glass"), None, false) {
+                            this.extra.glass_blur = None;
+                            this.extra.glass_opacity = None;
+                            this.extra.glass_tint_strength = None;
+                            this.save();
+                            ui.ctx.request_repaint();
+                        }
+                    }
+                });
             }
         }
         // Audio visualizer style & color controls (shown in Full-Screen Mode).
@@ -458,123 +463,130 @@ impl Desk {
             } else {
                 VisualizerStyle::Off
             };
-            let b = self.setting(ui, tr("Visualizer"));
-            let labels = VisualizerStyle::ALL.map(|(_, label)| tr(label));
-            let mut idx = VisualizerStyle::ALL
+            let vis_state = VisualizerStyle::ALL
                 .iter()
-                .position(|(s, _)| *s == active_style)
-                .unwrap_or(4);
-            if ui
-                .in_rect("visualizer-style", b, |ui| {
-                    ui.add(Segmented::new(&mut idx, &labels).width(b.width()))
-                })
-                .changed()
-            {
-                let next = VisualizerStyle::ALL[idx].0;
-                self.extra.visualizer_style = next;
-                self.extra.stage_visualizer = next != VisualizerStyle::Off;
-                if !self.extra.stage_visualizer {
-                    self.v.stage.vis_levels.clear();
-                }
-                self.save();
-                ui.ctx.request_repaint();
-            }
-            if self.extra.stage_visualizer && self.extra.visualizer_style != VisualizerStyle::Off {
-                let cb = self.setting(ui, tr("Visualizer color"));
-                let clabels = VisualizerColor::ALL.map(|(_, label)| tr(label));
-                let mut cidx = VisualizerColor::ALL
-                    .iter()
-                    .position(|(c, _)| *c == self.extra.visualizer_color)
-                    .unwrap_or(0);
-                if ui
-                    .in_rect("visualizer-color", cb, |ui| {
-                        ui.add(Segmented::new(&mut cidx, &clabels).width(cb.width()))
-                    })
-                    .changed()
-                {
-                    self.extra.visualizer_color = VisualizerColor::ALL[cidx].0;
-                    self.save();
-                    ui.ctx.request_repaint();
-                }
-            }
-            let sb = self.setting(ui, tr("Cover shape"));
-            let slabels = CoverShape::ALL.map(|(_, label)| tr(label));
-            let mut sidx = CoverShape::ALL
-                .iter()
-                .position(|(s, _)| *s == self.extra.cover_shape)
-                .unwrap_or(1);
-            if ui
-                .in_rect("cover-shape", sb, |ui| {
-                    ui.add(Segmented::new(&mut sidx, &slabels).width(sb.width()))
-                })
-                .changed()
-            {
-                self.extra.cover_shape = CoverShape::ALL[sidx].0;
-                self.save();
-                ui.ctx.request_repaint();
+                .find(|(s, _)| *s == active_style)
+                .map_or(tr("Off"), |(_, label)| tr(label));
+            if self.fold(ui, "visuals-tuning", tr("Visualizer and cover"), vis_state) {
+                self.fold_body(ui, |this, ui| {
+                    let b = this.setting(ui, tr("Visualizer"));
+                    let labels = VisualizerStyle::ALL.map(|(_, label)| tr(label));
+                    let mut idx = VisualizerStyle::ALL
+                        .iter()
+                        .position(|(s, _)| *s == active_style)
+                        .unwrap_or(4);
+                    if ui
+                        .in_rect("visualizer-style", b, |ui| {
+                            ui.add(Segmented::new(&mut idx, &labels).width(b.width()))
+                        })
+                        .changed()
+                    {
+                        let next = VisualizerStyle::ALL[idx].0;
+                        this.extra.visualizer_style = next;
+                        this.extra.stage_visualizer = next != VisualizerStyle::Off;
+                        if !this.extra.stage_visualizer {
+                            this.v.stage.vis_levels.clear();
+                        }
+                        this.save();
+                        ui.ctx.request_repaint();
+                    }
+                    if this.extra.stage_visualizer && this.extra.visualizer_style != VisualizerStyle::Off {
+                        let cb = this.setting(ui, tr("Visualizer color"));
+                        let clabels = VisualizerColor::ALL.map(|(_, label)| tr(label));
+                        let mut cidx = VisualizerColor::ALL
+                            .iter()
+                            .position(|(c, _)| *c == this.extra.visualizer_color)
+                            .unwrap_or(0);
+                        if ui
+                            .in_rect("visualizer-color", cb, |ui| {
+                                ui.add(Segmented::new(&mut cidx, &clabels).width(cb.width()))
+                            })
+                            .changed()
+                        {
+                            this.extra.visualizer_color = VisualizerColor::ALL[cidx].0;
+                            this.save();
+                            ui.ctx.request_repaint();
+                        }
+                    }
+                    let sb = this.setting(ui, tr("Cover shape"));
+                    let slabels = CoverShape::ALL.map(|(_, label)| tr(label));
+                    let mut sidx = CoverShape::ALL
+                        .iter()
+                        .position(|(s, _)| *s == this.extra.cover_shape)
+                        .unwrap_or(1);
+                    if ui
+                        .in_rect("cover-shape", sb, |ui| {
+                            ui.add(Segmented::new(&mut sidx, &slabels).width(sb.width()))
+                        })
+                        .changed()
+                    {
+                        this.extra.cover_shape = CoverShape::ALL[sidx].0;
+                        this.save();
+                        ui.ctx.request_repaint();
+                    }
+                });
             }
         }
         self.desktop_settings(ui);
 
         // Custom background image (works in both Liquid Glass and Mystify layouts).
-        ui.space(6.);
-        let bg_head = row(ui, 28.);
-        self.v.settings_find.mark(ui, bg_head, tr("Custom background"));
-        text(ui, sub(bg_head, 0., 0., bg_head.width() - 90., 28.), tr("Custom background"), 15., Weight::Semibold, WHITE);
         let has_bg = self.extra.custom_background.is_some();
-        right(
-            ui,
-            sub(bg_head, bg_head.width() - 90., 0., 90., 28.),
-            if has_bg { tr("Active") } else { tr("Default") },
-            13.5,
-            Weight::Medium,
-            if has_bg { accent_color() } else { MUTED },
-        );
-        if let Some(path) = self.extra.custom_background.clone() {
-            let preview_row = row(ui, 68.);
-            {
-                let mut p = ui.painter();
-                p.fill(preview_row, 12., tone(0.04));
-                p.stroke(preview_row, 12., 1., tone(0.09));
-            }
-            let thumb = sub(preview_row, 8., 8., 96., 52.);
-            let art = custom_background_art(&path);
-            self.cover(ui, thumb, &art, false, Icon::Photo);
-            let change_w = button_width(ui, tr("Change image…"), 13.5, 38., 138.);
-            let remove_w = button_width(ui, tr("Remove"), 13.5, 38., 98.);
-            let rx = preview_row.width() - remove_w - 10.;
-            if pill(ui, "custom-bg-remove", sub(preview_row, rx, 16., remove_w, 36.), tr("Remove"), Some(Icon::Trash), false) {
-                self.set_custom_background(ui.ctx, None);
-            }
-            let cx = (rx - change_w - 8.).max(114.);
-            if pill(ui, "custom-bg-change", sub(preview_row, cx, 16., change_w, 36.), tr("Change image…"), Some(Icon::Photo), false) {
-                self.jobs.pick_background();
-            }
-            let dim_slot = self.setting_with(ui, tr("Background dim"), 230.);
-            let mut dim = self.extra.custom_background_dim.min(85) as f32;
-            let track = sub(dim_slot, 0., 1., (dim_slot.width() - 52.).max(40.), 32.);
-            let r = ui.in_rect("custom-bg-dim", track, |ui| {
-                ui.add(Slider::new(&mut dim, 0.0..=85.0).step(1.).width(track.width()).scale(0.72).tint(accent_color()))
+        let bg_state = if has_bg { tr("Active") } else { tr("Default") };
+        if self.fold(ui, "custom-bg", tr("Custom background"), bg_state) {
+            self.fold_body(ui, |this, ui| {
+                if let Some(path) = this.extra.custom_background.clone() {
+                    let preview_row = row(ui, 68.);
+                    {
+                        let mut p = ui.painter();
+                        p.fill(preview_row, 12., tone(0.04));
+                        p.stroke(preview_row, 12., 1., tone(0.09));
+                    }
+                    let thumb = sub(preview_row, 8., 8., 96., 52.);
+                    let art = custom_background_art(&path);
+                    this.cover(ui, thumb, &art, false, Icon::Photo);
+                    let change_w = button_width(ui, tr("Change image…"), 13.5, 38., 138.);
+                    let remove_w = button_width(ui, tr("Remove"), 13.5, 38., 98.);
+                    let rx = preview_row.width() - remove_w - 10.;
+                    if pill(ui, "custom-bg-remove", sub(preview_row, rx, 16., remove_w, 36.), tr("Remove"), Some(Icon::Trash), false) {
+                        this.set_custom_background(ui.ctx, None);
+                    }
+                    let cx = (rx - change_w - 8.).max(114.);
+                    if pill(ui, "custom-bg-change", sub(preview_row, cx, 16., change_w, 36.), tr("Change image…"), Some(Icon::Photo), false) {
+                        this.jobs.pick_background();
+                    }
+                    let dim_slot = this.setting_with(ui, tr("Background dim"), 230.);
+                    let mut dim = this.extra.custom_background_dim.min(85) as f32;
+                    let track = sub(dim_slot, 0., 1., (dim_slot.width() - 52.).max(40.), 32.);
+                    let r = ui.in_rect("custom-bg-dim", track, |ui| {
+                        ui.add(Slider::new(&mut dim, 0.0..=85.0).step(1.).width(track.width()).scale(0.72).tint(accent_color()))
+                    });
+                    ui.ctx.access_label(r.id, tr("Background dim"));
+                    right(ui, sub(dim_slot, dim_slot.width() - 48., 0., 48., 34.), &format!("{dim:.0}%"), 13.5, Weight::Semibold, WHITE);
+                    if r.changed() {
+                        this.extra.custom_background_dim = dim.round().clamp(0., 85.) as u8;
+                        this.v.color_dirty = true;
+                        ui.ctx.request_repaint();
+                    }
+                } else {
+                    let a = row(ui, 38.);
+                    let w = button_width(ui, tr("Choose image…"), 14., 40., 164.);
+                    if pill(ui, "custom-bg-pick", sub(a, 0., 0., w, 38.), tr("Choose image…"), Some(Icon::Photo), false) {
+                        this.jobs.pick_background();
+                    }
+                }
+                settings::setting_hint(ui, tr("Use a custom wallpaper image in both Liquid Glass and Mystify layouts."));
             });
-            ui.ctx.access_label(r.id, tr("Background dim"));
-            right(ui, sub(dim_slot, dim_slot.width() - 48., 0., 48., 34.), &format!("{dim:.0}%"), 13.5, Weight::Semibold, WHITE);
-            if r.changed() {
-                self.extra.custom_background_dim = dim.round().clamp(0., 85.) as u8;
-                self.v.color_dirty = true;
-                ui.ctx.request_repaint();
-            }
-        } else {
-            let a = row(ui, 38.);
-            let w = button_width(ui, tr("Choose image…"), 14., 40., 164.);
-            if pill(ui, "custom-bg-pick", sub(a, 0., 0., w, 38.), tr("Choose image…"), Some(Icon::Photo), false) {
-                self.jobs.pick_background();
-            }
         }
-        settings::setting_hint(ui, tr("Use a custom wallpaper image in both Liquid Glass and Mystify layouts."));
     }
 
     pub fn theme_base(&self) -> Base {
-        self.themes.base(self.effective_theme(), self.extra.custom_colors)
+        let id = self.effective_theme();
+        self.themes.base_with(
+            id,
+            self.extra.custom_colors,
+            self.extra.theme_schemes.get(id).map(String::as_str),
+            self.extra.theme_settings.get(id),
+        )
     }
 
     /// What Settings calls the chosen theme.

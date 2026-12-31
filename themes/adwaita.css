@@ -1,0 +1,33 @@
+/*
+ * @name Adwaita
+ * @author Mystify
+ * @layout spotify
+ * @about GNOME style: flat, borderless and dark.
+ */
+
+:root {
+  --bg-top: #1d1d20;
+  --bg-bottom: #1d1d20;
+  --panel: #28282c;
+  --raised: #343438;
+  --hover: #404045;
+  --popup: #36363a;
+  --text: #ffffff;
+  --muted: #c8c8cd;
+  --faint: #adadb3;
+  --accent: #8cbcf5;
+  --ink: #151519;
+  --play-bg: #1c71d8;
+  --play-color: #ffffff;
+  --bg-glow: transparent;
+
+  --panel-radius: 15px;
+  --card-radius: 12px;
+  --button-radius: 30px;
+  --cover-radius: 10px;
+  --gap: 6px;
+  --row-height: 44px;
+  --cover-size: 156px;
+
+  --page-tint: 0%;
+}

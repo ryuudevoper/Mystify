@@ -175,6 +175,9 @@ pub struct Listening {
     cleared_generation: Option<u64>,
     journal: Option<journal::Journal>,
     loading: bool,
+    want_load: bool,
+    full_loaded: bool,
+    left_page_at: Option<Instant>,
     error: Option<&'static str>,
     confirm_clear: bool,
     page: page::Page,
@@ -225,7 +228,7 @@ impl Listening {
         }
     }
 
-    fn checkpoint(&mut self) {
+    pub(crate) fn checkpoint(&mut self) {
         if let (Some(a), Some(p)) = (&mut self.active, self.plays.back()) {
             a.saved_ms = p.heard_ms;
             self.send(journal::Change::Progress(p.started_ms, p.heard_ms, p.skipped));
@@ -247,6 +250,8 @@ impl Listening {
         self.art_cache.clear();
         self.art_requested.clear();
         self.loading = false; // Ignore a load that was queued before Clear.
+        self.want_load = false;
+        self.full_loaded = true;
         self.confirm_clear = false;
         self.send(journal::Change::Clear);
     }
@@ -315,25 +320,83 @@ impl Listening {
         }
     }
 
+    /// Requests lazy loading of the full on-disk history into RAM.
+    pub(crate) fn ensure_loaded(&mut self) {
+        self.left_page_at = None;
+        if self.full_loaded || self.loading {
+            return;
+        }
+        if let Some(j) = &self.journal {
+            if j.send(journal::Change::Load).is_ok() {
+                self.loading = true;
+                self.want_load = false;
+            }
+        } else {
+            self.want_load = true;
+        }
+    }
+
+    /// Releases full historical plays from RAM after staying off the History page.
+    pub(crate) fn unload_if_idle(&mut self, now: Instant) {
+        const IDLE_UNLOAD: Duration = Duration::from_secs(60);
+        const SESSION_KEEP: usize = 32;
+        if !self.full_loaded || self.loading {
+            return;
+        }
+        let since = *self.left_page_at.get_or_insert(now);
+        if now.duration_since(since) < IDLE_UNLOAD {
+            return;
+        }
+        let keep = SESSION_KEEP.max(usize::from(self.active.is_some()));
+        if self.plays.len() > keep {
+            self.plays.drain(..self.plays.len() - keep);
+        }
+        self.plays.shrink_to_fit();
+        self.page = page::Page::default();
+        self.art_cache.clear();
+        self.art_cache.shrink_to_fit();
+        self.art_requested.clear();
+        self.art_requested.shrink_to_fit();
+        self.full_loaded = false;
+        self.left_page_at = None;
+    }
+
+    fn merge_loaded(&mut self, mut log: VecDeque<Play>) {
+        if !self.plays.is_empty() {
+            let mut seen: HashSet<u64> = log.iter().map(|p| p.started_ms).collect();
+            for play in self.plays.drain(..) {
+                if seen.insert(play.started_ms) {
+                    log.push_back(play);
+                }
+            }
+        }
+        log.drain(..log.len().saturating_sub(KEEP));
+        self.plays = log;
+        self.full_loaded = true;
+        self.loading = false;
+        self.page.invalidate();
+    }
+
     fn poll(&mut self, user: &str, player: &Player, enabled: bool) {
         if self.journal.is_none() && self.error.is_none() {
             let path = user_data::data_dir().join("listening").join(format!("{}.jsonl", account_key(user)));
             match journal::Journal::open(path) {
                 Ok(j) => {
+                    if self.want_load {
+                        if j.send(journal::Change::Load).is_ok() {
+                            self.loading = true;
+                            self.want_load = false;
+                        }
+                    }
                     self.journal = Some(j);
-                    self.loading = true;
                 }
                 Err(_) => self.error = Some("Could not start the local listening history writer."),
             }
         }
         while let Some(msg) = self.journal.as_ref().and_then(|j| j.events.try_recv().ok()) {
             match msg {
-                journal::Event::Loaded(mut log) if self.loading => {
-                    self.loading = false;
-                    log.append(&mut self.plays);
-                    log.drain(..log.len().saturating_sub(KEEP));
-                    self.plays = log;
-                    self.page.invalidate();
+                journal::Event::Loaded(log) if self.loading => {
+                    self.merge_loaded(log);
                     if enabled {
                         player.send(PlayerCommand::SetRecentTracks(self.recent()));
                     }
@@ -358,7 +421,7 @@ impl Listening {
         self.plays.iter().rev().take_while(|p| p.day >= day).filter(|p| !p.skipped).map(|p| p.uri.as_str()).collect()
     }
 
-    fn recent(&self) -> Vec<String> {
+    pub(crate) fn recent(&self) -> Vec<String> {
         self.plays.iter().rev().take(500).map(|p| p.uri.clone()).collect()
     }
 }
@@ -374,14 +437,21 @@ impl Desk {
         if self.jobs.user.trim().is_empty() {
             return;
         }
-        let enabled = !self.extra.no_local_history;
+        let enabled = !self.extra.no_local_history && !self.extra.private_session;
         let local = self.remote_target().is_none();
+        let on_page = self.route == Route::Listening;
         let log = &mut self.v.listening;
         let was_loading = log.loading;
+        let now = Instant::now();
         if !cfg!(any(test, feature = "lab")) {
             log.poll(&self.jobs.user, &self.player, enabled);
+            if on_page {
+                log.ensure_loaded();
+            } else {
+                log.unload_if_idle(now);
+            }
         }
-        log.observe(&self.local, enabled && local, Instant::now());
+        log.observe(&self.local, enabled && local, now);
         if was_loading && !log.loading {
             self.place_own_sections();
         }
@@ -392,9 +462,10 @@ impl Desk {
             tr("Stored on this device for this account"), |this, ui| {
                 if this.setting_switch(ui, tr("Remember local listening"), !this.extra.no_local_history) {
                     this.extra.no_local_history = !this.extra.no_local_history;
-                    this.player.send(PlayerCommand::SetLocalHistory(!this.extra.no_local_history));
+                    let active = !this.extra.no_local_history && !this.extra.private_session;
+                    this.player.send(PlayerCommand::SetLocalHistory(active));
                     let log = &mut this.v.listening;
-                    let recent = if this.extra.no_local_history { log.checkpoint(); Vec::new() } else { log.recent() };
+                    let recent = if !active { log.checkpoint(); Vec::new() } else { log.recent() };
                     this.player.send(PlayerCommand::SetRecentTracks(recent));
                     this.save();
                 }

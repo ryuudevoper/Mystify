@@ -166,6 +166,7 @@ impl Desk {
             if covers && pane_mode && !mix_editor { side } else { Rect::default() },
             if list_find { list_find_rect } else { Rect::default() },
             if auto_hide && hover_t > 0.05 { shelf } else { Rect::default() },
+            Rect::default(),
         ];
 
         let has_bg = self.has_background();
@@ -260,7 +261,8 @@ impl Desk {
         }
         if expand > 0.001 {
             let color = self.v.dynamic_cover_color.unwrap_or_else(|| self.cover_color(song.as_ref().map(|t| (&t.art, t.color))));
-            ctx.background().gradient(s, 0., color.lerp(css::active().bg_top.unwrap_or(Color::BLACK), 0.35).fade(expand), color.lerp(css::active().bg_top.unwrap_or(Color::BLACK), 0.82).fade(expand), vec2(0., 1.));
+            let base = if css::light() { css::active().bg_top.unwrap_or(Color::WHITE) } else { Color::BLACK };
+            ctx.background().gradient(s, 0., color.lerp(base, 0.35).fade(expand), color.lerp(base, 0.82).fade(expand), vec2(0., 1.));
             let right = if pane_mode { side.left() } else { s.right() };
             self.stage(ctx, Rect { min: vec2(SIDE, strip + 16.), max: vec2(right - SIDE, s.bottom() - 16.) }, expand)
         }
@@ -561,10 +563,6 @@ impl Desk {
     }
     fn spotify_rail(&mut self, ui: &mut Ui) {
         let a = ui.available();
-        let b = sub(a, a.width() * 0.5 - 20., 12., 40., 40.);
-        if icon(ui, "unfold", b, Icon::Library, tr("Open library"), false) {
-            self.fold_library(false)
-        }
         let pin_tip = if self.extra.auto_hide_sidebar {
             tr("Pin sidebar")
         } else {
@@ -573,7 +571,7 @@ impl Desk {
         if icon(
             ui,
             "auto-hide-sidebar",
-            sub(a, a.width() * 0.5 - 17., 56., 34., 34.),
+            sub(a, a.width() * 0.5 - 17., 12., 34., 34.),
             Icon::Pin,
             pin_tip,
             self.extra.auto_hide_sidebar,
@@ -581,8 +579,8 @@ impl Desk {
             self.toggle_auto_hide_sidebar();
         }
         let shift = self.spotify_rail_download(ui, a);
-        let shift = shift + self.offline_rail_badge(ui, a, 94. + shift);
-        self.items(ui, Rect { min: vec2(a.left(), a.top() + 96. + shift), max: a.max }, true)
+        let shift = shift + self.offline_rail_badge(ui, a, 50. + shift);
+        self.items(ui, Rect { min: vec2(a.left(), a.top() + 52. + shift), max: a.max }, true)
     }
     fn lyrics_page(&mut self, ctx: &mut Context, a: Rect, song: &Track, shown: f32) {
         let color = self.v.dynamic_cover_color.unwrap_or_else(|| self.cover_color(Some((&song.art, song.color))));
@@ -593,7 +591,7 @@ impl Desk {
             } else {
                 ui.painter().fill(a, 8., color)
             }
-            let pad = if a.width() < 700. { 24. } else { 64. };
+            let pad = (a.width() * 0.08).clamp(24., 64.);
             self.verse(ui, a.shrink2(vec2(pad, 16.)), song, self.audio.position_ms, true);
             if icon(ui, "close-lyrics", sub(a, a.width() - 48., 12., 36., 36.), Icon::Close, tr("Close panel"), false) {
                 self.close_lyrics()

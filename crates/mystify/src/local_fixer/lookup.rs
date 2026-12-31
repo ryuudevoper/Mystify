@@ -59,8 +59,9 @@ pub(super) fn split_artist_title(s: &str) -> Option<(String, String)> {
     (!a.trim().is_empty() && !b.trim().is_empty()).then(|| (a.trim().to_owned(), b.trim().to_owned()))
 }
 
-fn client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).user_agent("Mystify").build().map_err(|e| e.to_string())
+fn client() -> Result<reqwest::Client, String> {
+    mystify_core::proxy::init_tls();
+    reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("Mystify").build().map_err(|e| e.to_string())
 }
 
 /// What to search for: the artist and the cleaned title, taken from the tags or the file name.
@@ -106,13 +107,17 @@ pub(super) fn song(title: &str, artist: &str) -> Result<Option<Meta>, String> {
 fn itunes_song(title: &str, artist: &str) -> Result<Option<Meta>, String> {
     let (title, artist) = query_of(title, artist);
     let term = format!("{title} {artist}");
-    let v: serde_json::Value = client()?
-        .get("https://itunes.apple.com/search")
-        .query(&[("term", term.trim()), ("media", "music"), ("entity", "song"), ("limit", "10")])
-        .send()
-        .map_err(|e| e.to_string())?
-        .json()
-        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = crate::block_on(async {
+        client()?
+            .get("https://itunes.apple.com/search")
+            .query(&[("term", term.trim()), ("media", "music"), ("entity", "song"), ("limit", "10")])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
+    })?;
     let (want_title, want_artist) = (words(&title), words(&artist));
     let mut best: Option<(f32, Meta)> = None;
     for r in v["results"].as_array().into_iter().flatten() {
@@ -141,7 +146,9 @@ fn itunes_song(title: &str, artist: &str) -> Result<Option<Meta>, String> {
 fn deezer_song(title: &str, artist: &str) -> Option<Meta> {
     let (title, artist) = query_of(title, artist);
     let term = format!("{title} {artist}");
-    let v: serde_json::Value = client().ok()?.get("https://api.deezer.com/search").query(&[("q", term.trim()), ("limit", "8")]).send().ok()?.json().ok()?;
+    let v: serde_json::Value = crate::block_on(async {
+        client().ok()?.get("https://api.deezer.com/search").query(&[("q", term.trim()), ("limit", "8")]).send().await.ok()?.json().await.ok()
+    })?;
     let (want_title, want_artist) = (words(&title), words(&artist));
     let mut best: Option<(f32, Meta)> = None;
     for r in v["data"].as_array()? {
@@ -163,43 +170,58 @@ fn deezer_song(title: &str, artist: &str) -> Option<Meta> {
 
 /// The cover as bytes, when what comes back really is a JPEG or a PNG.
 pub(super) fn cover(url: &str) -> Option<Vec<u8>> {
-    let bytes = client().ok()?.get(url).send().ok()?.bytes().ok()?;
+    let bytes = crate::block_on(async {
+        client().ok()?.get(url).send().await.ok()?.bytes().await.ok()
+    })?;
     let image = bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(&[0x89, b'P', b'N', b'G']);
     (image && bytes.len() > 1_000 && bytes.len() < 8_000_000).then(|| bytes.to_vec())
 }
 
 /// Synced and plain lyrics, in that order of preference: LRCLIB by details, LRCLIB search, lyrics.ovh.
 pub(super) fn lyrics(title: &str, artist: &str, album: &str, seconds: Option<f64>) -> Option<(String, String)> {
-    let c = client().ok()?;
-    let pick = |v: &serde_json::Value| {
-        let synced = v["syncedLyrics"].as_str().unwrap_or("").to_owned();
-        let plain = v["plainLyrics"].as_str().unwrap_or("").to_owned();
-        (!synced.is_empty() || !plain.is_empty()).then_some((synced, plain))
-    };
-    let mut q = vec![("track_name", title.to_owned()), ("artist_name", artist.to_owned())];
-    if !album.is_empty() {
-        q.push(("album_name", album.to_owned()));
-    }
-    if let Some(d) = seconds {
-        q.push(("duration", (d.round() as u64).to_string()));
-    }
-    let exact = c.get("https://lrclib.net/api/get").query(&q).send().ok().and_then(|r| r.error_for_status().ok()).and_then(|r| r.json::<serde_json::Value>().ok());
-    if let Some(found) = exact.as_ref().and_then(pick) {
-        return Some(found);
-    }
-    let term = format!("{title} {artist}");
-    let list = c.get("https://lrclib.net/api/search").query(&[("q", term.as_str())]).send().ok().and_then(|r| r.json::<serde_json::Value>().ok());
-    if let Some(found) = list.as_ref().and_then(|l| l.as_array()).and_then(|l| l.iter().find_map(pick)) {
-        return Some(found);
-    }
-    let ovh: serde_json::Value = c.get(format!("https://api.lyrics.ovh/v1/{}/{}", artist.replace('/', " "), title.replace('/', " "))).send().ok()?.json().ok()?;
-    let plain = ovh["lyrics"].as_str()?.trim().to_owned();
-    (!plain.is_empty()).then_some((String::new(), plain))
+    crate::block_on(async {
+        let c = client().ok()?;
+        let pick = |v: &serde_json::Value| {
+            let synced = v["syncedLyrics"].as_str().unwrap_or("").to_owned();
+            let plain = v["plainLyrics"].as_str().unwrap_or("").to_owned();
+            (!synced.is_empty() || !plain.is_empty()).then_some((synced, plain))
+        };
+        let mut q = vec![("track_name", title.to_owned()), ("artist_name", artist.to_owned())];
+        if !album.is_empty() {
+            q.push(("album_name", album.to_owned()));
+        }
+        if let Some(d) = seconds {
+            q.push(("duration", (d.round() as u64).to_string()));
+        }
+        let exact = match c.get("https://lrclib.net/api/get").query(&q).send().await {
+            Ok(r) => match r.error_for_status() {
+                Ok(r) => r.json::<serde_json::Value>().await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(found) = exact.as_ref().and_then(pick) {
+            return Some(found);
+        }
+        let term = format!("{title} {artist}");
+        let list = match c.get("https://lrclib.net/api/search").query(&[("q", term.as_str())]).send().await {
+            Ok(r) => r.json::<serde_json::Value>().await.ok(),
+            Err(_) => None,
+        };
+        if let Some(found) = list.as_ref().and_then(|l| l.as_array()).and_then(|l| l.iter().find_map(pick)) {
+            return Some(found);
+        }
+        let ovh: serde_json::Value = c.get(format!("https://api.lyrics.ovh/v1/{}/{}", artist.replace('/', " "), title.replace('/', " "))).send().await.ok()?.json().await.ok()?;
+        let plain = ovh["lyrics"].as_str()?.trim().to_owned();
+        (!plain.is_empty()).then_some((String::new(), plain))
+    })
 }
 
 /// The artist as iTunes spells the name, and the genre. Only an exact match by words counts.
 pub(super) fn artist(name: &str) -> Option<(String, String)> {
-    let v: serde_json::Value = client().ok()?.get("https://itunes.apple.com/search").query(&[("term", name), ("media", "music"), ("entity", "musicArtist"), ("limit", "5")]).send().ok()?.json().ok()?;
+    let v: serde_json::Value = crate::block_on(async {
+        client().ok()?.get("https://itunes.apple.com/search").query(&[("term", name), ("media", "music"), ("entity", "musicArtist"), ("limit", "5")]).send().await.ok()?.json().await.ok()
+    })?;
     let want = words(name);
     v["results"].as_array()?.iter().find_map(|r| {
         let got = r["artistName"].as_str()?;
@@ -210,7 +232,9 @@ pub(super) fn artist(name: &str) -> Option<(String, String)> {
 /// A picture of the artist from Wikipedia, when the page is about a musician or a band.
 pub(super) fn artist_photo(name: &str) -> Option<String> {
     let title = name.replace(' ', "_");
-    let v: serde_json::Value = client().ok()?.get(format!("https://en.wikipedia.org/api/rest_v1/page/summary/{title}")).send().ok()?.error_for_status().ok()?.json().ok()?;
+    let v: serde_json::Value = crate::block_on(async {
+        client().ok()?.get(format!("https://en.wikipedia.org/api/rest_v1/page/summary/{title}")).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+    })?;
     let about = v["description"].as_str().unwrap_or("").to_lowercase();
     if !["singer", "rapper", "band", "musician", "producer", "dj", "duo", "composer"].iter().any(|k| about.contains(k)) {
         return None;

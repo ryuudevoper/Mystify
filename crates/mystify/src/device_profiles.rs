@@ -57,6 +57,7 @@ pub struct Monitor {
     probe: Option<Probe>,
     #[cfg(windows)]
     initialized: bool,
+    last_output_lost_serial: u64,
 }
 
 impl Monitor {
@@ -278,6 +279,17 @@ impl Desk {
     }
 
     pub fn tick_output_profile(&mut self) {
+        if self.local.output_lost_serial != self.v.device_profiles.last_output_lost_serial {
+            self.v.device_profiles.last_output_lost_serial = self.local.output_lost_serial;
+            if self.extra.output.is_none() {
+                let default = self.v.device_profiles.default.clone();
+                if self.v.device_profiles.bound != default {
+                    self.v.device_profiles.bound = default.clone();
+                    self.v.device_profiles.sync_pinned_watch(false);
+                    self.player.send(PlayerCommand::SetOutput(default));
+                }
+            }
+        }
         if let Some((level, since)) = self.v.device_profiles.pending {
             if self.v.snapshot_ready && (self.local.volume == level || since.elapsed() > Duration::from_secs(1)) {
                 self.v.device_profiles.pending = None;

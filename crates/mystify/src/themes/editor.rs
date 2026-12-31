@@ -78,11 +78,22 @@ fn about(ui: &mut Ui, a: Rect, theme: &Theme) {
     text(ui, sub(a, 0., 21., a.width(), 20.), &theme.about, 13., Weight::Regular, MUTED);
 }
 
+/// WCAG 2.1 contrast ratio between two colors (`1.0` to `21.0`).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = a.luma();
+    let lb = b.luma();
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 impl Desk {
     /// Makes, adds and changes the listener's own themes. That is for the Mystify layout only.
     pub(super) fn own_themes(&mut self, ui: &mut Ui) {
         ui.space(2.);
         let on = self.effective_theme().to_owned();
+        if let Some(theme) = self.themes.find(&on).cloned() {
+            self.theme_schemes_and_settings(ui, &theme);
+        }
         if !css::spotify() {
             if let Some(theme) = self.themes.find(&on).cloned() {
                 let a = row(ui, 42.);
@@ -90,6 +101,44 @@ impl Desk {
                 self.theme_script(ui);
             }
             return settings::setting_hint(ui, tr("To make a theme of your own, switch to the Mystify layout."));
+        }
+        // Community sharing shortcut + Install theme from URL.
+        let url_row = row(ui, 36.);
+        let comm_w = button_width(ui, tr("Browse community"), 12.5, 42., 148.);
+        let inst_w = button_width(ui, tr("Install"), 12.5, 36., 82.);
+        let input_w = (url_row.width() - comm_w - inst_w - 16.).max(100.);
+        let ur = ui.in_rect("theme-install-url", sub(url_row, 0., 1., input_w, 34.), |ui| {
+            ui.add(
+                TextEdit::new(&mut self.v.theme_install_url)
+                    .hint("https://…/theme.css")
+                    .width(input_w),
+            )
+        });
+        self.v.editing |= ur.focused;
+        let can_install = !self.v.theme_install_url.trim().is_empty();
+        if pill(
+            ui,
+            "theme-install-go",
+            sub(url_row, input_w + 8., 1., inst_w, 34.),
+            tr("Install"),
+            Some(Icon::Download),
+            can_install,
+        ) && can_install
+        {
+            let url = std::mem::take(&mut self.v.theme_install_url);
+            self.jobs.install_from_url(url, true, None);
+        }
+        if pill(
+            ui,
+            "theme-browse-community",
+            sub(url_row, url_row.width() - comm_w, 1., comm_w, 34.),
+            tr("Browse community"),
+            Some(Icon::ArrowsOut),
+            false,
+        ) {
+            ui.ctx
+                .host_commands
+                .push(rust_glass::context::HostCommand::OpenUrl(extensions::DISCUSSIONS_URL.into()));
         }
         let a = row(ui, 38.);
         let w = ((a.width() - 16.) / 3.).min(172.);
@@ -122,6 +171,104 @@ impl Desk {
             self.theme_script(ui);
         }
     }
+    fn theme_schemes_and_settings(&mut self, ui: &mut Ui, theme: &Theme) {
+        if theme.schemes.len() >= 2 {
+            let labels: Vec<&str> = theme.schemes.iter().map(|(n, _)| n.as_str()).collect();
+            let current = self
+                .extra
+                .theme_schemes
+                .get(&theme.id)
+                .map(String::as_str);
+            let mut idx = current
+                .and_then(|c| theme.schemes.iter().position(|(n, _)| n == c))
+                .unwrap_or(0);
+            let b = self.setting(ui, tr("Color scheme"));
+            if ui
+                .in_rect("theme-color-scheme", b, |ui| {
+                    ComboBox::new(&mut idx, &labels).width(b.width()).show(ui)
+                })
+            {
+                if let Some((name, _)) = theme.schemes.get(idx) {
+                    self.extra.theme_schemes.insert(theme.id.clone(), name.clone());
+                    css::set_base(self.theme_base());
+                    self.save();
+                    ui.ctx.request_repaint();
+                }
+            }
+        }
+        if !theme.settings.is_empty() {
+            if self.fold(ui, "theme-declared-settings", tr("Theme settings"), "") {
+                self.fold_body(ui, |this, ui| {
+                    let mut changed = false;
+                    for s in &theme.settings {
+                        let stored = this
+                            .extra
+                            .theme_settings
+                            .get(&theme.id)
+                            .and_then(|m| m.get(&s.key))
+                            .cloned();
+                        match &s.kind {
+                            files::ThemeSettingKind::Slider { min, max, default, unit } => {
+                                let mut val = stored
+                                    .as_deref()
+                                    .and_then(|raw| raw.strip_suffix(unit.as_str()).unwrap_or(raw).trim().parse::<f32>().ok())
+                                    .unwrap_or(*default)
+                                    .clamp(*min, *max);
+                                let b = this.setting_with(ui, &s.label, 230.);
+                                let track = sub(b, 0., 1., (b.width() - 56.).max(40.), 32.);
+                                let r = ui.in_rect(("theme-set", &s.key), track, |ui| {
+                                    ui.add(Slider::new(&mut val, *min..=*max).step(1.).width(track.width()).scale(0.72).tint(accent_color()))
+                                });
+                                right(ui, sub(b, b.width() - 52., 0., 52., 34.), &format!("{val:.0}{unit}"), 13., Weight::Semibold, WHITE);
+                                if r.changed() {
+                                    this.extra
+                                        .theme_settings
+                                        .entry(theme.id.clone())
+                                        .or_default()
+                                        .insert(s.key.clone(), format!("{val:.0}{unit}"));
+                                    changed = true;
+                                }
+                            }
+                            files::ThemeSettingKind::Toggle { default } => {
+                                let cur = stored
+                                    .as_deref()
+                                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                                    .unwrap_or(*default);
+                                if this.keyed_switch(ui, &format!("theme-toggle-{}", s.key), &s.label, cur) {
+                                    this.extra
+                                        .theme_settings
+                                        .entry(theme.id.clone())
+                                        .or_default()
+                                        .insert(s.key.clone(), if cur { "0" } else { "1" }.to_owned());
+                                    changed = true;
+                                }
+                            }
+                            files::ThemeSettingKind::Color { default } => {
+                                let raw = stored.as_deref().unwrap_or(default.as_str());
+                                let mut color = css::parse_color(raw).unwrap_or(accent_color());
+                                let b = this.setting_with(ui, &s.label, 148.);
+                                text(ui, sub(b, 0., 0., 92., 34.), &format!("#{:06X}", color.to_hex()), 13., Weight::Medium, MUTED);
+                                let r = ui.in_rect(("theme-color", &s.key), sub(b, 98., 2., 46., 30.), |ui| ui.color_picker(&mut color));
+                                if r.changed() {
+                                    this.extra
+                                        .theme_settings
+                                        .entry(theme.id.clone())
+                                        .or_default()
+                                        .insert(s.key.clone(), format!("#{:06X}", color.to_hex()));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        css::set_base(this.theme_base());
+                        this.save();
+                        ui.ctx.request_repaint();
+                    }
+                });
+            }
+        }
+    }
     fn edit_theme(&mut self, ui: &mut Ui, theme: Theme) {
         let mut next = theme.clone();
         let a = row(ui, 38.);
@@ -148,6 +295,9 @@ impl Desk {
         if !theme.author.is_empty() {
             settings::setting_hint(ui, &tf("Made by {name}", &[("name", &theme.author)]));
         }
+        if !theme.update_url.is_empty() && action(ui, tr("Check for update"), Icon::Download, false) {
+            self.jobs.install_from_url(theme.update_url.clone(), true, Some(theme.file.clone()));
+        }
         self.theme_script(ui);
         if self.fold(ui, "theme-pickers", tr("Change without code"), "") {
             self.theme_pickers(ui, &theme, &mut next);
@@ -163,6 +313,17 @@ impl Desk {
             settings::setting_hint(ui, tr("The script of this theme can change what you set here."));
         }
         let now = Base::File(theme.colors).colors(Skin::Spotify);
+        let fg = now.text.unwrap_or(WHITE);
+        let bg = now.panel.unwrap_or(Color::hex(0x121212));
+        let ratio = contrast_ratio(fg, bg);
+        let contrast_msg = if ratio >= 4.5 {
+            format!("Contrast {ratio:.1}:1 · {}", tr("Pass"))
+        } else {
+            format!("Contrast {ratio:.1}:1 · {}", tr("Low contrast"))
+        };
+        let contrast_col = if ratio >= 4.5 { Color::hex(0x3ad27a) } else { Color::hex(0xf5b942) };
+        let cr = row(ui, 20.);
+        text(ui, cr, &contrast_msg, 12., Weight::Medium, contrast_col);
         if self.fold(ui, "theme-colors", tr("Colors"), "") {
             self.fold_body(ui, |this, ui| {
                 for (label, variable, field, usual) in HUES.into_iter() {

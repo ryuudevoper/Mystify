@@ -13,6 +13,10 @@ const MINI_MIN_H: f64 = 104.;
 const LYRICS_HEADER_H: f32 = 148.;
 const LYRICS_H: f64 = 388.;
 const LYRICS_MIN_H: f64 = 290.;
+const LYRICS_BAR_W: f64 = 520.;
+const LYRICS_BAR_H: f64 = 84.;
+const LYRICS_BAR_MIN_W: f64 = 320.;
+const LYRICS_BAR_MIN_H: f64 = 60.;
 const NORMAL_MIN_W: f64 = 760.;
 const NORMAL_MIN_H: f64 = 540.;
 const MINI_CORNER: f32 = 20.;
@@ -88,12 +92,25 @@ pub struct MiniWindow {
     last_normal: Option<Placement>,
     last_normal_monitor: Option<Placement>,
     lyrics_compact: Option<PhysicalSize<u32>>,
+    lyrics_bar: bool,
+    lyrics_bar_prev: Option<PhysicalSize<u32>>,
     presented_mini: bool,
     reveal_started: Option<f64>,
 }
 impl MiniWindow {
     pub fn active(&self) -> bool { self.saved.is_some() }
+    pub fn layout_min_size(&self) -> Option<(f32, f32)> {
+        if self.lyrics_bar_open() {
+            Some((LYRICS_BAR_MIN_W as f32, LYRICS_BAR_MIN_H as f32))
+        } else if self.active() {
+            let height = if self.lyrics_open() { LYRICS_MIN_H } else { MINI_MIN_H };
+            Some((MINI_MIN_W as f32, height as f32))
+        } else {
+            None
+        }
+    }
     pub fn lyrics_open(&self)->bool { self.lyrics_compact.is_some() }
+    pub fn lyrics_bar_open(&self) -> bool { self.active() && self.lyrics_bar }
 
     // Start on the first frame drawn in the new mode. Resizing the swapchain
     // once keeps transient window sizes out of the layout and restore state.
@@ -128,6 +145,10 @@ impl MiniWindow {
     /// and always-on-top; no focus request or provider action.
     pub fn toggle_lyrics(&mut self,w:&Window) {
         if !self.active() { return; }
+        if self.lyrics_bar {
+            self.lyrics_bar = false;
+            self.lyrics_bar_prev = None;
+        }
         let scale=w.scale_factor().max(0.25);
         let mut p=capture(w);
         let opening=self.lyrics_compact.is_none();
@@ -144,6 +165,71 @@ impl MiniWindow {
         w.set_min_inner_size(Some(LogicalSize::new(
             MINI_MIN_W.min(p.width as f64/scale),min_h.min(p.height as f64/scale))));
         request(w,p);
+    }
+
+    /// Enter the always-on-top compact 2-line floating lyrics strip.
+    pub fn enter_lyrics_bar(&mut self, w: &Window) -> bool {
+        let was_active = self.active();
+        if !was_active && !self.enter(w) {
+            return false;
+        }
+        if self.lyrics_bar {
+            w.set_visible(true);
+            w.set_minimized(false);
+            return true;
+        }
+        let scale = w.scale_factor().max(0.25);
+        self.lyrics_bar_prev = if was_active {
+            Some(self.lyrics_compact.take().unwrap_or_else(|| w.inner_size()))
+        } else {
+            self.lyrics_compact = None;
+            None
+        };
+        self.lyrics_bar = true;
+        let mut p = capture(w);
+        p.width = (LYRICS_BAR_W * scale).round() as u32;
+        p.height = (LYRICS_BAR_H * scale).round() as u32;
+        if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
+            let mon = monitor_placement(&m);
+            if !was_active {
+                // Position cleanly near the bottom-center of the monitor when opening fresh.
+                p.x = mon.x + ((mon.width.saturating_sub(p.width)) / 2) as i32;
+                p.y = mon.y + mon.height.saturating_sub(p.height + (76. * scale).round() as u32) as i32;
+            }
+            p = fit_window_placement(w, p, mon, (12. * scale).round() as u32);
+        }
+        w.set_min_inner_size(Some(LogicalSize::new(
+            LYRICS_BAR_MIN_W.min(f64::from(p.width) / scale),
+            LYRICS_BAR_MIN_H.min(f64::from(p.height) / scale),
+        )));
+        request(w, p);
+        true
+    }
+
+    /// Toggle between the floating lyrics bar and the regular mini player.
+    pub fn toggle_lyrics_bar(&mut self, w: &Window) {
+        if !self.active() || !self.lyrics_bar {
+            let _ = self.enter_lyrics_bar(w);
+            return;
+        }
+        self.lyrics_bar = false;
+        let scale = w.scale_factor().max(0.25);
+        let mut p = capture(w);
+        if let Some(old) = self.lyrics_bar_prev.take() {
+            p.width = old.width;
+            p.height = old.height;
+        } else {
+            p.width = (MINI_W * scale).round() as u32;
+            p.height = (MINI_H * scale).round() as u32;
+        }
+        if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
+            p = fit_window_placement(w, p, monitor_placement(&m), (12. * scale).round() as u32);
+        }
+        w.set_min_inner_size(Some(LogicalSize::new(
+            MINI_MIN_W.min(f64::from(p.width) / scale),
+            MINI_MIN_H.min(f64::from(p.height) / scale),
+        )));
+        request(w, p);
     }
 
     pub fn observe(&mut self, w: &Window) {
@@ -222,6 +308,8 @@ impl MiniWindow {
     pub fn exit(&mut self, w: &Window) {
         let Some(saved) = self.saved.take() else { return; };
         self.lyrics_compact=None;
+        self.lyrics_bar=false;
+        self.lyrics_bar_prev=None;
         w.set_window_level(WindowLevel::Normal);
         chrome::compact(w, false);
         let old_monitor = saved.monitor.and_then(|old| w.available_monitors()
@@ -267,10 +355,11 @@ pub struct Snapshot {
     pub lyrics: LyricsPanel,
     /// The colors of the cover move behind the lyrics.
     pub live: Option<living::Wash>,
+    pub lyrics_bar: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MiniAction {
-    Restore, Lyrics, LoadLyrics, Toggle, Previous, Next, Mute, Volume(f32), Seek(u64),
+    Restore, Lyrics, LyricsBar, LoadLyrics, Toggle, Previous, Next, Mute, Volume(f32), Seek(u64),
     Ab(mystify_player::AbRepeatAction),
 }
 
@@ -570,16 +659,26 @@ fn marker_start(ab:mystify_player::AbRepeat)->Option<u64> {
     match ab { Off=>None,Start(a)|Active{start_ms:a,..}=>Some(a) }
 }
 
-fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
+fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->Option<MiniAction>{
     use rust_glass::{accessibility::Role,widgets::scroll::{scroll_to,set_scroll_offset}};
     use std::rc::Rc;
     let live=snapshot.live;
     if live.is_none(){surface(ui,a,16.,0.22);}
-    text(ui,sub(a,10.,3.,a.width()-20.,25.),tr("Lyrics"),13.,Weight::Bold,WHITE);
+    text(ui,sub(a,10.,3.,(a.width()-52.).max(40.),25.),tr("Lyrics"),13.,Weight::Bold,WHITE);
+    if icon(
+        ui,
+        "mini-lyrics-bar-btn",
+        sub(a, a.width() - 34., 2., 24., 24.),
+        Icon::Window,
+        tr("Floating lyrics bar  ·  Ctrl+Shift+L"),
+        false,
+    ) {
+        return Some(MiniAction::LyricsBar);
+    }
     let b=sub(a,10.,33.,a.width()-20.,(a.height()-42.).max(1.));
     let page=snapshot.lyrics.page.as_ref();
     let Some(Page::Lyrics(l))=page.map(Arc::as_ref).filter(|p|matches!(p,Page::Lyrics(x)if !x.lines.is_empty())) else{
-        return ui.in_rect("mini-lyrics-empty",b,|ui|{
+        let retry = ui.in_rect("mini-lyrics-empty",b,|ui|{
             let title=if snapshot.lyrics.offline{
                 tr("Offline")
             }else if snapshot.lyrics.loading{
@@ -605,6 +704,7 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
             }
             false
         });
+        return retry.then_some(MiniAction::LoadLyrics);
     };
     let active=snapshot.lyrics.line(l,snapshot.position_ms);
     let now_ms=snapshot.position_ms.saturating_add_signed(snapshot.lyrics.offset);
@@ -686,7 +786,209 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
             ui.ctx.set(id.with("last"),n);ui.ctx.set(manual,0f64);
         }
     });
-    false
+    None
+}
+
+fn lyrics_bar_lines(snapshot: &Snapshot) -> (String, String, Option<u64>) {
+    let fallback_sub = if snapshot.lyrics.offline {
+        tr("Offline").to_owned()
+    } else if snapshot.lyrics.loading {
+        tr("Loading lyrics…").to_owned()
+    } else if !snapshot.artist.is_empty() {
+        snapshot.artist.clone()
+    } else {
+        tr("No lyrics found for this track.").to_owned()
+    };
+    let Some(Page::Lyrics(l)) = snapshot
+        .lyrics
+        .page
+        .as_deref()
+        .filter(|p| matches!(p, Page::Lyrics(x) if !x.lines.is_empty()))
+    else {
+        return (snapshot.title.clone(), fallback_sub, None);
+    };
+    let synced = l.sync_type != "UNSYNCED";
+    let now_ms = snapshot.position_ms.saturating_add_signed(snapshot.lyrics.offset);
+    if !synced {
+        let first = l
+            .lines
+            .first()
+            .map(|line| line.words.trim())
+            .filter(|w| !w.is_empty())
+            .unwrap_or(&snapshot.title);
+        let second = l
+            .lines
+            .get(1)
+            .map(|line| line.words.trim())
+            .filter(|w| !w.is_empty())
+            .unwrap_or(&snapshot.artist);
+        return (first.to_owned(), second.to_owned(), None);
+    }
+    let active = snapshot.lyrics.line(l, snapshot.position_ms);
+    let next_wait = if snapshot.playing {
+        l.lines
+            .get(l.lines.partition_point(|line| line.start_ms <= now_ms))
+            .map(|line| line.start_ms.saturating_sub(now_ms).max(1))
+    } else {
+        None
+    };
+    let (primary, secondary) = match active {
+        Some(idx) => {
+            let cur = l
+                .lines
+                .get(idx)
+                .map(|line| line.words.trim())
+                .filter(|w| !w.is_empty())
+                .unwrap_or("· · ·");
+            let next = l
+                .lines
+                .get(idx + 1)
+                .map(|line| line.words.trim())
+                .filter(|w| !w.is_empty())
+                .unwrap_or("");
+            (cur.to_owned(), next.to_owned())
+        }
+        None => {
+            let upcoming = l
+                .lines
+                .first()
+                .map(|line| line.words.trim())
+                .filter(|w| !w.is_empty())
+                .unwrap_or("");
+            (snapshot.title.clone(), upcoming.to_owned())
+        }
+    };
+    (primary, secondary, next_wait)
+}
+
+fn draw_lyrics_bar(ctx: &mut Context, glow: ImageId, snapshot: &Snapshot) -> Option<MiniAction> {
+    let escape = ctx.input.take_key(Key::Escape);
+    let before_keys = ctx.input.keys.len();
+    ctx.input
+        .keys
+        .retain(|(key, m)| !(*key == Key::Char('l') && m.command && m.shift));
+    let toggle_bar_key = ctx.input.keys.len() != before_keys;
+    let a = ctx.screen;
+    if !snapshot.desktop {
+        background_bleed(ctx, glow, 0x8056fa, 64.);
+    }
+    let (primary, secondary, next_wait) = lyrics_bar_lines(snapshot);
+    if let Some(ms) = next_wait {
+        ctx.request_repaint_after(Duration::from_millis(ms.max(33)));
+    }
+    let hovered = ctx.input.pointer.is_some_and(|p| a.contains(p));
+    let hover = ctx.animate(Id::new("lyrics-bar-hover"), if hovered { 1. } else { 0. }, Tuning::new(0.14, 1.));
+    let mut action = None;
+    Panel::new("mini-lyrics-bar", a.expand(32.))
+        .padding(32.)
+        .corner(0.)
+        .show(ctx, |ui| {
+            let pad_x = 18. + (88. - 18.) * hover;
+            let text_w = (a.width() - pad_x * 2.).max(80.);
+            let has_second = !secondary.is_empty() && a.height() >= 68.;
+            let scale = if snapshot.lyrics.scale > 0. {
+                snapshot.lyrics.scale.clamp(0.85, 1.25)
+            } else {
+                1.0
+            };
+            let main_size = (17.5 * scale).min(a.height() * 0.34).max(13.);
+            let sub_size = (12.5 * scale).min(a.height() * 0.24).max(10.5);
+            let main_h = main_size + 7.;
+            let sub_h = if has_second { sub_size + 5. } else { 0. };
+            let total_h = main_h + sub_h;
+            let top = a.top() + ((a.height() - 4. - total_h) * 0.5).max(4.);
+            let main_r = rect(a.left() + pad_x, top, text_w, main_h);
+            let primary_layout = clamp(ui, &primary, main_size, Weight::Bold, text_w, 1);
+            ui.painter().text(
+                vec2(
+                    main_r.center().x - primary_layout.size.x * 0.5,
+                    main_r.center().y - primary_layout.size.y * 0.5,
+                ),
+                &primary_layout,
+                WHITE,
+            );
+            label_node(ui, "floating-lyric-current", main_r, &primary);
+            if has_second {
+                let sub_r = rect(a.left() + pad_x, top + main_h, text_w, sub_h);
+                let secondary_layout = clamp(ui, &secondary, sub_size, Weight::Medium, text_w, 1);
+                ui.painter().text(
+                    vec2(
+                        sub_r.center().x - secondary_layout.size.x * 0.5,
+                        sub_r.center().y - secondary_layout.size.y * 0.5,
+                    ),
+                    &secondary_layout,
+                    MUTED.fade(0.76),
+                );
+            }
+            // Subtle bottom playback progress hairline
+            if snapshot.duration_ms > 0 {
+                let frac = (snapshot.position_ms.min(snapshot.duration_ms) as f64
+                    / snapshot.duration_ms as f64) as f32;
+                let bar = rect(a.left(), a.bottom() - 2.5, a.width(), 2.5);
+                let mut p = ui.painter();
+                p.fill(bar, 0., tone(0.12));
+                p.fill(rect(bar.left(), bar.top(), bar.width() * frac, 2.5), 0., mini_accent().fade(0.85));
+            }
+            if hover > 0.04 {
+                let old_op = ui.opacity;
+                ui.opacity *= hover;
+                let cy = a.center().y - 13.;
+                let prev_r = rect(a.left() + 8., cy, 24., 26.);
+                let play_r = rect(a.left() + 33., cy, 26., 26.);
+                let next_r = rect(a.left() + 60., cy, 24., 26.);
+                let mini_r = rect(a.right() - 62., cy, 26., 26.);
+                let rest_r = rect(a.right() - 34., cy, 26., 26.);
+                if ui.add_enabled(snapshot.can_previous, |ui| {
+                    icon(ui, "bar-prev", prev_r, Icon::Backward, tr("Previous"), false)
+                }) {
+                    action = Some(MiniAction::Previous);
+                }
+                if ui.add_enabled(snapshot.can_toggle, |ui| {
+                    icon(
+                        ui,
+                        "bar-play",
+                        play_r,
+                        if snapshot.playing { Icon::Pause } else { Icon::Play },
+                        if snapshot.playing { tr("Pause") } else { tr("Play") },
+                        false,
+                    )
+                }) {
+                    action = Some(MiniAction::Toggle);
+                }
+                if ui.add_enabled(snapshot.can_next, |ui| {
+                    icon(ui, "bar-next", next_r, Icon::Forward, tr("Next"), false)
+                }) {
+                    action = Some(MiniAction::Next);
+                }
+                if icon(ui, "bar-to-mini", mini_r, Icon::Window, tr("Mini player"), false) {
+                    action = Some(MiniAction::LyricsBar);
+                }
+                if icon(ui, "bar-restore", rest_r, Icon::ArrowsOut, tr("Restore window"), false) {
+                    action = Some(MiniAction::Restore);
+                }
+                ui.opacity = old_op;
+            }
+        });
+    if escape {
+        return Some(MiniAction::Restore);
+    }
+    if toggle_bar_key {
+        return Some(MiniAction::LyricsBar);
+    }
+    if action.is_none() {
+        if ctx.input.take_key(Key::Space) && snapshot.can_toggle {
+            action = Some(MiniAction::Toggle);
+        } else if snapshot.can_volume {
+            let count = ctx.input.keys.len();
+            ctx.input
+                .keys
+                .retain(|(key, m)| !(*key == Key::Char('m') && !m.command && !m.ctrl && !m.alt && !m.shift));
+            if ctx.input.keys.len() != count {
+                action = Some(MiniAction::Mute);
+            }
+        }
+    }
+    action
 }
 
 fn remote_lyrics_route(uri: &str) -> Option<Route> {
@@ -699,8 +1001,16 @@ pub fn draw(
     ctx: &mut Context, glow: ImageId, snapshot: &Snapshot,
     artwork: impl FnOnce(&mut Ui, Rect),
 ) -> Option<MiniAction> {
+    if snapshot.lyrics_bar {
+        return draw_lyrics_bar(ctx, glow, snapshot);
+    }
     use mystify_player::{AbRepeatAction,MIN_AB_GAP_MS};
     let escape=ctx.input.take_key(Key::Escape);
+    let before_keys = ctx.input.keys.len();
+    ctx.input
+        .keys
+        .retain(|(key, m)| !(*key == Key::Char('l') && m.command && m.shift));
+    let toggle_bar_key = ctx.input.keys.len() != before_keys;
     let a=ctx.screen;
     let compact=if snapshot.lyrics.open {rect(a.left(),a.top(),a.width(),LYRICS_HEADER_H.min(a.height()))} else {a};
     let l=layout(compact);
@@ -843,11 +1153,14 @@ pub fn draw(
         center(ui,l.duration,&format_ms(duration),10.,Weight::Medium,time);
         if snapshot.lyrics.open && a.bottom()>compact.bottom()+44. {
             let panel=rect(a.left()+12.,compact.bottom()+3.,a.width()-24.,a.bottom()-compact.bottom()-13.);
-            if mini_lyrics_panel(ui,panel,snapshot){action=Some(MiniAction::LoadLyrics);}
+            if let Some(a_lyrics) = mini_lyrics_panel(ui,panel,snapshot) { action = Some(a_lyrics); }
         }
     });
     if escape {
         return Some(if snapshot.lyrics.open {MiniAction::Lyrics}else{MiniAction::Restore});
+    }
+    if toggle_bar_key {
+        return Some(MiniAction::LyricsBar);
     }
     if action.is_none() {
         if ctx.input.take_key(Key::Space) && snapshot.can_toggle { action=Some(MiniAction::Toggle); }
@@ -878,13 +1191,14 @@ impl Desk {
         }
     }
 
-    pub fn mini_ui(&mut self,ctx:&mut Context,glow:ImageId,lyrics_open:bool)->Option<MiniAction>{
+    pub fn mini_ui(&mut self,ctx:&mut Context,glow:ImageId,lyrics_open:bool,lyrics_bar:bool)->Option<MiniAction>{
         let song=self.audio.now_playing.clone();
         let has_track=song.is_some();
         let caps=self.mini_caps();
         let volume=self.remote_target().and_then(|id|self.v.connect_volume.as_ref()
             .filter(|v|v.target==id).map(|v|v.value)).unwrap_or(self.audio.volume);
-        let lyric_panel=if !lyrics_open { LyricsPanel::default() }
+        let need_lyrics = lyrics_open || lyrics_bar;
+        let lyric_panel=if !need_lyrics { LyricsPanel::default() }
             else {
                 let scale=verse::lyric_scale(self.extra.lyric_size);
                 let mut panel=if let Some(t)=song.as_ref() {
@@ -924,6 +1238,7 @@ impl Desk {
             duration_ms:self.audio.duration_ms,volume,ab_available:self.ab_available(),ab:self.audio.ab_repeat,
             lyrics:lyric_panel,
             live:(lyrics_open&&self.living()&&!self.extra.no_lyric_mini).then(||self.wash(ctx.time,ctx.theme.reduce_motion)),
+            lyrics_bar,
         };
         draw(ctx,glow,&snap,|ui,a| {
             if let Some(t)=&song {
@@ -931,7 +1246,7 @@ impl Desk {
                     self.v.mini_artwork.draw_uri(ui,a,Some(&t.uri));
                 } else {
                     self.v.mini_artwork.clear(ui.ctx);
-                    if !self.art.cached_mini_cover(ui,a,&t.art) { default_art(ui,a); }
+                    if !self.art.mini_cover(ui, a, &self.jobs, &t.art, self.extra.artwork) { default_art(ui,a); }
                 }
             } else { self.v.mini_artwork.clear(ui.ctx);default_art(ui,a); }
         })
@@ -948,7 +1263,7 @@ impl Desk {
         if !self.can_mini_player(){return;}
         let caps=self.mini_caps();
         match action {
-            MiniAction::Restore|MiniAction::Lyrics=>{},
+            MiniAction::Restore|MiniAction::Lyrics|MiniAction::LyricsBar=>{},
             MiniAction::LoadLyrics=>self.request_mini_lyrics(),
             MiniAction::Toggle if caps.toggle=>self.toggle(),
             MiniAction::Previous if caps.previous=>self.skip(-1),
@@ -966,6 +1281,49 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lyrics_bar_tracks_active_and_next_line() {
+        let lyrics = lyrics::Lyrics {
+            sync_type: "LINE_SYNCED".into(),
+            lines: vec![
+                lyrics::LyricLine { start_ms: 1000, words: "First line".into(), ..Default::default() },
+                lyrics::LyricLine { start_ms: 4000, words: "Second line".into(), ..Default::default() },
+                lyrics::LyricLine { start_ms: 8000, words: "Third line".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            desktop: false,
+            track_key: "t".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            playing: true,
+            loading: false,
+            has_track: true,
+            can_toggle: true,
+            can_previous: true,
+            can_next: true,
+            can_seek: true,
+            can_volume: true,
+            position_ms: 4500,
+            duration_ms: 12000,
+            volume: 0.8,
+            ab_available: false,
+            ab: mystify_player::AbRepeat::Off,
+            lyrics: LyricsPanel {
+                open: true,
+                page: Some(Arc::new(Page::Lyrics(lyrics))),
+                ..Default::default()
+            },
+            lyrics_bar: true,
+            live: None,
+        };
+        let (cur, next, wait) = lyrics_bar_lines(&snap);
+        assert_eq!(cur, "Second line");
+        assert_eq!(next, "Third line");
+        assert_eq!(wait, Some(3500));
+    }
+
     #[test]
     fn mini_layout_keeps_transport_volume_and_restore_in_bounds() {
         for (w,h) in [(320.,104.),(320.,140.),(320.,320.),(472.,148.),(510.,240.),(760.,540.)] {
@@ -1185,6 +1543,7 @@ mod tests {
                 playing:true,loading:false,has_track:true,can_toggle:true,can_previous:true,can_next:true,
                 can_seek:true,can_volume:true,position_ms:42000,duration_ms:225000,volume:0.65,
                 ab_available:true,ab:AbRepeat::Off,lyrics:LyricsPanel::default(),live:None,
+                lyrics_bar:false,
             }};
             host.step(&mut app,0.05,&[E::Focus(true)]);
             for _ in 0..8 {host.step(&mut app,0.05,&[])}
@@ -1351,6 +1710,7 @@ mod tests {
                 can_seek:true,can_volume:true,position_ms:1000,duration_ms:24000,volume:0.68,
                 ab_available:false,ab:mystify_player::AbRepeat::Off,
                 lyrics:LyricsPanel{page:Some(page),local:true,translated:true,..Default::default()},live,
+                lyrics_bar:false,
             }};
             host.step(&mut app,0.05,&[E::Focus(true)]);
             for _ in 0..5{host.step(&mut app,0.05,&[]);}
@@ -1397,12 +1757,16 @@ mod tests {
         chrome::native_frame(&w, true);
         let mut mini = MiniWindow::default();
         let original = capture(&w);
+        assert_eq!(mini.layout_min_size(), None);
         assert!(mini.enter(&w));
+        assert_eq!(mini.layout_min_size(), Some((320., 104.)));
         let size = w.inner_size().to_logical::<f64>(w.scale_factor());
         assert!((size.width - MINI_W).abs() < 1. && (size.height - MINI_H).abs() < 1.);
         mini.toggle_lyrics(&w);
         mini.observe(&w);
+        assert_eq!(mini.layout_min_size(), Some((320., 290.)));
         mini.exit(&w);
+        assert_eq!(mini.layout_min_size(), None);
         assert_eq!(capture(&w), original);
     }
 

@@ -18,7 +18,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.9.10"
+version = "0.10.3"
 edition = "2021"
 license = "MIT"
 
@@ -30,8 +30,7 @@ symphonia-codec-vorbis = { path = "vendor/symphonia-codec-vorbis" }
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# How it speaks TLS is chosen by `mystify-core`: the system does it, but for Android.
-reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "socks", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "socks", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "http2", "charset", "system-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 
 [profile.release]

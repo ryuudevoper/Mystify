@@ -438,7 +438,7 @@ impl SpClient {
         &self.api
     }
 
-    fn license_cooldown_remaining(&self) -> Option<Duration> {
+    pub fn license_cooldown_remaining(&self) -> Option<Duration> {
         let guard = shared_license_cooldown().lock().ok()?;
         let until = (*guard)?;
         let now = Instant::now();
@@ -447,7 +447,7 @@ impl SpClient {
 
     fn license_rate_limited(&self) -> SpotifyError {
         if let Ok(mut guard) = shared_license_cooldown().lock() {
-            *guard = Some(Instant::now() + Duration::from_secs(30));
+            *guard = Some(Instant::now() + Duration::from_secs(45));
         }
         let body = if account_free() {
             "PlayPlay license endpoint rate-limited this free-account session (HTTP 429); try High/Normal quality or wait a minute"

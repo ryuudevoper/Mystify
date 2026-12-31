@@ -373,11 +373,20 @@ impl Desk {
                             ))
                         }
                     }
-                    add(Entry::new(
-                        Icon::Trash,
-                        tr("Remove from playlist"),
-                        Do::Change(Change::Remove(u.clone(), id.clone())),
-                    )
+                    let picked = self.selected_rows(p);
+                    add(if picked.len() > 1 && picked.contains(id) {
+                        Entry::new(
+                            Icon::Trash,
+                            &format!("{} ({})", tr("Remove from playlist"), picked.len()),
+                            Do::Change(Change::RemoveMany(u.clone(), picked)),
+                        )
+                    } else {
+                        Entry::new(
+                            Icon::Trash,
+                            tr("Remove from playlist"),
+                            Do::Change(Change::Remove(u.clone(), id.clone())),
+                        )
+                    }
                     .danger())
                 }
             }

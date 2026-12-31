@@ -612,6 +612,28 @@ impl Desk {
                                 }
                             }
                         }
+                    } else if connected {
+                        ui.space(6.);
+                        let h = row(ui, 24.);
+                        center(
+                            ui,
+                            h,
+                            tr("No other devices found"),
+                            12.5,
+                            Weight::Medium,
+                            FAINT,
+                        );
+                        let b = row(ui, 38.);
+                        if pill(
+                            ui,
+                            "connect-refresh",
+                            Rect::from_center_size(b.center(), vec2(126., 34.)),
+                            tr("Refresh"),
+                            Some(Icon::Repeat),
+                            false,
+                        ) {
+                            self.connect.refresh();
+                        }
                     }
                 });
         });
@@ -673,9 +695,7 @@ impl Desk {
             let a = ui.available();
             self.stage_visualizer(ui, a, vis_tint);
             if icon(ui, "down", sub(a, 0., 0., 40., 40.), Icon::ChevronDown, tr("Close player"), false) {
-                self.v.expanded = false;
-                self.v.fullscreen = false;
-                self.v.stage.eq_open = false;
+                self.close_stage();
             }
             let (label, uri) = (self.audio.context_label.clone(), self.audio.context_uri.clone());
             if !label.is_empty() && link_text_ex(ui, "from", sub(a, 48., 0., a.width() - 96., 40.), &self.source_line(), 14., Weight::Medium, MUTED).0 && !uri.is_empty() {
@@ -782,6 +802,12 @@ impl Desk {
         }
     }
 
+    pub fn close_stage(&mut self) {
+        self.v.expanded = false;
+        self.v.fullscreen = false;
+        self.v.stage.eq_open = false;
+    }
+
     /// Compact Equalizer + live spectrum popover anchored above the stage EQ button.
     pub fn stage_eq_popup(&mut self, ctx: &mut Context) {
         let anchor = self.v.stage.eq_btn;
@@ -807,23 +833,28 @@ impl Desk {
     }
     /// Whether the Canvas of the current track is wanted and here.
     pub fn has_video(&self) -> bool {
-        self.extra.canvas && !self.movie.frames.is_empty() && self.audio.now_playing.as_ref().is_some_and(|t| t.uri == self.movie.uri)
+        (self.movie.external || self.extra.canvas) && !self.movie.frames.is_empty() && self.audio.now_playing.as_ref().is_some_and(|t| t.uri == self.movie.uri)
     }
     /// Whether it fills the side panel.
     pub fn video_behind(&self) -> bool {
-        self.extra.lively(self.extra.no_side_video) && self.has_video()
+        self.extra.lively(self.extra.no_side_video) && self.has_video() && self.movie.frame_w != self.movie.frame_h
     }
     /// The Canvas of the current track when it has one and it is wanted, otherwise its cover.
     pub fn now_art(&mut self, ui: &mut Ui, a: Rect) {
         if self.has_video() {
-            let clip = Rect::from_center_size(a.center(), vec2(a.height() * worker::VW as f32 / worker::VH as f32, a.height()));
+            let clip = if self.movie.frame_w == self.movie.frame_h {
+                let side = a.width().min(a.height());
+                Rect::from_center_size(a.center(), vec2(side, side))
+            } else {
+                Rect::from_center_size(a.center(), vec2(a.height() * worker::VW as f32 / worker::VH as f32, a.height()))
+            };
             ui.painter().shadow(clip, 30., 25., Color::black(0.48));
             self.movie.draw(ui, clip, self.audio.is_playing(), (clip, 30., Default::default()))
         } else {
             self.now_cover(ui, a)
         }
     }
-    /// The artwork of the big player: a press plays or pauses, and a hover corner button opens the zoomable cover preview.
+    /// A press plays or pauses, except on the download and enlarge buttons.
     fn stage_art(&mut self, ui: &mut Ui, a: Rect) {
         self.now_art(ui, a);
         let song_art = self
@@ -831,30 +862,34 @@ impl Desk {
             .now_playing
             .as_ref()
             .filter(|t| t.narration.is_none() && !t.art.sources.is_empty())
-            .filter(|t| !(self.extra.canvas && !self.movie.frames.is_empty() && t.uri == self.movie.uri))
+            .filter(|t| !((self.movie.external || self.extra.canvas) && !self.movie.frames.is_empty() && t.uri == self.movie.uri))
             .map(|t| t.art.clone());
-        let zoom_rect = sub(a, (a.width() - 46.).max(4.), 10., 36., 36.);
-        let over_zoom = song_art.is_some() && ui.ctx.input.pointer.is_some_and(|p| zoom_rect.contains(p));
+        let side = ((a.width() - 26.) * 0.5).min(36.);
+        let zoom_rect = sub(a, a.width() - side - 10., 10., side, side);
+        let download_rect = zoom_rect.translate(vec2(-side - 6., 0.));
+        let over_button = song_art.is_some() && ui.ctx.input.pointer.is_some_and(|p| zoom_rect.contains(p) || download_rect.contains(p));
         let r = hit(ui, "art", a, if self.audio.is_playing() { tr("Pause") } else { tr("Play") }).0;
-        let mut opened = false;
         if let Some(art) = song_art {
-            let show = ui
-                .ctx
-                .animate_bool(ui.make_id("stage-art-zoom-vis"), r.hovered || over_zoom, Tuning::SNAP)
-                .clamp(0., 1.);
+            let focused = [r.id, ui.make_id("download-artwork"), ui.make_id("stage-enlarge-artwork")]
+                .into_iter().any(|id| ui.ctx.shows_focus(id));
+            let show = if focused { 1. } else {
+                ui.ctx.animate_bool(ui.make_id("stage-art-zoom-vis"), r.hovered || over_button, Tuning::SNAP).clamp(0., 1.)
+            };
             if show > 0.01 {
                 let prev = ui.opacity;
                 ui.opacity = prev * show;
-                ui.painter().fill(zoom_rect, Corner::Capsule, Color::black(0.64));
-                ui.painter().stroke(zoom_rect, Corner::Capsule, 1., Color::white(0.18));
+                for button in [download_rect, zoom_rect] {
+                    ui.painter().fill(button, Corner::Capsule, Color::black(0.64));
+                    ui.painter().stroke(button, Corner::Capsule, 1., Color::white(0.18));
+                }
+                self.download_artwork_button(ui, download_rect, &art);
                 if icon(ui, "stage-enlarge-artwork", zoom_rect, Icon::ArrowsOut, tr("Enlarge artwork"), false) {
                     self.open_artwork_preview(ui.ctx, a, &art, false, false);
-                    opened = true;
                 }
                 ui.opacity = prev;
             }
         }
-        if !opened && !over_zoom && r.clicked() {
+        if r.clicked() && (!over_button || ui.ctx.shows_focus(r.id)) {
             self.toggle()
         } else if r.secondary_clicked {
             self.song_menu(ui.ctx)
@@ -959,7 +994,7 @@ impl Desk {
             self.now_art(ui, a);
             let can_zoom = song.narration.is_none()
                 && !song.art.sources.is_empty()
-                && !(self.extra.canvas && !self.movie.frames.is_empty() && song.uri == self.movie.uri);
+                && !((self.movie.external || self.extra.canvas) && !self.movie.frames.is_empty() && song.uri == self.movie.uri);
             let zoom_rect = sub(a, (a.width() - 42.).max(4.), 8., 34., 34.);
             let over_zoom = can_zoom && ui.ctx.input.pointer.is_some_and(|p| zoom_rect.contains(p));
             let cover_tip = song

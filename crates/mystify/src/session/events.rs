@@ -46,8 +46,10 @@ impl Desk {
             }
             Event::Tags(tags, last) => self.v.moods.loaded(tags, last),
             Event::Art(u, img, cached) => self.art.insert_with(ctx, u, img, cached),
+            Event::ArtworkDownloaded(Ok(name)) => ctx.toast(Some(Icon::Check), tf("Downloaded {name}", &[("name", &name)])),
+            Event::ArtworkDownloaded(Err(message)) => ctx.toast(Some(Icon::Warning), message),
             Event::Canvas(u, token, result) => self.canvas_found(ctx, &u, token, result),
-            Event::Movie(u, token, frames) => self.canvas_decoded(ctx, &u, token, frames),
+            Event::Movie(u, token, size, frames) => self.canvas_decoded(ctx, &u, token, size, frames),
             Event::History(searches) => {
                 if let Some(s) = searches {
                     self.v.history_searches = s;
@@ -79,14 +81,24 @@ impl Desk {
             Event::Picked(Some(path)) => self.add_folder(path),
             Event::Picked(None) => (),
             Event::Scanned(ok) => self.scanned(ctx, ok),
-            Event::Cache(b) => {
-                self.v.cache_bytes = b;
-                if b.is_none() {
-                    ctx.toast(Some(Icon::Warning), tr("Couldn’t access the audio cache"))
-                }
+            Event::CacheBreakdown(bd) => {
+                self.v.cache_breakdown = Some(bd);
+                self.v.cache_bytes = Some(bd.total());
             }
             Event::ArtistYear(uri, year) => {
                 self.v.artist_years.insert(uri, year);
+            }
+            Event::ArtistDiscography(uri, tracks) => {
+                let eligible: Vec<Track> = tracks
+                    .into_iter()
+                    .filter(|t| !self.track_blocked(t) && !self.hidden_track(&uri, &t.uri))
+                    .collect();
+                if !eligible.is_empty() {
+                    self.player.send(PlayerCommand::ExtendContext {
+                        context_uri: uri,
+                        tracks: eligible,
+                    });
+                }
             }
             Event::Radio(label, context, request, result) => self.radio_loaded(ctx, &label, &context, request, result),
             Event::PlaylistRecommendations(uri, seq, result) => {
@@ -172,6 +184,29 @@ impl Desk {
             Event::PickedBackground(None) => (),
             Event::PickedTheme(Some(path)) => self.install_theme(ctx, std::path::Path::new(&path)),
             Event::PickedTheme(None) => (),
+            Event::UrlInstalled { is_theme, update_file, result } => {
+                match result {
+                    Ok((name, changed)) => {
+                        if is_theme {
+                            self.themes.scan(&themes::files::folder());
+                        } else {
+                            self.extensions.scanned = None;
+                        }
+                        let msg = if update_file.is_some() && !changed {
+                            tf("{name} is already up to date", &[("name", &name)])
+                        } else if update_file.is_some() {
+                            tf("Updated {name}", &[("name", &name)])
+                        } else {
+                            tf("Installed {name}", &[("name", &name)])
+                        };
+                        ctx.toast(Some(Icon::Check), msg);
+                    }
+                    Err(err) => {
+                        ctx.toast(Some(Icon::Warning), err);
+                    }
+                }
+                ctx.request_repaint();
+            }
             Event::ImportTooManyFiles => {
                 ctx.toast(
                     Some(Icon::Warning),
@@ -490,7 +525,12 @@ impl Desk {
     fn page_ready(&mut self, ctx: &mut Context, r: Route, page: Arc<Page>) {
         match page.as_ref() {
             Page::Artist(_) | Page::Album(_) | Page::Show(..) | Page::Episode(_) => self.check_saved(r.uri()),
-            Page::Library(_) => {
+            Page::Library(l) => {
+                // Whose playlists they are is known only with the user.
+                if r == Route::library() && !self.v.offline && !self.jobs.user.is_empty() && !self.v.lists_asked {
+                    self.v.lists_asked = true;
+                    self.jobs.saved_in(0, l.items.clone());
+                }
                 if r == Route::library()
                     && !self.v.offline
                     && self.extra.cloud_local_playlist.is_none()
@@ -526,6 +566,8 @@ impl Desk {
                 self.art.preload_avatar(ctx, &self.jobs, &user.avatar, self.extra.artwork);
                 if self.jobs.user != user.username && !user.username.is_empty() {
                     self.jobs.user = user.username.clone();
+                    self.v.list_contents.clear();
+                    self.v.lists_asked = false;
                     self.v.list_order = None;
                     self.extra.hidden_tracks.configure_player(&self.player, &self.jobs.user);
                     self.reload(Route::library())
@@ -579,6 +621,15 @@ impl Desk {
         if !unasked {
             crate::crash::record_error("page", format!("{}: {error}", r.kind_label()));
         }
+        if let Route::Lyrics(ref uri) = r {
+            if self.extensions.has_lyrics_provider() {
+                if let Some(track) = self.audio.now_playing.as_ref().filter(|t| &t.uri == uri).cloned() {
+                    if self.extensions.request_lyrics(uri, &track) {
+                        return;
+                    }
+                }
+            }
+        }
         if !shown && !unasked {
             self.errors.insert(r, error);
         }
@@ -592,6 +643,8 @@ impl Desk {
         let library = matches!(r, Route::Library(_));
         let redirect = self.check_song_release_redirect(&r, &page);
         self.pages.insert(r.clone(), page);
+        self.touch_page(&r);
+        self.evict_pages();
         self.own_sections(&r);
         if library {
             // A search shows folders too, so any of them can change it.
@@ -751,14 +804,14 @@ impl Desk {
         }
     }
 
-    fn canvas_decoded(&mut self, ctx: &Context, uri: &str, token: u64, frames: Vec<Arc<Vec<u8>>>) {
+    fn canvas_decoded(&mut self, ctx: &Context, uri: &str, token: u64, size: (u32, u32), frames: Vec<Arc<Vec<u8>>>) {
         if self.movie.uri != uri || self.movie.token != token || self.movie.task.take().is_none() {
             return;
         }
         if frames.is_empty() {
             self.movie.video_failed(ctx.time);
         } else {
-            self.movie.video_loaded(ctx.time, frames);
+            self.movie.video_loaded(ctx.time, frames, size.0, size.1);
         }
     }
 

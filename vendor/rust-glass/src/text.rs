@@ -311,7 +311,23 @@ pub struct TextEngine {
     pub(crate) atlas_reset: bool,
     grown: bool,
     pending_system: Option<std::sync::mpsc::Receiver<(fontdb::Database, String, String)>>,
-    added_fonts: Vec<Vec<u8>>,
+    system_ready: Option<Box<dyn FnOnce() + Send>>,
+    system_requested: bool,
+    added_fonts: Vec<PendingFont>,
+}
+
+enum PendingFont {
+    Raw(Vec<u8>),
+    Lazy(Box<dyn FnOnce() -> Vec<u8> + Send>),
+}
+
+impl PendingFont {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Lazy(load) => load(),
+        }
+    }
 }
 
 impl Default for TextEngine {
@@ -385,12 +401,14 @@ impl TextEngine {
             frame: 0,
             full: false,
             ppp: 1.0,
-            retention: 30.0,
+            retention: 15.0,
             time: 0.0,
             atlas_size: ATLAS_SIZE,
             atlas_reset: false,
             grown: false,
             pending_system,
+            system_ready: None,
+            system_requested: false,
             added_fonts: Vec::new(),
         }
     }
@@ -398,29 +416,45 @@ impl TextEngine {
     /// Loads the system fonts and picks the interface font of the platform.
     pub fn new() -> Self {
         let (db, sans, mono) = Self::load_system_db();
-        Self::from_parts(db, sans, mono, None)
+        let mut engine = Self::from_parts(db, sans, mono, None);
+        engine.system_requested = true;
+        engine
     }
 
-    /// Starts immediately without blocking on scanning system fonts; loads them
-    /// on a background thread after the first frame settles and calls `on_ready`
-    /// when fallback fonts arrive.
+    /// Starts immediately without scanning system fonts. The background scan only
+    /// starts once [`Self::request_system_fonts`] is triggered (missing glyph fallback,
+    /// CJK/Indic locale, or missing requested family), saving tens of megabytes of RAM.
     pub(crate) fn new_deferred(on_ready: impl FnOnce() + Send + 'static) -> Self {
+        let mut engine = Self::from_parts(fontdb::Database::new(), "sans-serif".into(), "monospace".into(), None);
+        engine.system_ready = Some(Box::new(on_ready));
+        engine
+    }
+
+    /// Triggers background loading of the system font database once, if deferred.
+    pub fn request_system_fonts(&mut self) {
+        if self.system_requested || self.pending_system.is_some() {
+            return;
+        }
+        let Some(on_ready) = self.system_ready.take() else {
+            return;
+        };
+        self.system_requested = true;
         let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_system = Some(rx);
         std::thread::spawn(move || {
-            // Let frame 1 and initial page caches win disk/CPU I/O before scanning system fonts.
-            std::thread::sleep(std::time::Duration::from_millis(250));
             let loaded = Self::load_system_db();
             if tx.send(loaded).is_ok() {
                 on_ready();
             }
         });
-        Self::from_parts(fontdb::Database::new(), "sans-serif".into(), "monospace".into(), Some(rx))
     }
 
     fn apply_system_fonts(&mut self, mut db: fontdb::Database, sans: String, mono: String) {
         self.pending_system = None;
-        for bytes in std::mem::take(&mut self.added_fonts) {
-            db.load_font_data(bytes);
+        self.system_ready = None;
+        self.system_requested = true;
+        for font in std::mem::take(&mut self.added_fonts) {
+            db.load_font_data(font.into_bytes());
         }
         if self.sans == "sans-serif" {
             self.sans = sans.clone();
@@ -452,6 +486,9 @@ impl TextEngine {
     /// Sets the language of the text, like `ja` or `zh-CN`. Chinese and Japanese share characters
     /// that are drawn differently, so it decides which font of the system they come from.
     pub fn set_locale(&mut self, locale: &str) {
+        if matches!(locale.split(['-', '_']).next(), Some("hi" | "zh" | "ja" | "ko")) {
+            self.request_system_fonts();
+        }
         if self.fonts.locale() != locale {
             let empty = FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new());
             let (_, db) = std::mem::replace(&mut self.fonts, empty).into_locale_and_db();
@@ -462,8 +499,8 @@ impl TextEngine {
 
     /// Adds a font file. Its family becomes available by name.
     pub fn add_font(&mut self, bytes: Vec<u8>) {
-        if self.pending_system.is_some() {
-            self.added_fonts.push(bytes.clone());
+        if !self.system_requested {
+            self.added_fonts.push(PendingFont::Raw(bytes.clone()));
         }
         self.fonts.db_mut().load_font_data(bytes);
         self.layouts.clear();
@@ -472,10 +509,20 @@ impl TextEngine {
     /// Queues a companion font to be loaded alongside the deferred system font database
     /// instead of parsing it synchronously before frame 1.
     pub fn add_font_deferred(&mut self, bytes: Vec<u8>) {
-        if self.pending_system.is_some() {
-            self.added_fonts.push(bytes);
+        if !self.system_requested {
+            self.added_fonts.push(PendingFont::Raw(bytes));
         } else {
             self.add_font(bytes);
+        }
+    }
+
+    /// Queues a lazily-produced (e.g. compressed) companion font to be loaded only when
+    /// system fallback fonts are actually requested.
+    pub fn add_font_deferred_fn(&mut self, loader: impl FnOnce() -> Vec<u8> + Send + 'static) {
+        if !self.system_requested {
+            self.added_fonts.push(PendingFont::Lazy(Box::new(loader)));
+        } else {
+            self.add_font(loader());
         }
     }
 
@@ -530,6 +577,7 @@ impl TextEngine {
     /// Lays out `text` in `style`. Results are cached.
     pub fn layout(&mut self, text: &str, style: &TextStyle) -> Rc<TextLayout> {
         if self.fonts.db().is_empty() {
+            self.request_system_fonts();
             if let Some(rx) = self.pending_system.take() {
                 if let Ok((db, sans, mono)) = rx.recv() {
                     self.apply_system_fonts(db, sans, mono);
@@ -580,13 +628,25 @@ impl TextEngine {
             TextAlign::Center => Some(CtAlign::Center),
             TextAlign::Right => Some(CtAlign::Right),
         };
+        let mut need_system = false;
+        if st.mono && !self.system_requested {
+            let has_mono = self.fonts.db().faces().any(|f| f.families.iter().any(|x| x.0 == family));
+            if !has_mono {
+                need_system = true;
+            }
+        }
         let b = &mut self.buffer;
         b.set_metrics(Metrics::new(px, line_h));
-        b.set_wrap(if st.wrap.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+        // cosmic-text 0.19 drops the first LTR run of an RTL paragraph in its
+        // Wrap::None path (e.g. "160 كيلوبت/ث"). Its wrapping path lays out the
+        // same runs correctly, and with no width it never wraps.
+        b.set_wrap(Wrap::WordOrGlyph);
         b.set_size(st.wrap.map(|w| w * ppp), None);
         b.set_text(text, &attrs, Shaping::Advanced, align);
         if !text.is_ascii() {
-            place_missing(b, &mut self.fonts, &attrs, &family, &companion);
+            if place_missing(b, &mut self.fonts, &attrs, &family, &companion) {
+                need_system = true;
+            }
         }
         b.shape_until_scroll(&mut self.fonts, false);
 
@@ -628,7 +688,10 @@ impl TextEngine {
                 end = base;
             }
             stops.push((end, last_x));
-            width = width.max(last_x - run.glyphs.first().map_or(0.0, |g| g.x / ppp).min(0.0));
+            // Glyphs of right-to-left text are not ordered left to right, so measure them all.
+            let right = run.glyphs.iter().fold(0f32, |m, g| m.max(g.x + g.w)) / ppp;
+            let left = run.glyphs.iter().fold(0f32, |m, g| m.min(g.x)) / ppp;
+            width = width.max(right - left);
             lines.push(Line { top: run.line_top / ppp, height: run.line_height / ppp, start, end, stops });
         }
         // cosmic-text lays out the empty line after a final newline itself;
@@ -650,6 +713,9 @@ impl TextEngine {
             width = w;
         }
         let height = lines.last().map_or(line_h / ppp, |l| l.top + l.height);
+        if need_system {
+            self.request_system_fonts();
+        }
         TextLayout { size: vec2(width, height), font_size: st.size, glyphs, lines }
     }
 
@@ -770,37 +836,44 @@ impl TextEngine {
 /// Chooses the font of the characters that `family` lacks, before cosmic-text does. It only takes
 /// a font of exactly the weight asked for. Few have a medium one, so on Windows medium Cyrillic
 /// came from Yu Gothic, where each letter is as wide as a Japanese character.
-fn place_missing(b: &mut Buffer, fonts: &mut FontSystem, attrs: &Attrs, family: &str, companion: &str) {
+fn place_missing(b: &mut Buffer, fonts: &mut FontSystem, attrs: &Attrs, family: &str, companion: &str) -> bool {
     let face = |fonts: &FontSystem, family: &str, weight: CtWeight| {
         let families = &[Family::Name(family)];
         let id = fonts.db().query(&fontdb::Query { families, weight, ..Default::default() })?;
         Some((id, fonts.db().face(id)?.weight))
     };
-    let Some((id, has)) = face(fonts, family, attrs.weight) else { return };
+    let Some((id, has)) = face(fonts, family, attrs.weight) else { return true };
     let weight = match attrs.weight {
         w if w == has => w,
         // A font without a medium weight draws it as regular.
         CtWeight::MEDIUM => CtWeight::NORMAL,
+        // A font without a semibold weight draws it as bold.
+        CtWeight::SEMIBOLD => has,
         // The system has fonts of the other weights that suit.
-        _ => return,
+        _ => return true,
     };
-    let Some(own) = fonts.get_font(id, weight) else { return };
+    let Some(own) = fonts.get_font(id, weight) else { return true };
     let companion_font = face(fonts, companion, weight)
         .filter(|(_, has)| *has == weight)
         .and_then(|(id, _)| fonts.get_font(id, weight));
     let system = attrs.clone().weight(weight);
     let beside = system.clone().family(Family::Name(companion));
     let has = |font: &cosmic_text::Font, c: char| font.as_swash().charmap().map(c) != 0;
+    let mut needs_system = false;
     for line in &mut b.lines {
         let mut list = AttrsList::new(attrs);
         // By grapheme, so that marks stay in the font of their letter.
         for (at, g) in line.text().grapheme_indices(true) {
             let Some(c) = g.chars().next().filter(|c| !c.is_ascii() && !has(&own, *c)) else { continue };
             let by_companion = companion_font.as_ref().is_some_and(|f| has(f, c));
+            if !by_companion {
+                needs_system = true;
+            }
             list.add_span(at..at + g.len(), if by_companion { &beside } else { &system });
         }
         line.set_attrs_list(list);
     }
+    needs_system
 }
 
 #[cfg(test)]
@@ -845,6 +918,44 @@ mod tests {
         host.step(&mut Buttons(false), 0.016, &[]);
         let changed = host.pixels().iter().zip(&clean).filter(|(a, b)| a != b).count();
         assert_eq!(changed, 0, "neighbor pixels leaked into the filtered icon");
+    }
+
+    #[test]
+    fn right_to_left_text_has_its_full_width() {
+        let mut t = TextEngine::new();
+        let one = t.layout("ق", &TextStyle::new(16.0)).size.x;
+        let all = t.layout("قوائم التشغيل", &TextStyle::new(16.0)).size.x;
+        assert!(all > one * 4.0, "{one} {all}");
+    }
+
+    #[test]
+    fn right_to_left_text_keeps_its_leading_number() {
+        let mut t = TextEngine::new();
+        for text in [
+            "1,234 متابعون",
+            "160 كيلوبت/ث • 0.07 غيغابايت/ساعة",
+            "12 نطاقاً",
+            "3 ساعات و 12 دقيقة",
+            "24 بت/44.1 كيلوهرتز • FLAC",
+            "50%–300% · Ctrl + زائد أو ناقص",
+            "{count} مستمع شهرياً",
+        ] {
+            for wrap in [None, Some(120.0)] {
+                let mut st = TextStyle::new(16.0);
+                st.wrap = wrap;
+                let l = t.layout(text, &st);
+                let mut drawn: Vec<char> = l
+                    .glyphs
+                    .iter()
+                    .filter_map(|g| text[g.start..].chars().next())
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                let mut expected: Vec<char> = text.chars().filter(|c| c.is_ascii_digit()).collect();
+                drawn.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(drawn, expected, "{text} (wrap {wrap:?})");
+            }
+        }
     }
 
     #[test]

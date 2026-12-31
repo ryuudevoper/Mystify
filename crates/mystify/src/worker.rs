@@ -42,16 +42,18 @@ pub enum Event {
     /// `Err(true)` if the server does not have the picture. The bool is true
     /// when the bytes came from a local/disk cache and should show without a fade.
     Art(String, Result<(u32, u32, Vec<u8>, u32, Vec<u8>), bool>, bool),
+    ArtworkDownloaded(Result<String, &'static str>),
     SearchMore(Route, SearchGroup, u64, Result<SearchData, &'static str>),
     Canvas(String, u64, Result<Option<canvas::CanvasInfo>, ()>),
-    Movie(String, u64, Vec<Arc<Vec<u8>>>),
+    Movie(String, u64, (u32, u32), Vec<Arc<Vec<u8>>>),
     History(Option<Vec<RecentItem>>),
     HistoryArt(Vec<String>, Vec<(String, ImageSet)>),
     Changed(Result<Option<String>, &'static str>),
     Picked(Option<String>),
     Scanned(bool),
-    Cache(Option<u64>),
+    CacheBreakdown(CacheBreakdown),
     ArtistYear(String, Option<u32>),
+    ArtistDiscography(String, Vec<Track>),
     DjAccess(Option<bool>),
     /// Genres and moods of songs, and whether these are the last. `None` when it failed.
     Tags(Option<HashMap<String, Vec<String>>>, bool),
@@ -76,6 +78,11 @@ pub enum Event {
     PickedExtension(Option<String>),
     PickedBackground(Option<String>),
     PickedTheme(Option<String>),
+    UrlInstalled {
+        is_theme: bool,
+        update_file: Option<String>,
+        result: Result<(String, bool), String>,
+    },
     PickedImportAudio(Vec<menus::ImportDraft>),
     ImportTooManyFiles,
     PickedImportCover(usize, Option<(Arc<Vec<u8>>, ImageSet)>),
@@ -406,11 +413,7 @@ impl Jobs {
             if !tracks.is_empty() {
                 let loaded = mystify_core::catalog::load_tracks(&j.api, &tracks).await;
                 if let Ok(mut cache) = j.tracks.lock() {
-                    for t in &loaded {
-                        if !t.uri.is_empty() {
-                            cache.entry(t.uri.clone()).or_insert_with(|| t.clone());
-                        }
-                    }
+                    remember_tracks(&mut cache, loaded.iter().cloned(), false);
                 }
                 for t in loaded {
                     if !t.art.sources.is_empty() {
@@ -674,7 +677,7 @@ impl Jobs {
                 let hint = self.tracks.lock().ok().and_then(|m| m.get(u).cloned());
                 Page::Lyrics(lyrics::load_lyrics_with_track(api, u, hint.as_ref()).await?)
             }
-            Route::Cards(_) | Route::Listening | Route::Discover | Route::Extensions(_) | Route::LikedBy(_) => {
+            Route::Cards(_) | Route::Listening | Route::Discover | Route::Extensions(_) | Route::CustomPage(_) | Route::LikedBy(_) => {
                 return Err(SpotifyError::Status {
                     status: 200,
                     body: "local page".into(),
@@ -682,9 +685,17 @@ impl Jobs {
             }
         })
     }
-    /// `full` keeps up to 1280 pixels instead of [`COVER_PX`].
-    pub fn image(&self, url: String, avatar: bool, full: bool) {
-        fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
+
+    fn is_local_art(url: &str) -> bool {
+        url.starts_with(local_files::LOCAL_ART_PREFIX)
+            || url.starts_with("mystify-import-art:")
+            || url.starts_with("mystify-cover:")
+            || url.starts_with("mystify-ext-asset:")
+            || url.starts_with(themes::PICTURE)
+    }
+
+    fn disk_art(url: &str) -> Option<Vec<u8>> {
+        if Self::is_local_art(url) {
             use std::path::Component;
             if let Some(uri) = url.strip_prefix(local_files::LOCAL_ART_PREFIX) {
                 let path = local_files::path_for_uri(uri)?;
@@ -718,7 +729,64 @@ impl Jobs {
                 return None;
             }
             std::fs::read(&path).ok()
+        } else {
+            cover_cache::load(url)
         }
+    }
+
+    /// Validate the source but keep its original bytes, independent of display quality and zoom.
+    async fn original_artwork(api: &ApiClient, art: &ImageSet, offline: bool) -> Option<(Vec<u8>, &'static str)> {
+        fn checked(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str)> {
+            let format = image::guess_format(&bytes).ok()?;
+            let ext = match format {
+                image::ImageFormat::Jpeg => "jpg",
+                image::ImageFormat::Png => "png",
+                image::ImageFormat::WebP => "webp",
+                _ => return None,
+            };
+            image::load_from_memory_with_format(&bytes, format).ok()?;
+            Some((bytes, ext))
+        }
+
+        let listed = art.pick(u32::MAX);
+        let best = art.best_url().filter(|u| Some(u) != listed.as_ref());
+        for url in best.into_iter().chain(listed) {
+            let key = url.clone();
+            let cached = tokio::task::spawn_blocking(move || checked(Self::disk_art(&key)?)).await;
+            if let Ok(Some(image)) = cached {
+                return Some(image);
+            }
+            if offline || !(url.starts_with("https://") || url.starts_with("http://")) {
+                continue;
+            }
+            let request = api.get_public_bytes_limited(&url, &[], 16 * 1024 * 1024);
+            let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(14), request).await else { continue };
+            if let Ok(Some(image)) = tokio::task::spawn_blocking(move || checked(bytes)).await {
+                return Some(image);
+            }
+        }
+        None
+    }
+
+    pub fn download_artwork(&self, art: &ImageSet, folder: PathBuf, name: String, offline: bool) {
+        let art = art.clone();
+        let j = self.clone();
+        tokio::spawn(async move {
+            let Some((bytes, ext)) = Self::original_artwork(&j.api, &art, offline).await else {
+                j.send(Event::ArtworkDownloaded(Err(tr("Couldn't save the download."))));
+                return;
+            };
+            let saved = tokio::task::spawn_blocking(move || save_artwork(&folder, &name, ext, &bytes)).await;
+            let result = match saved {
+                Ok(Ok(file)) => Ok(file),
+                _ => Err(tr("Couldn’t save the picture. Check disk space and permissions.")),
+            };
+            j.send(Event::ArtworkDownloaded(result));
+        });
+    }
+
+    /// `full` keeps up to 1920 pixels instead of [`COVER_PX`].
+    pub fn image(&self, url: String, avatar: bool, full: bool) {
         let j = self.clone();
         let flat = css::spotify() && !css::backdrop();
         tokio::spawn(async move {
@@ -766,12 +834,7 @@ impl Jobs {
                     backdrop,
                 ))
             };
-            let is_local_art = url.starts_with(local_files::LOCAL_ART_PREFIX)
-                || url.starts_with("mystify-import-art:")
-                || url.starts_with("mystify-cover:")
-                || url.starts_with("mystify-ext-asset:")
-                || url.starts_with(themes::PICTURE);
-            if is_local_art {
+            if Self::is_local_art(&url) {
                 static LOCAL_ART_LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> =
                     std::sync::OnceLock::new();
                 let limit = LOCAL_ART_LIMIT.get_or_init(|| tokio::sync::Semaphore::new(4));
@@ -780,7 +843,7 @@ impl Jobs {
                 };
                 let disk_url = url.clone();
                 let local_result = tokio::task::spawn_blocking(move || {
-                    let bytes = local_cover_bytes(&disk_url)?;
+                    let bytes = Self::disk_art(&disk_url)?;
                     decode(bytes, None)
                 })
                 .await
@@ -1114,8 +1177,7 @@ impl Jobs {
             j.send(Event::ExportDone(id, result));
         });
     }
-    pub fn apply_cache_limit(&self, limit_bytes: u64) {
-        let cover_budget = (limit_bytes / 8).min(cover_cache::DEFAULT_DISK_BUDGET);
+    pub fn apply_cache_limits(&self, limit_bytes: u64, cover_budget: u64) {
         let page_budget = (limit_bytes / 32).min(page_cache::DEFAULT_BUDGET);
         cover_cache::set_budget(cover_budget);
         page_cache::set_budget(page_budget);
@@ -1125,28 +1187,41 @@ impl Jobs {
             cover_cache::prune_now();
             page_cache::prune_now();
             j.cache.prune();
-            let bytes = measure_cache_bytes(&j.cache);
-            j.send(Event::Cache(Some(bytes)));
+            let bd = measure_cache_breakdown(&j.cache, &j.user);
+            j.send(Event::CacheBreakdown(bd));
         });
     }
     pub fn cache(&self, clear: bool) {
         let j = self.clone();
         tokio::task::spawn_blocking(move || {
             if clear {
-                if let Ok(read) = std::fs::read_dir(j.cache.dir()) {
-                    for entry in read.flatten() {
-                        let p = entry.path();
-                        let ext = p.extension().and_then(|x| x.to_str());
-                        if matches!(ext, Some("ogg" | "fmt" | "tmp")) {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
+                clear_audio_cache_dir(&j.cache);
                 let _ = cover_cache::clear();
                 page_cache::clear();
             }
-            let bytes = measure_cache_bytes(&j.cache);
-            j.send(Event::Cache(Some(bytes)));
+            let bd = measure_cache_breakdown(&j.cache, &j.user);
+            j.send(Event::CacheBreakdown(bd));
+        });
+    }
+    pub fn clear_audio_cache(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            clear_audio_cache_dir(&j.cache);
+            j.send(Event::CacheBreakdown(measure_cache_breakdown(&j.cache, &j.user)));
+        });
+    }
+    pub fn clear_cover_cache(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = cover_cache::clear();
+            j.send(Event::CacheBreakdown(measure_cache_breakdown(&j.cache, &j.user)));
+        });
+    }
+    pub fn clear_page_cache(&self) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            page_cache::clear();
+            j.send(Event::CacheBreakdown(measure_cache_breakdown(&j.cache, &j.user)));
         });
     }
     pub fn history(&self) {
@@ -1328,8 +1403,10 @@ impl Jobs {
         });
     }
     /// Finds out what is in the listener's playlists in `library`, also in those of its folders.
+    /// No menu waits for `request` 0; background scans run gently and back off on HTTP 429.
     pub fn saved_in(&self, request: u64, library: Vec<LibraryItem>) {
-        const AT_ONCE: usize = 8;
+        let background = request == 0;
+        let at_once = if background { 2 } else { 6 };
         let j = self.clone();
         tokio::spawn(async move {
             let pf = Pathfinder::new(j.api.clone());
@@ -1351,15 +1428,30 @@ impl Jobs {
             }
             let uris: Vec<String> = lists.iter().map(|l| l.uri.clone()).collect();
             j.send(Event::SaveLists(request, lists));
+            let rate_limited = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut running = tokio::task::JoinSet::new();
             for uri in uris {
-                if running.len() >= AT_ONCE {
+                if background && rate_limited.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if running.len() >= at_once {
                     running.join_next().await;
                 }
+                if background {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
                 let j = j.clone();
+                let limited = rate_limited.clone();
                 running.spawn(async move {
-                    if let Ok(Some(contents)) = tokio::time::timeout(Duration::from_secs(10), j.contents(&uri)).await {
-                        j.send(Event::SaveContents(uri, contents));
+                    if background && limited.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(10), j.contents(&uri)).await {
+                        Ok(Ok(Some(contents))) => j.send(Event::SaveContents(uri, contents)),
+                        Ok(Err(SpotifyError::Status { status: 429, .. })) => {
+                            limited.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -1368,14 +1460,14 @@ impl Jobs {
         });
     }
     /// The addresses in a playlist, which is one small request however long it is.
-    async fn contents(&self, uri: &str) -> Option<save_menu::Contents> {
+    async fn contents(&self, uri: &str) -> Result<Option<save_menu::Contents>, SpotifyError> {
         #[cfg(feature = "lab")]
         if lab::fixture::active() {
-            let Ok(Page::List(l)) = self.fetch(&Route::item(uri)).await else { return None };
-            return Some(save_menu::Contents { uris: l.tracks.iter().map(|t| t.uri.clone()).collect(), total: l.total_tracks, complete: true, updated: 0 });
+            let Ok(Page::List(l)) = self.fetch(&Route::item(uri)).await else { return Ok(None) };
+            return Ok(Some(save_menu::Contents { uris: l.tracks.iter().map(|t| t.uri.clone()).collect(), total: l.total_tracks, complete: true, updated: 0 }));
         }
-        let v = SpClient::new(self.api.clone()).playlist_v2_json(uri).await.ok()?;
-        playlist_contents(&v)
+        let v = SpClient::new(self.api.clone()).playlist_v2_json(uri).await?;
+        Ok(playlist_contents(&v))
     }
     pub fn connect_tracks(&self, uris: Vec<String>) {
         let j = self.clone();
@@ -1419,11 +1511,48 @@ impl Jobs {
             }
         }
         if let Ok(mut cache) = self.tracks.lock() {
-            for track in &out {
-                cache.insert(track.uri.clone(), track.clone());
-            }
+            remember_tracks(&mut cache, out.iter().cloned(), true);
         }
         out
+    }
+    pub fn load_artist_discography(&self, artist_uri: String, release_uris: Vec<String>) {
+        if artist_uri.is_empty() || release_uris.is_empty() {
+            return;
+        }
+        let j = self.clone();
+        tokio::spawn(async move {
+            let pf = Pathfinder::new(j.api.clone());
+            let mut set = tokio::task::JoinSet::new();
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            for (ord, uri) in release_uris.into_iter().take(12).enumerate() {
+                let pf = pf.clone();
+                let sem = sem.clone();
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    let album = load_album(&pf, &uri).await.ok()?;
+                    Some((ord, album.tracks))
+                });
+            }
+            let mut batches = Vec::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(pair)) = res {
+                    batches.push(pair);
+                }
+            }
+            batches.sort_by_key(|(ord, _)| *ord);
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for (_, tracks) in batches {
+                for t in tracks {
+                    if !t.uri.is_empty() && t.is_playable() && seen.insert(t.uri.clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                j.send(Event::ArtistDiscography(artist_uri, out));
+            }
+        });
     }
     pub fn canvas_meta(&self, u: String, token: u64) -> tokio::task::JoinHandle<()> {
         let j = self.clone();
@@ -1452,8 +1581,65 @@ impl Jobs {
             }
             .await
             .unwrap_or_default();
-            j.send(Event::Movie(u, token, frames));
+            j.send(Event::Movie(u, token, (VW, VH), frames));
         })
+    }
+    pub fn ext_cover_video(
+        &self,
+        uri: String,
+        url: String,
+        token: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let j = self.clone();
+        tokio::spawn(async move {
+            let frames = tokio::task::spawn_blocking(move || {
+                let bytes = extensions::fetch_remote_bytes(&url, 16 * 1024 * 1024).ok()?;
+                native::decode_canvas_sized(bytes, 384, 384)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            j.send(Event::Movie(uri, token, (384, 384), frames));
+        })
+    }
+    pub fn install_from_url(&self, url: String, is_theme: bool, update_file: Option<String>) {
+        let j = self.clone();
+        let update_for_task = update_file.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let text = extensions::fetch_remote_text(&url, 256 * 1024)?;
+                if is_theme {
+                    let parsed = themes::files::Theme::parse("", text.clone());
+                    if parsed.colors == css::CustomTheme::default()
+                        && parsed.script.is_none()
+                        && parsed.font.is_none()
+                        && parsed.wallpaper.is_none()
+                        && parsed.schemes.is_empty()
+                    {
+                        return Err("That file does not look like a Mystify theme.".into());
+                    }
+                    extensions::write_downloaded_file(
+                        &url,
+                        ".css",
+                        &text,
+                        &themes::files::folder(),
+                        update_for_task.as_deref(),
+                    )
+                } else {
+                    extensions::write_downloaded_file(
+                        &url,
+                        ".js",
+                        &text,
+                        &extensions::folder(),
+                        update_for_task.as_deref(),
+                    )
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err("Install task failed.".into()));
+            j.send(Event::UrlInstalled { is_theme, update_file, result });
+        });
     }
     pub fn download_playlist(
         &self,
@@ -1641,6 +1827,51 @@ async fn export_tracks_job(
     }
 }
 
+fn save_artwork(folder: &std::path::Path, name: &str, ext: &str, bytes: &[u8]) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Write};
+    std::fs::create_dir_all(folder)?;
+    let mut number = 1;
+    loop {
+        let filename = if number == 1 { format!("{name}.{ext}") } else { format!("{name} ({number}).{ext}") };
+        let path = folder.join(&filename);
+        match std::fs::File::create_new(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(e),
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(e);
+                }
+                return Ok(filename);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn artwork_download_preserves_the_largest_local_file_and_existing_downloads() {
+    let dir = std::env::temp_dir().join(format!("mystify-art-{}", uuid::Uuid::new_v4()));
+    let data = include_bytes!("../../../assets/icon-64.png");
+    let source = |name: &str, width| ImageSource {
+        url: format!("mystify-import-art:{}", dir.join(name).display()), width: Some(width), height: None,
+    };
+    let art = ImageSet { sources: vec![source("source.jpg", 64), source("thumb.jpg", 16)] };
+    let api = ApiClient::new("");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("source.jpg"), data).unwrap();
+    std::fs::write(dir.join("cover.png"), b"existing").unwrap();
+    let (bytes, ext) = Jobs::original_artwork(&api, &art, true).await.unwrap();
+    assert!(save_artwork(&dir.join("cover.png"), "cover", ext, &bytes).is_err());
+    let name = save_artwork(&dir, "cover", ext, &bytes).unwrap();
+    assert_eq!(name, "cover (2).png");
+    assert_eq!(std::fs::read(dir.join(name)).unwrap(), data);
+    assert_eq!(std::fs::read(dir.join("cover.png")).unwrap(), b"existing");
+    std::fs::write(dir.join("source.jpg"), &data[..16]).unwrap();
+    assert!(Jobs::original_artwork(&api, &art, true).await.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn export_track(
     sp: &SpClient,
     cache: &AudioCache,
@@ -1724,21 +1955,86 @@ fn download_error(e: &SpotifyError) -> String {
     }
 }
 
-fn measure_cache_bytes(cache: &AudioCache) -> u64 {
-    let mut bytes = 0u64;
+const MAX_TRACK_CACHE: usize = 4_000;
+const TRACK_CACHE_KEEP: usize = 3_000;
+
+fn remember_tracks(
+    cache: &mut HashMap<String, Track>,
+    tracks: impl IntoIterator<Item = Track>,
+    overwrite: bool,
+) {
+    for t in tracks {
+        if t.uri.is_empty() {
+            continue;
+        }
+        if overwrite {
+            cache.insert(t.uri.clone(), t);
+        } else {
+            cache.entry(t.uri.clone()).or_insert(t);
+        }
+    }
+    if cache.len() > MAX_TRACK_CACHE {
+        let drop_n = cache.len().saturating_sub(TRACK_CACHE_KEEP);
+        let keys: Vec<String> = cache.keys().take(drop_n).cloned().collect();
+        for key in keys {
+            cache.remove(&key);
+        }
+        cache.shrink_to_fit();
+    }
+}
+
+fn clear_audio_cache_dir(cache: &AudioCache) {
+    if let Ok(read) = std::fs::read_dir(cache.dir()) {
+        for entry in read.flatten() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|x| x.to_str());
+            if matches!(ext, Some("ogg" | "fmt" | "tmp")) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(read) = std::fs::read_dir(path) else { return 0 };
+    for entry in read.flatten() {
+        let p = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            } else if ft.is_dir() {
+                total = total.saturating_add(dir_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+fn measure_cache_breakdown(cache: &AudioCache, user: &str) -> CacheBreakdown {
+    let mut audio = 0u64;
     if let Ok(read) = std::fs::read_dir(cache.dir()) {
         for entry in read.flatten() {
             let p = entry.path();
             if entry.file_type().is_ok_and(|t| t.is_file())
                 && p.extension().and_then(|x| x.to_str()) == Some("ogg")
             {
-                bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                audio = audio.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
             }
         }
     }
-    bytes
-        .saturating_add(cover_cache::bytes().unwrap_or(0))
-        .saturating_add(page_cache::bytes())
+    let covers = cover_cache::bytes().unwrap_or(0);
+    let pages = page_cache::bytes();
+    let downloads = dir_bytes(&cache.pinned_dir());
+    let history = if user.trim().is_empty() {
+        0
+    } else {
+        let path = mystify_core::user_data::data_dir()
+            .join("listening")
+            .join(format!("{}.jsonl", listening::account_key(user)));
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    };
+    CacheBreakdown { audio, downloads, covers, pages, history }
 }
 
 // Only short public Canvas clips. No audio, network protocols or persistent files.
@@ -1871,5 +2167,24 @@ mod radio_tests {
             Some(track("seed"))
         ));
         assert_eq!(titles(&tracks), ["seed"]);
+    }
+
+    #[test]
+    fn webp_cover_images_decode_cleanly() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([220, 40, 90, 255]),
+        ))
+        .write_to(&mut buf, image::ImageFormat::WebP)
+        .unwrap();
+        let bytes = buf.into_inner();
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::WebP
+        );
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
     }
 }

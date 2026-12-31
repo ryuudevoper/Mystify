@@ -93,7 +93,7 @@ async fn an_update_is_told_and_explained() {
         i18n::set(i18n::Language::Portuguese);
         w.desk().extra.compact = true;
         w.desk().extra.dismissed_update.clear();
-        w.desk().updater.simulated_update = Some(true);
+        w.desk().updater.simulate_update(Some("99.0.0"));
         w.desk().updater.check_now();
         w.wait().await;
         w.save(&format!("update-{tag}-1-sheet"));

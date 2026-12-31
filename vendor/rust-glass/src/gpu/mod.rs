@@ -83,7 +83,7 @@ const HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// half resolution.
 const HALF_BLUR: f32 = 6.0;
 /// The inside must be at least this large in pixels on both axes.
-const HALF_MIN: f32 = 64.0;
+const HALF_MIN: f32 = 32.0;
 /// Shape kind of the inside of glass drawn at half resolution.
 const HALF_SHAPE: u32 = 6;
 
@@ -346,9 +346,12 @@ struct Capture {
 /// not copy the whole window between them.
 fn add_capture(list: &mut Vec<Capture>, c: Capture) {
     let mut c = c;
-    while let Some(i) = list.iter().position(|o| o.rect.grow(PAD as f32).intersects(&c.rect)) {
+    while let Some(i) = list
+        .iter()
+        .position(|o| o.first == c.first && o.rect.grow(PAD as f32).intersects(&c.rect))
+    {
         let o = list.swap_remove(i);
-        c = Capture { rect: c.rect.union(&o.rect), first: c.first.min(o.first) };
+        c = Capture { rect: c.rect.union(&o.rect), first: o.first };
     }
     list.push(c);
 }
@@ -359,8 +362,8 @@ fn add_capture(list: &mut Vec<Capture>, c: Capture) {
 /// it is measured.
 fn first_level(g: &GlassInst, probe: Option<[f32; 4]>) -> u32 {
     // Every lookup of the shader blurs by at least 0.45 of the radius, at the
-    // rim, and only a blur under 4 / 3 pixels reads the sharp level.
-    if g.blur * 0.45 < 1.5 {
+    // rim, and only a blur under ~1.25 pixels needs the sharp level.
+    if g.blur * 0.45 < 1.25 {
         return 0;
     }
     // The measurement reads the sharp level for rectangles under 16 pixels.
@@ -372,13 +375,13 @@ fn first_level(g: &GlassInst, probe: Option<[f32; 4]>) -> u32 {
 
 /// The mip level a glass element reads its blur from, and how far around its
 /// body it reads the backdrop.
-fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32) -> (u32, f32) {
+fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32, quality_step: u32) -> (u32, f32) {
     let half = (b.x1 - b.x0).min(b.y1 - b.y0) * 0.5;
     let mut r = g.blur;
-    if g.light_spill > 0.0 {
+    if quality_step == 0 && g.light_spill > 0.0 {
         r = r.max(14.0 * ppp);
     }
-    if g.shadow > 0.0 && g.shadow_tint > 0.0 {
+    if quality_step == 0 && g.shadow > 0.0 && g.shadow_tint > 0.0 {
         r = r.max((half * 1.6).max(10.0 * ppp));
     }
     if g.dark_edge > 0.0 {
@@ -409,7 +412,7 @@ fn interior(data: &DrawData, g: &GlassInst, ppp: f32) -> Option<Px> {
     }
     let s = data.gshapes.get(g.shape_start as usize)?;
     let curve = g.inner_height.max(g.outer_height).max(g.pinch_width).max(2.0 * ppp);
-    let inset = curve + 8.0 * g.rim_width.max(0.9) + 4.0 * ppp + 0.3 * s.radius[0].max(s.radius[1]);
+    let inset = curve + 6.0 * g.rim_width.max(0.9) + 3.0 * ppp + 0.25 * s.radius[0].max(s.radius[1]);
     let r = Px {
         x0: (s.center[0] - s.half[0] + inset).ceil(),
         y0: (s.center[1] - s.half[1] + inset).ceil(),
@@ -1818,12 +1821,12 @@ impl Renderer {
     #[cfg(test)]
     fn plan(data: &DrawData, screen: Px, grid: &mut Grid) -> Plan {
         let mut plan = Plan::default();
-        Self::plan_into(data, screen, grid, &mut plan);
+        Self::plan_into(data, screen, grid, &mut plan, 0);
         plan
     }
 
     /// Plans into `plan`, reusing what it holds from the last frame.
-    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan) {
+    fn plan_into(data: &DrawData, screen: Px, grid: &mut Grid, plan: &mut Plan, quality_step: u32) {
         grid.reset(screen);
         let Plan { passes, shapes, pass_shapes, spare } = plan;
         for mut p in passes.drain(..) {
@@ -1896,14 +1899,16 @@ impl Renderer {
                     let (drawn_level, shade) = grid.query(&b);
                     let level = drawn_level.max(shade).max(1).min(MAX_PASSES as u8 - 1);
                     // Later shapes stay on top of the visible part of the shadow.
-                    let mut sh = body.grow(g.shadow_radius * 0.55);
-                    sh.y1 += g.shadow_y;
-                    grid.shade(&sh.intersect(&clip), level);
+                    if quality_step == 0 && g.shadow > 0.0 {
+                        let mut sh = body.grow(g.shadow_radius * 0.55);
+                        sh.y1 += g.shadow_y;
+                        grid.shade(&sh.intersect(&clip), level);
+                    }
                     grid.mark(&b, level + 1);
                     grow(level as usize, passes, spare, pass_shapes);
                     let pass = &mut passes[level as usize];
                     pass.items.push(Item::Glass(index));
-                    let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp);
+                    let (lod, reach) = glass_reach(g, &b, probe != u32::MAX, data.ppp, quality_step);
                     let reads = b.grow(reach).intersect(&screen);
                     let first = first_level(g, data.probes.get(probe as usize).map(|p| p.1));
                     pass.glass.push(GlassUse { index, probe, drawn, reads, lod, first });
@@ -2007,7 +2012,7 @@ impl Renderer {
         let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
         let mut grid = std::mem::take(&mut self.grid);
         let mut plan = std::mem::take(&mut self.plan);
-        Self::plan_into(data, screen, &mut grid, &mut plan);
+        Self::plan_into(data, screen, &mut grid, &mut plan, self.quality_step());
         self.grid = grid;
         // Backdrops for the passes with glass. A new one makes the frame full.
         for (pi, pass) in plan.passes.iter().enumerate() {
@@ -2784,12 +2789,31 @@ mod tests {
         assert_eq!(first_level(&g, Some([0.0, 0.0, 40.0, 40.0])), 1);
         // A small measured rectangle reads the sharp level.
         assert_eq!(first_level(&g, Some([0.0, 0.0, 10.0, 10.0])), 0);
-        // A capture shared with clear glass keeps the copy.
+        // Clear glass does not force a full-res copy onto an adjacent blurred capture.
         let mut caps = Vec::new();
         add_capture(&mut caps, Capture { rect: Px::new([0.0, 0.0, 100.0, 100.0]), first: 1 });
         add_capture(&mut caps, Capture { rect: Px::new([90.0, 0.0, 200.0, 100.0]), first: 0 });
-        assert_eq!(caps.len(), 1);
-        assert_eq!(caps[0].first, 0);
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].first, 1);
+        assert_eq!(caps[1].first, 0);
+        // Matching first levels still merge.
+        add_capture(&mut caps, Capture { rect: Px::new([180.0, 0.0, 260.0, 100.0]), first: 0 });
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[1].first, 0);
+    }
+
+    #[test]
+    fn reduced_quality_shrinks_glass_reach() {
+        let mut g: GlassInst = Zeroable::zeroed();
+        g.blur = 8.0;
+        g.shadow = 0.5;
+        g.shadow_tint = 0.8;
+        g.light_spill = 0.6;
+        let b = Px::new([0.0, 0.0, 400.0, 400.0]);
+        let (lod_full, reach_full) = glass_reach(&g, &b, false, 1.0, 0);
+        let (lod_reduced, reach_reduced) = glass_reach(&g, &b, false, 1.0, 1);
+        assert!(lod_reduced < lod_full, "{lod_reduced} < {lod_full}");
+        assert!(reach_reduced < reach_full, "{reach_reduced} < {reach_full}");
     }
 
     #[test]

@@ -84,9 +84,16 @@ fn change_for(track: &Track, liked: Option<bool>, mut add: Vec<LibraryItem>, rem
 }
 
 impl Desk {
+    /// Whether one of the listener's playlists has the song, as far as their contents are known.
+    pub fn in_playlist(&self, track: &str) -> bool {
+        self.v.list_contents.values().any(|c| c.uris.contains(track))
+    }
+
     /// The first click on a heart likes the song. Once it is liked, a click shows where it is saved.
+    /// The plus of the Spotify version does that for songs in a playlist too.
     pub fn press_heart(&mut self, ctx: &mut Context, t: &Track, heart: Rect) {
-        if !self.saved(&t.uri) || !t.uri.starts_with("spotify:track:") {
+        let kept = self.saved(&t.uri) || css::spotify() && self.in_playlist(&t.uri);
+        if !kept || !t.uri.starts_with("spotify:track:") {
             self.like(ctx, t);
             return;
         }

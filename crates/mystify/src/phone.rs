@@ -291,6 +291,7 @@ impl Desk {
             Rect { min: all.min, max: vec2(all.right(), head.bottom()) },
             if find { find_rect } else { Rect::default() },
             if side_open { all } else { Rect::default() },
+            Rect::default(),
         ];
         if expand < 0.999 && pane < 0.999 {
             let below = all.bottom() - bar.top() + 16.;

@@ -4,7 +4,7 @@ use super::*;
 use rust_glass::accessibility::Role;
 use mystify_core::user_data;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_UPDATE_BYTES: u64 = 400 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct UpdateRelease {
     pub version: String,
     /// The version of living lyrics that comes with it.
@@ -107,8 +107,8 @@ fn asset_name(version: &str) -> String {
     format!("Mystify-{version}-linux-x86_64")
 }
 
-fn http_client(seconds: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::ClientBuilder::from(mystify_core::proxy::client_builder())
+fn http_client(seconds: u64) -> Result<reqwest::Client, String> {
+    mystify_core::proxy::client_builder()
         .user_agent(format!("Mystify/{CURRENT_VERSION} {}", adapted::TAG))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(seconds))
@@ -116,9 +116,10 @@ fn http_client(seconds: u64) -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| format!("network client: {e}"))
 }
 
-fn fetch_latest() -> Result<Option<UpdateRelease>, String> {
+fn fetch_latest(fresh: bool) -> Result<Option<UpdateRelease>, String> {
     adapted::prune();
-    adapted::latest(&http_client(18)?, false)
+    let client = http_client(18)?;
+    crate::block_on(adapted::latest(&client, fresh))
 }
 
 fn update_dir() -> PathBuf {
@@ -217,19 +218,21 @@ fn download_to_part(
         fs::create_dir_all(parent).map_err(|e| format!("updates folder: {e}"))?;
     }
     let client = http_client(1800)?;
-    let mut response = client
-        .get(&release.url)
-        .send()
-        .map_err(|e| format!("download: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("download: {e}"))?;
+    let mut response = crate::block_on(async {
+        client
+            .get(&release.url)
+            .send()
+            .await
+            .map_err(|e| format!("download: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("download: {e}"))
+    })?;
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(part)
         .map_err(|e| format!("create update file: {e}"))?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         while progress.paused.load(Ordering::Relaxed) && !progress.cancel.load(Ordering::Relaxed) {
@@ -240,27 +243,27 @@ fn download_to_part(
             let _ = fs::remove_file(part);
             return Err(tr("Canceled").into());
         }
-        let n = match response.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
+        let chunk = match crate::block_on(response.chunk()) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
             Err(e) => {
                 drop(file);
                 let _ = fs::remove_file(part);
                 return Err(format!("download: {e}"));
             }
         };
-        total = total.saturating_add(n as u64);
+        total = total.saturating_add(chunk.len() as u64);
         if total > release.size || total > MAX_UPDATE_BYTES {
             drop(file);
             let _ = fs::remove_file(part);
             return Err(tr("Downloaded update has an unexpected size").into());
         }
-        if let Err(e) = file.write_all(&buf[..n]) {
+        if let Err(e) = file.write_all(&chunk) {
             drop(file);
             let _ = fs::remove_file(part);
             return Err(format!("write update: {e}"));
         }
-        hash.update(&buf[..n]);
+        hash.update(&chunk);
         progress.bytes.store(before + total, Ordering::Relaxed);
     }
     if let Err(e) = file.sync_all() {
@@ -717,12 +720,25 @@ struct Transfer {
     rx: Receiver<Result<StagedUpdate, String>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckKind {
+    Quiet,
+    Offer,
+    Download,
+}
+
+type CheckResult = Result<Option<UpdateRelease>, String>;
+
+struct PendingCheck {
+    kind: CheckKind,
+    rx: Receiver<CheckResult>,
+}
+
+#[derive(Default)]
 pub struct Updater {
-    #[cfg(all(test, feature = "lab"))]
-    pub(crate) simulated_update: Option<bool>,
-    check_rx: Option<Receiver<Result<Option<UpdateRelease>, String>>>,
-    quiet_check: bool,
-    /// Release found by a silent check; shown as a dismissible sidebar button without opening the sheet.
+    #[cfg(test)]
+    simulated_update: Option<CheckResult>,
+    check: Option<PendingCheck>,
     available: Option<UpdateRelease>,
     offer: Option<UpdateRelease>,
     transfer: Option<Transfer>,
@@ -734,27 +750,6 @@ pub struct Updater {
     opened: f64,
     closing_at: Option<f64>,
     restarting: bool,
-}
-
-impl Default for Updater {
-    fn default() -> Self {
-        Self {
-            #[cfg(all(test, feature = "lab"))]
-            simulated_update: None,
-            check_rx: None,
-            quiet_check: false,
-            available: None,
-            offer: None,
-            transfer: None,
-            ready: None,
-            installed: false,
-            failed: None,
-            status: String::new(),
-            opened: 0.,
-            closing_at: None,
-            restarting: false,
-        }
-    }
 }
 
 impl Drop for Updater {
@@ -772,60 +767,54 @@ impl Updater {
         if self.checking() || self.offer.is_some() || self.available.is_some() || self.transfer.is_some() || self.restarting {
             return;
         }
-        self.quiet_check = true;
-        let (tx, rx) = mpsc::channel();
-        self.check_rx = Some(rx);
-        std::thread::spawn(move || {
-            prune_previous();
-            let _ = tx.send(fetch_latest());
-        });
+        self.begin_check(CheckKind::Quiet);
     }
 
     /// Updates are no longer wanted.
     pub fn forget(&mut self) {
-        self.check_rx = None;
+        self.check = None;
         self.available = None
     }
 
-    /// Manual check triggered from Settings. Opens the update sheet if a newer release exists.
+    /// The sidebar, Settings and the app menu all ask GitHub for the current release.
     pub fn check_now(&mut self) {
         if self.offer.is_some() || self.transfer.is_some() || self.restarting {
             return;
         }
-        if let Some(release) = self.available.clone() {
-            self.status = tf(
-                "Update available: Mystify {version}",
-                &[("version", &release.named())],
-            );
-            self.offer = Some(release);
-            self.opened = 0.;
-            self.closing_at = None;
-            self.failed = None;
-            self.ready = None;
-            return;
+        self.available = None;
+        if let Some(check) = &mut self.check {
+            check.kind = CheckKind::Offer;
+        } else {
+            self.begin_check(CheckKind::Offer);
         }
-        if self.checking() {
-            self.quiet_check = false;
-            self.status = tr("Checking for updates…").into();
-            return;
-        }
-        self.quiet_check = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_update(&mut self, version: Option<&str>) {
+        self.simulated_update = Some(Ok(version.map(|version| UpdateRelease {
+            version: version.into(),
+            asset: asset_name(version),
+            size: 40_000_000,
+            living: "9.0.0".into(),
+            notes: if cfg!(feature = "lab") { ["Um verso repetido usa a mesma tradução de quando apareceu antes, mesmo que venha sozinho.", "Fundo mais leve."].map(Into::into).into() } else { Vec::new() },
+            ..Default::default()
+        })));
+    }
+
+    fn begin_check(&mut self, kind: CheckKind) {
         self.failed = None;
-        self.status = tr("Checking for updates…").into();
         let (tx, rx) = mpsc::channel();
-        self.check_rx = Some(rx);
-        #[cfg(all(test, feature = "lab"))]
-        if let Some(available) = self.simulated_update.take() {
-            tx.send(Ok(available.then(|| UpdateRelease {
-                version: "99.0.0".into(), living: "9.0.0".into(), asset: asset_name("99.0.0"), size: 40_000_000,
-                notes: ["Um verso repetido usa a mesma tradução de quando apareceu antes, mesmo que venha sozinho.", "Fundo mais leve."].map(Into::into).into(),
-                ..Default::default()
-            }))).unwrap();
+        self.check = Some(PendingCheck { kind, rx });
+        #[cfg(test)]
+        if let Some(result) = self.simulated_update.take() {
+            tx.send(result).unwrap();
             return;
         }
         std::thread::spawn(move || {
-            prune_previous();
-            let _ = tx.send(fetch_latest());
+            if kind != CheckKind::Download {
+                prune_previous();
+            }
+            let _ = tx.send(fetch_latest(kind == CheckKind::Download));
         });
     }
 
@@ -841,28 +830,12 @@ impl Updater {
             .filter(|(_, id)| id != dismissed)
     }
 
-    /// Opens the interactive update sheet for a previously discovered release (never auto-downloads).
-    pub fn open_offer(&mut self, now: f64) {
-        let Some(release) = self.available.clone() else {
-            return;
-        };
-        self.status = tf(
-            "Update available: Mystify {version}",
-            &[("version", &release.named())],
-        );
-        self.offer = Some(release);
-        self.opened = now;
-        self.closing_at = None;
-        self.failed = None;
-        self.ready = None;
-    }
-
     pub fn visible(&self) -> bool {
         self.offer.is_some() && self.closing_at.is_none()
     }
 
     pub fn checking(&self) -> bool {
-        self.check_rx.is_some()
+        self.check.is_some()
     }
 
     pub fn restarting(&self) -> bool {
@@ -888,13 +861,8 @@ impl Updater {
         if self.failed.is_some() {
             return tr("Couldn’t update. Try again.").into();
         }
-        if let Some(r) = self.offer.as_ref().or(self.available.as_ref()) {
-            if self.closing_at.is_none() || self.offer.is_none() {
-                return tf(
-                    "Update available: Mystify {version}",
-                    &[("version", &r.named())],
-                );
-            }
+        if let Some(r) = &self.available {
+            return tf("Update available: Mystify {version}", &[("version", &r.named())]);
         }
         if self.status.is_empty() {
             format!("Mystify {}", adapted::named(CURRENT_VERSION, adapted::VERSION))
@@ -907,6 +875,8 @@ impl Updater {
         if self.offer.is_none() || self.closing_at.is_some() {
             return;
         }
+        // A late reply must not start a download after the sheet has closed.
+        self.check = None;
         if let Some(t) = self.transfer.take() {
             t.progress.cancel.store(true, Ordering::Relaxed);
         }
@@ -928,15 +898,59 @@ impl Updater {
         });
         let (tx, rx) = mpsc::channel();
         let p = progress.clone();
-        let r = release.clone();
         std::thread::spawn(move || {
-            // The list was read when the app started. Go to the last version at once, not to the
-            // one that was the last then, whose files may even be gone.
-            let newest = http_client(18).and_then(|c| adapted::latest(&c, true)).ok().flatten();
-            let result = download_update(newest.as_ref().unwrap_or(&r), &p);
-            let _ = tx.send(result);
+            let _ = tx.send(download_update(&release, &p));
         });
         self.transfer = Some(Transfer { progress, rx });
+    }
+
+    /// Returns a download only when the latest release still matches the confirmed offer.
+    fn poll_check(&mut self, ctx: &mut Context) -> Option<UpdateRelease> {
+        let check = self.check.as_ref()?;
+        let result = match check.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return None;
+            }
+            Err(TryRecvError::Disconnected) => Err(tr("update check stopped").into()),
+        };
+        let kind = check.kind;
+        self.check = None;
+        match result {
+            Ok(Some(release)) => {
+                self.available = Some(release.clone());
+                // The sheet may have stayed open across releases. Go to the last one at once, not to
+                // one whose files may even be gone.
+                if kind == CheckKind::Download && self.offer.is_some() {
+                    self.offer = Some(release.clone());
+                    return Some(release);
+                }
+                if kind != CheckKind::Quiet {
+                    self.offer = Some(release);
+                    self.opened = ctx.time;
+                }
+            }
+            Ok(None) => {
+                self.available = None;
+                self.offer = None;
+                if kind != CheckKind::Quiet {
+                    self.status = tr("No new updates").into();
+                    ctx.toast(Some(Icon::Check), &self.status);
+                }
+            }
+            Err(e) if kind != CheckKind::Quiet => {
+                self.available = None;
+                self.status = tr("Couldn’t check for updates").into();
+                if kind == CheckKind::Download {
+                    self.failed = Some(e);
+                } else {
+                    ctx.toast(Some(Icon::Warning), &self.status);
+                }
+            }
+            Err(_) => {}
+        }
+        None
     }
 
     pub fn show(&mut self, ctx: &mut Context, reduce: bool) -> bool {
@@ -945,51 +959,8 @@ impl Updater {
         if android::refused().is_some() {
             ctx.toast(Some(Icon::Warning), tr("Couldn’t install the update"))
         }
-        // Poll the background update check.
-        if self.check_rx.is_some() {
-            let polled = match self.check_rx.as_ref().unwrap().try_recv() {
-                Ok(r) => Some(Ok(r)),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err(tr("update check stopped").to_string()))
-                }
-            };
-            match polled {
-                None => ctx.request_repaint_after(Duration::from_millis(120)),
-                Some(result) => {
-                    self.check_rx = None;
-                    let quiet = std::mem::take(&mut self.quiet_check);
-                    match result {
-                        Ok(Ok(Some(release))) => {
-                            self.status = tf(
-                                "Update available: Mystify {version}",
-                                &[("version", &release.named())],
-                            );
-                            self.available = Some(release.clone());
-                            if !quiet {
-                                self.offer = Some(release);
-                                self.opened = now;
-                                self.closing_at = None;
-                                self.failed = None;
-                                self.ready = None;
-                            }
-                        }
-                        Ok(Ok(None)) => {
-                            self.available = None;
-                            if !quiet {
-                                self.status = tr("No new updates").into();
-                                ctx.toast(Some(Icon::Check), &self.status);
-                            }
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            if !quiet {
-                                self.status = tr("Couldn’t check for updates").into();
-                                ctx.toast(Some(Icon::Warning), &self.status);
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(release) = self.poll_check(ctx) {
+            self.start_download(release);
         }
         // Poll the active download.
         if self.transfer.is_some() {
@@ -1044,7 +1015,7 @@ impl Updater {
         if t < 1. {
             ctx.request_repaint();
         }
-        let release = self.offer.clone().unwrap();
+        let release = self.offer.as_ref().unwrap();
         let screen = ctx.screen;
         let width = 440f32.min(screen.width() - 24.);
         // As tall as what there is to tell, and it scrolls where the window is small.
@@ -1071,6 +1042,7 @@ impl Updater {
         let panel_rect = area.scale_from_center(1. - 0.05 * (1. - t), 1. - 0.05 * (1. - t));
         let mut clicked_primary = false;
         let mut clicked_secondary = false;
+        let checking = self.checking();
         let downloading = self.transfer.is_some();
         let ready = self.ready.is_some();
         let failed = self.failed.is_some();
@@ -1110,7 +1082,9 @@ impl Updater {
                     Weight::Bold,
                     WHITE,
                 );
-                let detail = if downloading {
+                let detail = if checking {
+                    tr("Checking for updates…").into()
+                } else if downloading {
                     format!(
                         "{}  ·  {:.0}%",
                         if paused {
@@ -1160,7 +1134,9 @@ impl Updater {
                     });
                 }
                 let a = sub(a, 0., more, a.width(), a.height() - more);
-                let primary_label = if downloading {
+                let primary_label = if checking {
+                    tr("Checking for updates…")
+                } else if downloading {
                     if paused {
                         tr("Resume")
                     } else {
@@ -1173,15 +1149,17 @@ impl Updater {
                 } else {
                     tr("Update Now")
                 };
-                clicked_primary = update_primary(
-                    ui,
-                    sub(a, 0., 84., a.width(), 50.),
-                    primary_label,
-                    downloading,
-                    fraction,
-                    paused,
-                );
-                let secondary = if downloading {
+                clicked_primary = ui.add_enabled(!checking, |ui| {
+                    update_primary(
+                        ui,
+                        sub(a, 0., 84., a.width(), 50.),
+                        primary_label,
+                        checking || downloading,
+                        fraction,
+                        paused,
+                    )
+                });
+                let secondary = if checking || downloading {
                     tr("Cancel")
                 } else {
                     tr("Not Now")
@@ -1199,6 +1177,8 @@ impl Updater {
                     // The question of Android comes up over the app, which goes on if it is refused.
                     Ok(()) if cfg!(target_os = "android") => self.dismiss(now),
                     Ok(()) => {
+                        self.available = None;
+                        self.offer = None;
                         self.installed = true;
                         self.restarting = true;
                         ctx.host_commands
@@ -1210,8 +1190,8 @@ impl Updater {
                         self.status = tr("Couldn’t install the update").into();
                     }
                 }
-            } else if let Some(release) = self.offer.clone() {
-                self.start_download(release);
+            } else {
+                self.begin_check(CheckKind::Download);
             }
             ctx.request_repaint();
         }
@@ -1690,10 +1670,8 @@ impl News {
                     false,
                 );
             });
-        if t >= 0.95 || done {
-            if let Some(dir) = self.pending.take() {
-                remember_version(&dir, CURRENT_VERSION);
-            }
+        if let Some(dir) = self.pending.take() {
+            remember_version(&dir, CURRENT_VERSION);
         }
         if done {
             self.closing.get_or_insert(now);
@@ -1710,7 +1688,7 @@ mod tests {
     #[test]
     #[ignore = "queries the public list of versions"]
     fn check_public_release() {
-        let latest = fetch_latest().expect("query Mystify releases");
+        let latest = fetch_latest(false).expect("query Mystify releases");
         if let Some(release) = latest {
             assert!(version_newer(&release.version, CURRENT_VERSION) || version_newer(&release.living, adapted::VERSION));
         }
@@ -1734,6 +1712,9 @@ mod tests {
         assert!(pending_news(&dir, CURRENT_VERSION));
         remember_version(&dir, CURRENT_VERSION);
         assert!(!pending_news(&dir, CURRENT_VERSION));
+        assert!(!version_newer("v0.9.10", "0.9.10"));
+        assert!(!version_newer("0.9.10", "0.9.10"));
+        assert!(version_newer("v0.9.11", "0.9.10"));
         fs::remove_dir_all(dir).unwrap();
         // The release workflow asks for the same.
         assert_eq!(include_str!("../../../RELEASE_NOTES.md").lines().next(), Some(&*format!("# Mystify {CURRENT_VERSION}")));
@@ -1781,26 +1762,99 @@ mod tests {
     }
 
     #[test]
-    fn quiet_update_banner_respects_dismiss_and_manual_open() {
+    fn manual_check_refreshes_a_release_found_at_startup() {
         let mut up = Updater::default();
-        up.available = Some(UpdateRelease {
-            version: "99.0.0".into(),
-            living: "2.0.0".into(),
-            asset: asset_name("99.0.0"),
-            size: 1000,
-            ..Default::default()
-        });
-        let name = |up: &Updater, dismissed| up.banner_version(dismissed).map(|b| b.0);
+        let mut ctx = Context::new();
+        up.simulate_update(Some("99.0.0"));
+        up.check_quiet();
+        assert!(up.poll_check(&mut ctx).is_none());
         assert!(!up.visible(), "quiet discovery must not auto-open the sheet");
-        assert_eq!(name(&up, ""), Some("99.0.0".into()));
-        assert_eq!(name(&up, "99.0.0+2.0.0"), None, "dismissed version stays hidden");
-        assert_eq!(name(&up, "99.0.0+1.0.0"), Some("99.0.0".into()), "newer version shows again");
-        up.available.as_mut().unwrap().version = CURRENT_VERSION.into();
-        assert!(name(&up, "").unwrap().ends_with(" 2.0.0"), "only what is added is new");
-        up.open_offer(1.0);
-        assert!(up.visible());
+        assert_eq!(up.banner_version(""), Some(("99.0.0".into(), "99.0.0+9.0.0".into())));
+        assert_eq!(up.banner_version("99.0.0+9.0.0"), None);
+
+        up.simulate_update(Some("99.0.1"));
+        up.check_now();
+        assert!(up.checking(), "the startup result must not bypass the check");
+        assert!(!up.visible());
         assert_eq!(up.banner_version(""), None);
-        assert!(up.transfer.is_none(), "opening the offer must not auto-download");
+        assert!(up.poll_check(&mut ctx).is_none());
+        assert!(up.visible());
+        assert_eq!(up.offer.as_ref().unwrap().version, "99.0.1");
+        assert!(up.transfer.is_none());
+        up.dismiss(1.);
+        up.show(&mut ctx, true);
+        assert_eq!(up.banner_version("99.0.0+9.0.0").map(|b| b.0), Some("99.0.1".into()));
+    }
+
+    #[test]
+    fn manual_check_reuses_an_in_flight_startup_check() {
+        let mut up = Updater::default();
+        up.simulate_update(Some("99.0.1"));
+        up.check_quiet();
+        up.simulate_update(None);
+        up.check_now();
+        assert!(up.poll_check(&mut Context::new()).is_none());
+        assert!(up.visible());
+        assert!(up.simulated_update.is_some());
+        assert!(up.transfer.is_none());
+    }
+
+    #[test]
+    fn update_now_refreshes_an_old_offer_before_downloading() {
+        use rust_glass::input::Event::*;
+        let mut up = Updater::default();
+        let mut ctx = Context::new();
+        up.simulate_update(Some("99.0.0"));
+        up.check_now();
+        assert!(up.poll_check(&mut ctx).is_none());
+        up.simulate_update(Some("99.0.1"));
+        for events in [
+            vec![],
+            vec![PointerMoved(vec2(400., 322.))],
+            vec![PointerDown],
+            vec![PointerUp],
+        ] {
+            ctx.begin_frame(vec2(800., 600.), 1., ctx.time + 1. / 60., &events);
+            up.show(&mut ctx, true);
+            ctx.end_frame();
+        }
+        assert!(up.checking());
+        assert_eq!(up.poll_check(&mut ctx).expect("the last one").asset, asset_name("99.0.1"));
+        assert_eq!(up.offer.as_ref().unwrap().asset, asset_name("99.0.1"));
+
+        up.simulate_update(Some("99.0.1"));
+        up.begin_check(CheckKind::Download);
+        let download = up.poll_check(&mut ctx).expect("confirmed the current offer");
+        assert_eq!(download.asset, asset_name("99.0.1"));
+    }
+
+    #[test]
+    fn failed_withdrawn_or_canceled_checks_never_download_the_old_offer() {
+        let mut up = Updater::default();
+        let mut ctx = Context::new();
+        up.simulate_update(Some("99.0.0"));
+        up.check_now();
+        assert!(up.poll_check(&mut ctx).is_none());
+
+        up.simulated_update = Some(Err("offline".into()));
+        up.begin_check(CheckKind::Download);
+        assert!(up.poll_check(&mut ctx).is_none());
+        assert!(up.failed.is_some() && up.transfer.is_none());
+
+        up.simulate_update(None);
+        up.begin_check(CheckKind::Download);
+        assert!(up.poll_check(&mut ctx).is_none());
+        assert!(!up.visible() && up.transfer.is_none());
+        assert_eq!(up.banner_version(""), None);
+
+        up.simulate_update(Some("99.0.1"));
+        up.check_now();
+        assert!(up.poll_check(&mut ctx).is_none());
+        up.simulate_update(Some("99.0.1"));
+        up.begin_check(CheckKind::Download);
+        up.dismiss(1.);
+        assert!(up.poll_check(&mut ctx).is_none());
+        assert!(!up.checking() && !up.visible() && up.transfer.is_none());
     }
 
     #[test]

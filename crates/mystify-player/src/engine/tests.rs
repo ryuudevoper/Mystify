@@ -478,3 +478,29 @@ fn shuffle_with_repeat_context_does_not_duplicate_upcoming_playlist() {
     assert!(q.next_track(true).is_some());
     assert_eq!(q.upcoming(20).len(), 5);
 }
+
+#[test]
+fn manual_crossfade_flag_and_guard_respect_crossfade_length() {
+    let (mut e, _tx) = blends::engine();
+    assert!(!e.manual_crossfade);
+    assert!(!e.can_manual_crossfade());
+    e.apply_meta_command(PlayerCommand::SetManualCrossfade(true));
+    assert!(e.manual_crossfade);
+    e.apply_meta_command(PlayerCommand::SetTransitions {
+        gapless: true,
+        crossfade_ms: 0,
+    });
+    assert!(!e.can_manual_crossfade());
+    e.apply_meta_command(PlayerCommand::SetTransitions {
+        gapless: true,
+        crossfade_ms: 4000,
+    });
+    // Still requires an active playing output and a non-narration pending track.
+    e.state.playing = true;
+    e.state.paused = false;
+    e.state.now_playing = Some(track("A"));
+    e.pending = Some(track("B"));
+    assert!(!e.can_manual_crossfade());
+    e.apply_meta_command(PlayerCommand::SetManualCrossfade(false));
+    assert!(!e.manual_crossfade);
+}

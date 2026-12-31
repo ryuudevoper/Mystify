@@ -1,8 +1,12 @@
 //! Mix: songs of a playlist go over into each other in time. What the listener chooses is kept on
 //! this computer, by playlist and pair of songs; tempo, key and beats come from Spotify.
 use super::*;
-use mystify_core::mix::{plan, Beatmatch, FxStyle, Grid, LoopStyle, Preset, Song, Tempo, Transition};
-use mystify_player::{Blend, Curve, EqBlend, VolumeBlend, MIX_PREVIEW_LEAD_MS, MIX_PREVIEW_TAIL_MS};
+use mystify_core::mix::{plan, Beatmatch, FxStyle, Grid, LoopStyle, Song, Tempo, Transition};
+#[cfg(test)]
+use mystify_core::mix::Preset;
+use mystify_player::{Blend, Curve, EqBlend};
+#[cfg(test)]
+use mystify_player::{VolumeBlend, MIX_PREVIEW_LEAD_MS, MIX_PREVIEW_TAIL_MS};
 
 /// Height a transition takes under its song.
 pub const GAP: f32 = 36.;
@@ -230,12 +234,14 @@ impl Drop for Mixer {
 
 /// The Glass lanes show half an overlap on either side, or enough to fit a short preview.
 /// Times are relative to the start of the overlap, in milliseconds.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct WaveWindow {
     start: f32,
     end: f32,
 }
 
+#[cfg(test)]
 impl WaveWindow {
     fn new(blend: &Blend) -> Self {
         let length = blend.length_ms as f32;
@@ -256,6 +262,7 @@ impl WaveWindow {
 }
 
 /// Loudness of the song that leaves (0) or comes (1) when `u` of the transition is over.
+#[cfg(test)]
 fn gain(which: usize, volume: VolumeBlend, u: f32) -> f32 {
     let p = u.clamp(0., 1.);
     let u = if which == 0 { 1. - p } else { p };

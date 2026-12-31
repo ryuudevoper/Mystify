@@ -136,7 +136,7 @@ fn free(left: i32, right: i32, mut taken: Vec<(i32, i32)>, enough: i32) -> Optio
 fn look_thread(shared: Arc<Shared>) {
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let automation: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().ok();
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().ok();
     let mut looked: Option<Instant> = None;
     while !shared.ended.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(150));

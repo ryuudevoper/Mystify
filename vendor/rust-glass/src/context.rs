@@ -294,6 +294,8 @@ pub struct Context {
     pub pixels_per_point: f32,
     /// The zoom in use: the one of the app, as far as the window has room for it.
     pub zoom: f32,
+    /// Multiplier applied to mouse wheel scrolling inside [`ScrollArea`](crate::widgets::ScrollArea).
+    pub scroll_speed: f32,
     /// Color behind everything. Where the window can be see-through (see
     /// [`Context::transparent_window`]), an opacity below 1 lets what is behind
     /// the window show through wherever nothing opaque is painted over it.
@@ -420,6 +422,7 @@ impl Context {
             screen: Rect::default(),
             pixels_per_point: 1.0,
             zoom: f32::INFINITY,
+            scroll_speed: 1.0,
             clear_color: Color::gray(0.85),
             quality: crate::Quality::Auto,
             cursor: Cursor::Default,

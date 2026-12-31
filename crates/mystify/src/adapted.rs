@@ -4,7 +4,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 /// `gerar.ps1` looks for this in the program, so that the list never promises another version.
-pub const TAG: &str = "living-lyrics/1.6.1";
+pub const TAG: &str = "living-lyrics/1.7.0";
 /// The version of what is added to the official app.
 pub const VERSION: &str = TAG.split_at(14).1;
 
@@ -47,7 +47,7 @@ struct Apk {
 }
 
 /// A file to download, and what it has to be.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Part {
     pub url: String,
     pub size: u64,
@@ -80,19 +80,20 @@ fn notes(e: &Entry, language: &str) -> Vec<String> {
     e.novidades.get(language).or_else(|| e.novidades.get("en")).or_else(|| e.novidades.get("pt")).cloned().unwrap_or_default()
 }
 
-pub fn latest(client: &reqwest::blocking::Client, fresh: bool) -> Result<Option<updater::UpdateRelease>, String> {
+pub async fn latest(client: &reqwest::Client, fresh: bool) -> Result<Option<updater::UpdateRelease>, String> {
     // Other systems have no difference to download yet.
     let android = cfg!(target_os = "android");
     if !cfg!(windows) && !android {
         return Ok(None);
     }
-    let read = |url: &str| -> reqwest::Result<List> {
+    let read = |url: String| async move {
         let ask = client.get(url).header("Cache-Control", "no-cache").header("Accept", "application/vnd.github.raw+json, */*");
-        ask.send()?.error_for_status()?.json()
+        ask.send().await?.error_for_status()?.json::<List>().await
     };
-    let list = match fresh.then(|| read(FRESH)) {
-        Some(Ok(list)) => list,
-        _ => read(&format!("{SOURCE}/versoes.json")).map_err(|e| format!("update check: {e}"))?,
+    let first = if fresh { read(FRESH.into()).await.ok() } else { None };
+    let list = match first {
+        Some(list) => list,
+        None => read(format!("{SOURCE}/versoes.json")).await.map_err(|e| format!("update check: {e}"))?,
     };
     Ok(pick(list, updater::CURRENT_VERSION, VERSION, android).map(|e| {
         let version = &e.versao;

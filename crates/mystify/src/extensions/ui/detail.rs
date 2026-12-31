@@ -55,6 +55,7 @@ impl Desk {
             self.detail_images(ui, &item, &mut enlarge);
             detail_usage(ui, &item);
             self.detail_settings(ui, &item, &mut acts);
+            self.detail_console(ui, &item, &mut acts);
             self.detail_source(ui, &item);
             ui.space(20.);
         });
@@ -175,6 +176,9 @@ impl Desk {
                 if item.enabled && action(ui, tr("Reload"), Icon::Repeat, false) {
                     acts.push(Act::Reload);
                 }
+                if !item.meta.update_url.is_empty() && action(ui, tr("Check for update"), Icon::Download, false) {
+                    self.jobs.install_from_url(item.meta.update_url.clone(), false, Some(item.file.clone()));
+                }
                 if action(ui, tr("View log"), Icon::Info, false) {
                     acts.push(Act::ShowLog);
                 }
@@ -274,6 +278,63 @@ impl Desk {
                 });
             }
         }
+    }
+
+    fn detail_console(&mut self, ui: &mut Ui, item: &ExtSnapshot, acts: &mut Vec<Act>) {
+        detail_card(ui, ("ext-console", &item.file), |ui| {
+            let hdr = row(ui, 30.);
+            text(
+                ui,
+                sub(hdr, 0., 0., hdr.width() * 0.5, 30.),
+                tr("Console & Inspector"),
+                14.5,
+                Weight::Semibold,
+                WHITE,
+            );
+            let hooks = format!(
+                "{} btn · {} pages{}",
+                item.buttons.len(),
+                item.pages_count,
+                if item.has_lyrics { " · lyrics" } else { "" }
+            );
+            right(
+                ui,
+                sub(hdr, hdr.width() * 0.5, 0., hdr.width() * 0.5, 30.),
+                &hooks,
+                12.,
+                Weight::Medium,
+                faint_color(),
+            );
+            ui.horizontal(|ui| {
+                if item.enabled && action(ui, tr("Reload"), Icon::Repeat, false) {
+                    acts.push(Act::Reload);
+                }
+                if action(ui, tr("Clear log"), Icon::Trash, false) {
+                    self.extensions.clear_log(&item.file);
+                    ui.ctx.toast(Some(Icon::Check), tr("Log cleared"));
+                }
+            });
+            let log_text = self.extensions.read_log(&item.file);
+            let tail: Vec<&str> = log_text.lines().rev().take(40).collect();
+            let paint = |p: &mut Painter<'_>, r: Rect| p.fill(r, 10., Color::black(0.32));
+            backed(ui, ("ext-console-box", &item.file), vec2(12., 10.), paint, |ui| {
+                for line in tail.into_iter().rev() {
+                    let lower = line.to_ascii_lowercase();
+                    let color = if lower.contains("error") {
+                        PINK
+                    } else if lower.contains("warn") {
+                        Color::hex(0xf5b942)
+                    } else {
+                        muted_color()
+                    };
+                    ui.styled_text(
+                        line,
+                        TextStyle::new(12.).wrap(ui.available_width()),
+                        color,
+                    );
+                }
+            });
+        });
     }
 
     fn detail_source(&mut self, ui: &mut Ui, item: &ExtSnapshot) {

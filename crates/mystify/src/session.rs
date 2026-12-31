@@ -261,13 +261,7 @@ impl Desk {
             .playlist_sort
             .get(&track_sort_scope(uri, &self.route))
             .copied()
-            .unwrap_or_else(|| {
-                if liked {
-                    PlaylistSortSetting::new(PlaylistSort::Added)
-                } else {
-                    PlaylistSortSetting::default()
-                }
-            })
+            .unwrap_or_else(|| PlaylistSortSetting::original(liked))
     }
     pub fn set_playlist_sort(&mut self, uri: &str, sort: PlaylistSortSetting) {
         self.extra.playlist_sort.insert(track_sort_scope(uri, &self.route), sort);
@@ -402,6 +396,13 @@ impl PreloadedDesk {
         );
         let account = s.username().unwrap_or_default();
         let (tx, rx) = mpsc::channel();
+        let cover_limit_bytes = extra
+            .cover_cache_limit_mb
+            .unwrap_or(256)
+            .clamp(32, 2048)
+            * 1024
+            * 1024;
+        cover_cache::set_budget(cover_limit_bytes);
         let cache_limit_bytes = prefs.audio_cache_limit_mb.clamp(64, 16384) * 1024 * 1024;
         let cache = AudioCache::new(AudioCache::default_dir().dir(), cache_limit_bytes)
             .with_sibling_dirs(vec![cover_cache::dir(), page_cache::root()]);
@@ -446,7 +447,7 @@ impl PreloadedDesk {
             tokio::spawn(async move {
                 // Keep startup disk I/O clear for frame 1, covers, and initial page loads.
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                bg_jobs.apply_cache_limit(cache_limit_bytes);
+                bg_jobs.apply_cache_limits(cache_limit_bytes, cover_limit_bytes);
                 let _ = tokio::task::spawn_blocking(move || {
                     if !bg_downloads.playlists.is_empty() && bg_downloads.prune_missing(&bg_cache) {
                         let _ = bg_downloads.save_default();
@@ -464,7 +465,7 @@ impl PreloadedDesk {
             None
         };
         let player = Player::spawn_with(s.clone(), cache);
-        extra.everyday.configure_player(&player, &account, extra.no_local_history);
+        extra.everyday.configure_player(&player, &account, extra.no_local_history || extra.private_session);
         extra.hidden_tracks.configure_player(&player, &account);
         let audio = player.snapshot();
         player.set_volume(prefs.volume);
@@ -489,7 +490,7 @@ impl PreloadedDesk {
             s.clone(),
             player.clone(),
             extra.connect_id.clone(),
-            !extra.no_history && !cfg!(test),
+            !extra.no_history && !extra.private_session && !cfg!(test),
         );
         let connect = connect::Receiver::spawn(
             s,
@@ -497,6 +498,7 @@ impl PreloadedDesk {
             player.clone(),
             extra.connect_id.clone(),
             !extra.no_connect && !cfg!(test),
+            extra.private_session,
         );
         // Pre-decode custom wallpaper while the window and GPU initialize so frame 1 paints without flash.
         if let Some(bg) = extra.custom_background.as_deref() {
@@ -565,6 +567,8 @@ impl Desk {
             #[cfg(windows)]
             startup: None,
             #[cfg(windows)]
+            links: None,
+            #[cfg(windows)]
             setup_child: None,
             dj: Default::default(),
             dj_access: if cfg!(test) { Some(true) } else { p.cached_access },
@@ -574,6 +578,7 @@ impl Desk {
             friends_loaded_at: None,
             history_log: p.history_log,
             connect: p.connect,
+            discord: discord::DiscordRpc::default(),
             media: None,
             extensions: Default::default(),
             themes: p.themes,
@@ -595,6 +600,8 @@ impl Desk {
                 }
                 pages
             },
+            page_touched: HashMap::new(),
+            page_touch_seq: 0,
             loading: p.loading,
             errors: HashMap::new(),
             serial: p.serial,
@@ -803,6 +810,7 @@ impl Desk {
         }
         self.save();
         self.extensions.close();
+        self.discord.close();
         self.history_log.close();
         self.connect.close();
         self.player.stop();
@@ -935,6 +943,46 @@ impl Desk {
     fn uncover(&mut self) {
         self.close_lyrics()
     }
+    pub fn touch_page(&mut self, r: &Route) {
+        self.page_touch_seq = self.page_touch_seq.wrapping_add(1);
+        self.page_touched.insert(r.clone(), self.page_touch_seq);
+    }
+
+fn evict_page_map(
+    pages: &mut HashMap<Route, Arc<Page>>,
+    touched: &mut HashMap<Route, u64>,
+    current: &Route,
+    ctx_uri: &str,
+) {
+    const MAX_MEMORY_PAGES: usize = 14;
+    if pages.len() <= MAX_MEMORY_PAGES {
+        return;
+    }
+    let is_pinned = |r: &Route| {
+        r == current
+            || matches!(r, Route::Home(f) if f.is_empty())
+            || matches!(r, Route::Library(f) if f.is_empty())
+            || *r == Route::Profile
+            || r.uri() == LIKED
+            || (!ctx_uri.is_empty() && r.uri() == ctx_uri)
+    };
+    let mut candidates: Vec<(u64, Route)> = pages
+        .keys()
+        .filter(|r| !is_pinned(r))
+        .map(|r| (touched.get(r).copied().unwrap_or(0), r.clone()))
+        .collect();
+    candidates.sort_by_key(|(seq, _)| *seq);
+    let to_remove = pages.len().saturating_sub(MAX_MEMORY_PAGES);
+    for (_, route) in candidates.into_iter().take(to_remove) {
+        pages.remove(&route);
+        touched.remove(&route);
+    }
+}
+
+    pub fn evict_pages(&mut self) {
+        Self::evict_page_map(&mut self.pages, &mut self.page_touched, &self.route, &self.audio.context_uri);
+    }
+
     pub fn switch(&mut self, r: Route) {
         self.v.menu = None;
         self.v.strip_drag = None;
@@ -1009,7 +1057,12 @@ impl Desk {
             self.jobs.cache(false)
         }
         self.ensure(&r);
+        self.touch_page(&r);
         self.route = r;
+        if self.route == Route::Listening {
+            self.v.listening.ensure_loaded();
+        }
+        self.evict_pages();
         if matches!(self.route, Route::LikedBy(_)) {
             self.refresh_playlist_if_stale(&Route::item(LIKED));
         } else if is_refreshable_playlist(&self.route) {
@@ -1098,6 +1151,11 @@ impl Desk {
         })
     }
     pub fn history_back(&mut self) {
+        // Now Playing sits above the current route and owns the first Back.
+        if self.v.expanded {
+            self.close_stage();
+            return;
+        }
         let Some(r) = self.v.past.pop() else {
             return;
         };
@@ -1386,6 +1444,11 @@ impl Desk {
             return false;
         }
         self.v.remote_tracks.insert(track.uri.clone(), track.clone());
+        // Guests of some Jams may only add to what plays.
+        if self.v.jam.session.as_ref().is_some_and(|s| s.queue_only_mode && !s.is_session_owner) {
+            self.connect.queue(&id, &track.uri, false);
+            return true;
+        }
         self.connect.play(&id, label, uri, tracks, index, 0, shuffle);
         true
     }
@@ -1521,14 +1584,23 @@ impl Desk {
             return;
         }
         let Some(cluster) = &self.v.connect.cluster else { return };
-        let from = cluster.active_device_id.clone();
+        let local_id = self.v.connect.local_id.clone();
+        let from = if !cluster.active_device_id.is_empty() {
+            cluster.active_device_id.clone()
+        } else if self.local.is_playing() {
+            local_id.clone()
+        } else {
+            String::new()
+        };
         if to.is_empty() || from == to {
             return;
         }
-        if from.is_empty() {
-            // Nothing played for a while, so Spotify has nothing to move. The song here goes on there.
+        // Nothing played for a while, so Spotify has nothing to move. The song here goes on there.
+        // A speaker that sleeps only wakes up for the request below.
+        let sleeps = cluster.devices.iter().any(|d| d.id == to && d.kind == connect::DeviceKind::Speaker);
+        if from.is_empty() && !sleeps {
             let song = self.local.now_playing.clone();
-            if to == self.v.connect.local_id {
+            if to == local_id {
                 if song.is_some() {
                     self.player.send(PlayerCommand::SetPaused(false))
                 }
@@ -1543,7 +1615,8 @@ impl Desk {
             }
             return;
         }
-        if from == self.v.connect.local_id
+        if !from.is_empty()
+            && from == self.v.connect.local_id
             && self
                 .local
                 .now_playing
@@ -1558,6 +1631,8 @@ impl Desk {
         }
         let paused = if from == self.v.connect.local_id {
             self.local.paused || !self.local.is_playing()
+        } else if from.is_empty() {
+            false
         } else {
             cluster.player.is_paused || !cluster.player.is_active_playing()
         };
@@ -1970,6 +2045,15 @@ impl Desk {
     }
     pub fn sync_tray(&mut self) {
         let a = &self.audio;
+        #[cfg(windows)]
+        {
+            let liked = a
+                .now_playing
+                .as_ref()
+                .filter(|t| t.uri.starts_with("spotify:track:"))
+                .map(|t| self.saved(&t.uri));
+            tray::thumbnail::liked(liked);
+        }
         let tip = match a.now_playing.as_ref().filter(|_| a.playing || a.paused) {
             Some(t) => {
                 let artists = t.artist_names.trim();
@@ -2020,6 +2104,25 @@ impl Desk {
             .play_context(label.into(), uri.into(), tracks, start);
         if shuffle {
             self.player.set_shuffle(true)
+        }
+        if uri.starts_with("spotify:artist:") && !self.v.offline {
+            if let Some(Page::Artist(a)) = self.pages.get(&Route::item(uri)).map(AsRef::as_ref) {
+                let mut releases = Vec::new();
+                let mut seen = HashSet::new();
+                for card in a
+                    .albums
+                    .iter()
+                    .chain(a.singles.iter())
+                    .chain(a.compilations.iter())
+                {
+                    if card.uri.starts_with("spotify:album:") && seen.insert(card.uri.clone()) {
+                        releases.push(card.uri.clone());
+                    }
+                }
+                if !releases.is_empty() {
+                    self.jobs.load_artist_discography(uri.to_owned(), releases);
+                }
+            }
         }
     }
     pub fn single(&mut self, t: &Track) {
@@ -2272,6 +2375,13 @@ impl Desk {
         self.track_transition(ctx, &display);
         self.audio = self.apply_upnp_display(&display);
         self.tick_listening();
+        if !cfg!(any(test, feature = "lab")) {
+            self.discord.sync(
+                self.extra.discord_rpc && !self.extra.private_session,
+                &self.extra.discord_app_id,
+                &self.audio,
+            );
+        }
         self.tick_output_profile();
         self.tick_everyday(ctx);
         self.discover_tick(ctx);
@@ -2402,10 +2512,14 @@ impl Desk {
             .unwrap_or_default();
         if uri != self.movie.uri {
             self.movie.clear(ctx);
+            self.movie.external = false;
             self.movie.uri = uri.to_owned();
             if !cfg!(windows) || !uri.starts_with("spotify:track:") {
                 self.movie.available = Some(false);
             }
+        }
+        if self.movie.external {
+            return;
         }
         let can_canvas =
             cfg!(windows) && uri.starts_with("spotify:track:") && !ctx.software_renderer();
@@ -2447,16 +2561,47 @@ impl Desk {
             }
         }
     }
+    pub fn set_private_session(&mut self, on: bool) {
+        if self.extra.private_session == on {
+            return;
+        }
+        self.extra.private_session = on;
+        self.connect.set_private_session(on);
+        self.history_log.enable(!self.extra.no_history && !on);
+        let local_on = !self.extra.no_local_history && !on;
+        self.player.send(PlayerCommand::SetLocalHistory(local_on));
+        let recent = if local_on {
+            self.v.listening.recent()
+        } else {
+            self.v.listening.checkpoint();
+            Vec::new()
+        };
+        self.player.send(PlayerCommand::SetRecentTracks(recent));
+        self.save();
+    }
+
     /// Runs what was pressed in other windows, and takes or frees the keys when the setting changed.
     pub fn pump_hotkeys(&mut self, ctx: &mut Context) {
         if !self.extra.hotkeys {
             self.hotkeys = None;
-            self.v.hotkeys_tried = false
-        } else if !self.v.hotkeys_tried && ctx.time > 0.25 {
-            self.v.hotkeys_tried = true;
-            self.hotkeys = hotkeys::Hotkeys::start(ctx.waker())
+            self.v.hotkeys_tried = false;
+        } else {
+            let config = self.extra.hotkey_config;
+            let stale = self.hotkeys.as_ref().is_some_and(|h| h.config != config);
+            if stale {
+                self.hotkeys = None;
+                self.v.hotkeys_tried = false;
+            }
+            if !self.v.hotkeys_tried && ctx.time > 0.25 {
+                self.v.hotkeys_tried = true;
+                self.hotkeys = hotkeys::Hotkeys::start(ctx.waker(), config);
+            }
         }
+        let mut actions = Vec::new();
         while let Some(hotkey) = self.hotkeys.as_ref().and_then(|h| h.next()) {
+            actions.push(hotkey);
+        }
+        for hotkey in actions {
             use hotkeys::Hotkey::*;
             match hotkey {
                 Toggle => self.toggle(),
@@ -2464,6 +2609,33 @@ impl Desk {
                 Previous => self.skip(-1),
                 Louder => self.set_volume_active((self.audio.volume + 0.05).min(1.)),
                 Quieter => self.set_volume_active((self.audio.volume - 0.05).max(0.)),
+                Like => {
+                    if let Some(track) = self.audio.now_playing.clone() {
+                        self.like(ctx, &track);
+                    }
+                }
+                SeekBack => self.seek_by(ctx, -10_000),
+                SeekForward => self.seek_by(ctx, 10_000),
+                MiniPlayer => {
+                    if self.can_mini_player() {
+                        self.v.mini_toggle_requested = true;
+                    }
+                }
+                PitchDown | PitchUp => {
+                    let delta = if matches!(hotkey, PitchUp) { 1.0 } else { -1.0 };
+                    let next = (self.extra.pitch_semitones_sanitized() + delta)
+                        .round()
+                        .clamp(-12., 12.);
+                    if (next - self.extra.pitch_semitones).abs() > 0.01 {
+                        self.extra.pitch_semitones = next;
+                        self.player.equalizer().configure(self.extra.eq_config());
+                        self.save();
+                        ctx.toast(
+                            Some(Icon::Sliders),
+                            &tf("Pitch: {st} st", &[("st", &format!("{next:+.0}"))]),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2486,6 +2658,26 @@ impl Desk {
     }
     pub fn windows(&mut self, win: Option<&Window>, now: f64) {
         let Some(w) = win else { return };
+        let title = match self
+            .audio
+            .now_playing
+            .as_ref()
+            .filter(|_| self.audio.is_playing())
+        {
+            Some(t) => {
+                let artists = t.artist_names.trim();
+                if artists.is_empty() {
+                    t.title.clone()
+                } else {
+                    format!("{artists} - {}", t.title)
+                }
+            }
+            None => "Mystify".into(),
+        };
+        if self.v.last_window_title != title {
+            w.set_title(&title);
+            self.v.last_window_title = title;
+        }
         self.desktop.set_window(w);
         if self.extra.no_keys {
             self.media = None;
@@ -2602,5 +2794,38 @@ mod tests {
         assert_eq!(track.artist_names, "Custom Artist");
         assert_eq!(track.album.as_ref().map(|a| a.name.as_str()), Some("Discovery"));
         assert_eq!(track.duration_ms, 320_000);
+    }
+
+    #[test]
+    fn evict_pages_keeps_pinned_routes_and_caps_total() {
+        use crate::{HashMap, Page, Route, Arc, LIKED};
+        let mut pages: HashMap<Route, Arc<Page>> = HashMap::new();
+        let mut touched: HashMap<Route, u64> = HashMap::new();
+        for route in [
+            Route::home(),
+            Route::library(),
+            Route::Profile,
+            Route::item(LIKED),
+        ] {
+            pages.insert(route.clone(), Arc::new(Page::Files(Vec::new())));
+            touched.insert(route, 1);
+        }
+        let current = Route::item("spotify:album:current");
+        pages.insert(current.clone(), Arc::new(Page::Files(Vec::new())));
+        touched.insert(current.clone(), 2);
+        for i in 0..20 {
+            let r = Route::item(&format!("spotify:album:{i}"));
+            pages.insert(r.clone(), Arc::new(Page::Files(Vec::new())));
+            touched.insert(r, 10 + i);
+        }
+        super::Desk::evict_page_map(&mut pages, &mut touched, &current, "spotify:playlist:playing");
+        assert_eq!(pages.len(), 14);
+        assert!(pages.contains_key(&Route::home()));
+        assert!(pages.contains_key(&Route::library()));
+        assert!(pages.contains_key(&Route::Profile));
+        assert!(pages.contains_key(&Route::item(LIKED)));
+        assert!(pages.contains_key(&current));
+        assert!(!pages.contains_key(&Route::item("spotify:album:0")));
+        assert!(pages.contains_key(&Route::item("spotify:album:19")));
     }
 }

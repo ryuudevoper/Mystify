@@ -150,7 +150,67 @@ pub fn snap_fullscreen(_w: &Window) {}
 /// Full screen goes without the toolbar: there it would lie over the page.
 #[cfg(target_os = "macos")]
 pub fn native_frame(w: &Window, enabled: bool) {
+    zoom_on_double_click();
     title_bar(w, true, enabled)
+}
+
+/// What a double click on the title bar does, from `AppleActionOnDoubleClick` in System Settings.
+#[cfg(target_os = "macos")]
+fn double_click_action(setting: Option<&str>) -> Option<Action> {
+    match setting {
+        Some("None") => None,
+        Some("Minimize") => Some(Action::Minimize),
+        // Unset, "Maximize", and "Fill".
+        _ => Some(Action::Maximize),
+    }
+}
+
+/// The system does not zoom a window whose page lies under the title bar, so do it here.
+/// The mini player has an ordinary title bar and is left alone.
+#[cfg(target_os = "macos")]
+fn zoom_on_double_click() {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWindowButton, NSWindowStyleMask};
+    use objc2_foundation::{ns_string, NSUserDefaults};
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    ONCE.call_once(|| {
+        let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let pass = event.as_ptr();
+            let event = unsafe { event.as_ref() };
+            if event.clickCount() != 2 {
+                return pass;
+            }
+            let Some(window) = event.window(mtm) else {
+                return pass;
+            };
+            let mask = window.styleMask();
+            if !mask.contains(NSWindowStyleMask::FullSizeContentView) || mask.contains(NSWindowStyleMask::FullScreen) {
+                return pass;
+            }
+            let (p, page) = (event.locationInWindow(), window.contentLayoutRect());
+            let lights = window
+                .standardWindowButton(NSWindowButton::ZoomButton)
+                .map_or(0., |b| b.frame().origin.x + b.frame().size.width);
+            if p.y < page.origin.y + page.size.height || p.x <= lights {
+                return pass;
+            }
+            let setting = NSUserDefaults::standardUserDefaults()
+                .stringForKey(ns_string!("AppleActionOnDoubleClick"))
+                .map(|s| s.to_string());
+            match double_click_action(setting.as_deref()) {
+                Some(Action::Minimize) => window.miniaturize(None),
+                Some(_) => window.zoom(None),
+                None => {}
+            }
+            // Kept from the window, so the system can never zoom it back.
+            std::ptr::null_mut()
+        });
+        // Stays for the life of the app: the monitor is only removed on request.
+        let _ = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler) };
+    });
 }
 
 /// The controls of the mini player reach into the corners, so it keeps an ordinary title bar.
@@ -663,6 +723,16 @@ mod tests {
             frame_at(&mut c, 2., true, &[E::SecondaryDown]),
             Some(Action::Menu(vec2(320., 30.)))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn title_bar_double_click_follows_the_system_setting() {
+        for setting in [None, Some("Maximize"), Some("Fill")] {
+            assert_eq!(double_click_action(setting), Some(Action::Maximize));
+        }
+        assert_eq!(double_click_action(Some("Minimize")), Some(Action::Minimize));
+        assert_eq!(double_click_action(Some("None")), None);
     }
 
     #[test]

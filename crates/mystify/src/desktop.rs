@@ -287,10 +287,10 @@ mod tests {
         let mut prefs = Extras::default();
         for (graphics, eco, lighter, micros, limit) in [
             (Graphics::Maximum, false, false, 50_000, FpsLimit::Adaptive),
-            (Graphics::Medium, false, true, 50_000, FpsLimit::Fps60),
-            (Graphics::Off, false, false, 50_000, FpsLimit::Fps60),
+            (Graphics::Medium, false, true, 50_000, FpsLimit::Adaptive),
+            (Graphics::Off, false, false, 50_000, FpsLimit::Adaptive),
             (Graphics::Maximum, true, true, 100_000, FpsLimit::Adaptive),
-            (Graphics::Medium, true, true, 100_000, FpsLimit::Fps60),
+            (Graphics::Medium, true, true, 100_000, FpsLimit::Adaptive),
         ] {
             prefs.graphics = graphics;
             prefs.eco = eco;

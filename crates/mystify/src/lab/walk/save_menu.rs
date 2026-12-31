@@ -41,6 +41,30 @@ async fn a_heart_shows_where_the_song_is() {
     }
 }
 
+/// A song that is not liked still shows that it is in a playlist, before any menu was opened.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn a_song_shows_that_it_is_in_a_playlist() {
+    for (skin, tag) in [(Skin::Glass, "glass"), (Skin::Spotify, "flat")] {
+        let mut w = Walk::new(NORMAL).await;
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        w.go(list("m_road")).await;
+        w.wait().await;
+        let song = w.desk().v.right_targets.iter().find_map(|(_, m)| match m { menus::Menu::Song(t, _) => Some(t.clone()), _ => None }).unwrap();
+        w.desk().v.membership.insert(song.uri.clone(), false);
+        w.wait().await;
+        assert!(!w.desk().saved(&song.uri) && w.desk().in_playlist(&song.uri), "{tag}");
+        let marks: Vec<Vec2> = w.host.ctx.access_nodes().iter().filter(|n| n.value.as_deref() == Some(tr("Added to playlist"))).map(|n| n.rect.center()).collect();
+        assert_eq!(marks.len(), 1, "{tag}: only the song that is not liked");
+        w.save(&format!("157-{tag}-in-playlist"));
+        if skin == Skin::Spotify {
+            w.press(marks[0]);
+            w.wait().await;
+            assert!(w.desk().v.save_menu.is_some(), "the check opens the menu");
+        }
+    }
+}
+
 /// The sidebar has the same names, so it has to be the one in the menu.
 fn tick_kitchen(w: &mut Walk) {
     let named: Vec<Vec2> = w.host.ctx.access_nodes().iter().filter(|n| n.label == "Kitchen radio").map(|n| n.rect.center()).collect();

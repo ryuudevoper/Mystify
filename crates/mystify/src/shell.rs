@@ -185,7 +185,7 @@ impl Desk {
         let command = |ctx: &mut Context, k: Key| {
             let keys = &mut ctx.input.keys;
             let count = keys.len();
-            keys.retain(|(key, m)| !(*key == k && m.command));
+            keys.retain(|(key, m)| !(*key == k && m.command && !m.shift && !m.alt));
             keys.len() != count
         };
         if (self.editing_mix() || self.mixer.confirm.is_some()) && css::spotify() {
@@ -277,6 +277,12 @@ impl Desk {
                 self.v.mini_requested = true;
                 return;
             }
+            let before_l = ctx.input.keys.len();
+            ctx.input.keys.retain(|(key, m)| !(*key == Key::Char('l') && m.command && m.shift));
+            if ctx.input.keys.len() != before_l {
+                self.v.mini_lyrics_bar_requested = true;
+                return;
+            }
         }
         let shift = |ctx: &mut Context, k: Key| {
             let keys = &mut ctx.input.keys;
@@ -301,7 +307,7 @@ impl Desk {
         let plain = |ctx: &mut Context, k: Key| {
             let keys = &mut ctx.input.keys;
             let count = keys.len();
-            keys.retain(|(key, m)| !(*key == k && !m.command && !m.alt));
+            keys.retain(|(key, m)| !(*key == k && !m.command && !m.alt && !m.shift));
             keys.len() != count
         };
         if plain(ctx, Key::Char('l')) {
@@ -341,6 +347,7 @@ impl Desk {
     }
     /// Starts a frame: shortcuts and the release notes. Returns whether the notes are up.
     fn begin(&mut self, ctx: &mut Context) -> bool {
+        ctx.scroll_speed = self.extra.scroll_speed();
         if let Some(percent) = display::zoom_input(ctx, self.extra.percent()) {
             self.set_zoom(ctx, percent);
         }
@@ -414,10 +421,15 @@ impl Desk {
             ctx,
             wall.filter(|_| !self.extra.plain),
             g,
-            hint.or(color).unwrap_or(0x9a60ac),
+            if self.v.expanded {
+                self.v.dynamic_cover_color.map(Color::to_hex).unwrap_or(0x181818)
+            } else {
+                hint.or(color).unwrap_or(0x9a60ac)
+            },
             self.look.light,
             motion,
             self.extra.moving_background_style,
+            self.v.expanded && !css::light(),
         );
     }
     fn in_lyrics_or_fullscreen(&self) -> bool {
@@ -473,7 +485,14 @@ impl Desk {
             .audio
             .now_playing
             .as_ref()
-            .map(|t| self.cover_color(Some((&t.art, t.color))));
+            .map(|t| {
+                if self.v.expanded && !css::light() {
+                    // Page and catalog colors can be unrelated to the actual cover.
+                    stage_color(self.art.color(&t.art).or(t.color).unwrap_or(0x181818))
+                } else {
+                    self.cover_color(Some((&t.art, t.color)))
+                }
+            });
         match (self.v.dynamic_cover_color, target_cover) {
             (Some(cur), Some(goal)) if !ctx.theme.reduce_motion => {
                 let next = cur.lerp(goal, (ctx.dt * 5.0).clamp(0.06, 1.0));
@@ -669,7 +688,10 @@ impl Desk {
             self.library_edge(ctx, shelf, edge.filter(|_| hover_t > 0.98), room);
         }
         let finder = expand < 0.5;
-        let field = rect(page.center().x - page.width().min(560.) * 0.5, top, page.width().min(560.), 44.);
+        // While the panel at the right is closed, the button that opens it keeps its corner.
+        let opener = rect(page.right() - 44., top, 44., 44.);
+        let field_w = (page.width() - 2. * (44. + gap) * (1. - pane)).min(560.);
+        let field = rect(page.center().x - field_w * 0.5, top, field_w, 44.);
         let inset = if finder { field.bottom() + 16. } else { top + GUTTER };
         if finder {
             Panel::new("finder", field).padding(4.).corner(Corner::Capsule).show(ctx, |ui| {
@@ -678,6 +700,22 @@ impl Desk {
                 self.search_box(ui, field.width() - 8., tr("Search Mystify"));
                 ui.opacity = opacity;
             });
+            if !side_open {
+                Panel::new("inspector-open", opener).padding(0.).corner(Corner::Capsule).presence(1. - pane).show(ctx, |ui| {
+                    let r = side_button(ui, "open", ui.available().shrink(4.), Icon::SidebarRight, tr("Open panel"));
+                    if r.hovered {
+                        tooltip(ui.ctx, r.id, r.rect, tr("Open panel"))
+                    }
+                    if r.clicked() {
+                        // Lyrics that already fill the page need no second place.
+                        self.v.pane = match self.v.last_pane {
+                            Pane::None => Pane::Queue,
+                            Pane::Lyrics if self.v.lyrics_open => Pane::Queue,
+                            pane => pane,
+                        }
+                    }
+                });
+            }
         }
         let bar_w = lerp(page.width().min(PLAYER), whole, wide);
         let small = bar_w < playback::COMPACT_BAR;
@@ -691,19 +729,23 @@ impl Desk {
             if finder { field } else { Rect::default() },
             if list_find { list_find_rect } else { Rect::default() },
             if auto_hide && hover_t > 0.05 { shelf } else { Rect::default() },
+            if finder && !side_open { opener } else { Rect::default() },
         ];
         let glass_lyrics = self.v.lyrics_open && expand < 0.5;
         if let (true, Some(song)) = (glass_lyrics, self.audio.now_playing.clone()) {
+            // The bar gets its second row at once, the lines make room for it smoothly.
+            let bar_room = ctx.animate(Id::new("glass-lyrics-bar"), bar_h, SLIDE);
             let lyrics_box = Rect {
                 min: vec2(page.left(), inset),
-                max: vec2(page.right(), (bar.top() - 12.).max(inset + 120.)),
+                max: vec2(page.right(), (bar.bottom() - bar_room - 12.).max(inset + 120.)),
             };
             region(ctx, "glass-lyrics-page", lyrics_box, |ui| {
                 ui.opacity = (1. - expand * 2.).max(0.) * lang_alpha;
                 if self.living() {
                     self.living_wash(ui, lyrics_box, t.radius, false, 1.)
                 }
-                let pad = if lyrics_box.width() < 700. { 16. } else { 44. };
+                // Without steps, as the panels at the sides slide.
+                let pad = (lyrics_box.width() * 0.06).clamp(16., 44.);
                 self.verse(ui, lyrics_box.shrink2(vec2(pad, 8.)), &song, self.audio.position_ms, lyrics_box.width() >= 640.);
                 if icon(ui, "close-glass-lyrics", sub(lyrics_box, lyrics_box.width() - 40., 4., 36., 36.), Icon::Close, tr("Close panel"), false) {
                     self.v.lyrics_open = false;
@@ -1503,22 +1545,50 @@ impl Desk {
             }
         }
     }
-    /// The listener's picture, which opens the settings.
+    /// The listener's picture, which opens the settings. Right-click toggles Private session.
     pub fn me(&mut self, ui: &mut Ui, a: Rect) {
-        let (r, h) = hit(ui, "me", a, tr("Profile and settings"));
+        let label = if self.extra.private_session {
+            tr("Private session · Click for settings, right-click to turn off")
+        } else {
+            tr("Profile and settings · Right-click for Private session")
+        };
+        let (r, h) = hit(ui, "me", a, label);
         let art = match self.pages.get(&Route::Profile).map(AsRef::as_ref) {
             Some(Page::Profile(p)) => p.avatar.clone(),
             _ => ImageSet::default(),
         };
         self.cover(ui, a, &art, true, Icon::User);
         let on = self.route == Route::Settings;
-        ui.painter().stroke(a.expand(2.), Corner::Capsule, 1.5, tone(h * 0.8).lerp(accent_color(), on as u8 as f32));
-        if r.hovered && self.v.rail {
-            beside(ui, r.id, a, tr("Profile and settings"))
-        } else if r.hovered {
-            tooltip(ui.ctx, r.id, a, tr("Profile and settings"))
+        let ring = if self.extra.private_session {
+            Color::hex(0x4ea1ff)
+        } else {
+            tone(h * 0.8).lerp(accent_color(), on as u8 as f32)
+        };
+        ui.painter().stroke(a.expand(2.), Corner::Capsule, if self.extra.private_session { 2. } else { 1.5 }, ring);
+        if self.extra.private_session {
+            let dot = Rect::from_center_size(vec2(a.right() - 2., a.bottom() - 2.), Vec2::splat(11.));
+            let mut p = ui.painter();
+            p.fill(dot.expand(1.5), Corner::Capsule, Color::hex(0x0c0d14));
+            p.fill(dot, Corner::Capsule, Color::hex(0x4ea1ff));
+            p.icon(dot.center(), 7.5, Icon::Eye, Color::hex(0x090d16));
         }
-        if r.clicked() {
+        if r.hovered && self.v.rail {
+            beside(ui, r.id, a, label)
+        } else if r.hovered {
+            tooltip(ui.ctx, r.id, a, label)
+        }
+        if r.secondary_clicked {
+            let next = !self.extra.private_session;
+            self.set_private_session(next);
+            ui.ctx.toast(
+                Some(Icon::Eye),
+                if next {
+                    tr("Private session enabled")
+                } else {
+                    tr("Private session disabled")
+                },
+            );
+        } else if r.clicked() {
             if self.route != Route::Settings {
                 self.v.next_transition = Some(Transition::SlideX(1.0));
             }
@@ -1618,5 +1688,18 @@ mod tests {
             recent_item_menu_with(&album_item, Track::default),
             Some(menus::Menu::Details(uri, name, false)) if uri == "spotify:album:123" && name == "Record"
         ));
+    }
+
+    #[test]
+    fn shift_l_does_not_collide_with_plain_lyrics_shortcut() {
+        use rust_glass::input::Modifiers;
+        let is_plain = |k: Key, m: Modifiers, target: Key| k == target && !m.command && !m.alt && !m.shift;
+        let is_cmd = |k: Key, m: Modifiers, target: Key| k == target && m.command && !m.shift && !m.alt;
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let cmd_shift = Modifiers { command: true, shift: true, ..Default::default() };
+        assert!(!is_plain(Key::Char('l'), shift, Key::Char('l')));
+        assert!(is_plain(Key::Char('l'), Modifiers::default(), Key::Char('l')));
+        assert!(!is_cmd(Key::Char('k'), cmd_shift, Key::Char('k')));
+        assert!(is_cmd(Key::Char('k'), Modifiers { command: true, ..Default::default() }, Key::Char('k')));
     }
 }

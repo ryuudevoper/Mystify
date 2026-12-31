@@ -12,6 +12,38 @@ pub(super) fn valid_id(id: &str) -> bool {
     id.len() == 22 && id.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// True only for real Spotify context URIs that Connect players and Jam hosts can resolve.
+pub(super) fn is_connect_context(uri: &str) -> bool {
+    if uri.is_empty()
+        || uri.starts_with("spotify:mystify:")
+        || uri.starts_with("spotify:search:")
+        || uri.starts_with("spotify:local:")
+        || uri == "spotify:collection"
+    {
+        return false;
+    }
+    if uri.starts_with("spotify:station:") || uri.starts_with("spotify:list:jam-list:") {
+        return true;
+    }
+    if let Some(rest) = uri.strip_prefix("spotify:user:") {
+        return rest
+            .strip_suffix(":collection")
+            .is_some_and(|u| !u.is_empty());
+    }
+    let Some((kind, id)) = uri.rsplit_once(':') else {
+        return false;
+    };
+    matches!(
+        kind,
+        "spotify:playlist"
+            | "spotify:album"
+            | "spotify:artist"
+            | "spotify:show"
+            | "spotify:track"
+            | "spotify:episode"
+    ) && valid_id(id)
+}
+
 fn provided(track: &Track, provider: &str, index: usize) -> ProvidedTrack {
     let mut metadata = HashMap::from([
         ("title".into(), track.title.clone()),
@@ -187,6 +219,14 @@ impl Publisher {
         self.dirty = true;
     }
 
+    pub fn set_private_session(&mut self, on: bool) {
+        let info = self.request.device.mut_or_insert_default().device_info.mut_or_insert_default();
+        if info.is_private_session != on {
+            info.is_private_session = on;
+            self.dirty = true;
+        }
+    }
+
     /// Another device started something here. `before` is the player as it was until then.
     pub fn activate(&mut self, before: Arc<PlayerState>) {
         self.yielding = false;
@@ -318,9 +358,7 @@ impl Publisher {
                 r.has_been_playing_for_ms = r.has_been_playing_for_ms.saturating_add(elapsed);
             }
             p.timestamp = r.client_side_timestamp as i64;
-            p.context_uri = if s.context_uri.starts_with("spotify:")
-                && !s.context_uri.starts_with("spotify:local")
-            {
+            p.context_uri = if is_connect_context(&s.context_uri) {
                 s.context_uri.clone()
             } else {
                 t.uri.clone()
@@ -422,6 +460,30 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_session_marks_dirty_and_updates_device_info() {
+        let s = Arc::new(PlayerState {
+            now_playing: Some(Track {
+                uri: "spotify:track:3zOYmiNOuyDL0ClxJcEJ0T".into(),
+                ..Default::default()
+            }),
+            playing: true,
+            ..Default::default()
+        });
+        let mut state = Publisher::new("desk", s.clone());
+        assert!(!state.request.device.device_info.is_private_session);
+        assert!(state.update(s.clone()));
+        assert!(!state.update(s.clone()));
+        state.set_private_session(true);
+        assert!(state.request.device.device_info.is_private_session);
+        assert!(state.update(s.clone()));
+        assert!(state.request.device.device_info.is_private_session);
+        assert!(!state.update(s.clone()));
+        state.set_private_session(false);
+        assert!(state.update(s));
+        assert!(!state.request.device.device_info.is_private_session);
+    }
 
     #[test]
     fn narration_keeps_connect_active_without_sharing_the_transcript() {
@@ -663,5 +725,35 @@ mod tests {
         let q = state.request.device.player_state.playback_quality.as_ref().unwrap();
         assert_eq!((q.bitrate_level, q.hifi_status, q.playing_bit_depth), (6, 2, 24));
         assert_eq!(q.playing_sample_rate_hz, 96_000);
+    }
+
+    #[test]
+    fn connect_context_rejects_internal_uris_and_falls_back_to_track() {
+        assert!(is_connect_context("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"));
+        assert!(is_connect_context("spotify:album:3zOYmiNOuyDL0ClxJcEJ0T"));
+        assert!(is_connect_context("spotify:artist:3zOYmiNOuyDL0ClxJcEJ0T"));
+        assert!(is_connect_context("spotify:show:3zOYmiNOuyDL0ClxJcEJ0T"));
+        assert!(is_connect_context("spotify:user:alice:collection"));
+        assert!(is_connect_context("spotify:list:jam-list:abc123"));
+        assert!(is_connect_context("spotify:station:track:abc"));
+        assert!(!is_connect_context("spotify:mystify:radio:123"));
+        assert!(!is_connect_context("spotify:search:hello"));
+        assert!(!is_connect_context("spotify:collection"));
+        assert!(!is_connect_context("spotify:local:artist:album:title:123"));
+        assert!(!is_connect_context(""));
+
+        let track_uri = "spotify:track:3zOYmiNOuyDL0ClxJcEJ0T";
+        let s = PlayerState {
+            context_uri: "spotify:mystify:recommendations".into(),
+            now_playing: Some(Track {
+                uri: track_uri.into(),
+                ..Default::default()
+            }),
+            playing: true,
+            ..Default::default()
+        };
+        let mut state = Publisher::new("desk", Arc::new(PlayerState::default()));
+        assert!(state.update(Arc::new(s)));
+        assert_eq!(state.request.device.player_state.context_uri, track_uri);
     }
 }

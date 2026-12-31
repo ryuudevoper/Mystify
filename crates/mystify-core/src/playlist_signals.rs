@@ -4,7 +4,6 @@
 //! the playlist on Spotify. These are not filters over the songs already loaded locally.
 
 use crate::{ApiClient, SpotifyError};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use mystify_proto::endpoints::{PATH_PLAYLIST_V2, SPCLIENT_BASE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -85,13 +84,11 @@ fn signal_request(uri: &str, identifier: &str) -> Result<(String, Value), Spotif
             body: "invalid playlist session control".into(),
         });
     }
-    // The web player sends a playlist signal using the enhance lens. The data
-    // is a protobuf LensSignalData with field 1 (lensIdentifier) = "enhance".
-    let mut data = Vec::new();
-    crate::proto::field_string(&mut data, 1, "enhance");
+    // No lens here: with "enhance" Spotify answers 200 with Smart Shuffle songs mixed
+    // in, and leaves the choice itself unapplied.
     Ok((
-        format!("{SPCLIENT_BASE}{PATH_PLAYLIST_V2}{id}/signals?spotify-apply-lenses=enhance"),
-        json!({ "emittedSignals": [{ "identifier": identifier, "data": STANDARD.encode(data) }] }),
+        format!("{SPCLIENT_BASE}{PATH_PLAYLIST_V2}{id}/signals?format=json"),
+        json!({ "emittedSignals": [{ "identifier": identifier }] }),
     ))
 }
 
@@ -203,14 +200,11 @@ mod tests {
     }
 
     #[test]
-    fn emits_the_offered_identifier_and_enhance_lens_for_select_and_reset() {
+    fn emits_only_the_offered_identifier_for_select_and_reset() {
         for identifier in [INDIE, RESET_SIGNAL] {
             let (url, body) = signal_request(URI, identifier).unwrap();
-            assert_eq!(url, "https://spclient.wg.spotify.com/playlist/v2/playlist/37i9dQZEVXcJZyENOWUFo7/signals?spotify-apply-lenses=enhance");
-            assert_eq!(
-                body,
-                json!({ "emittedSignals": [{ "identifier": identifier, "data": "CgdlbmhhbmNl" }] })
-            );
+            assert_eq!(url, "https://spclient.wg.spotify.com/playlist/v2/playlist/37i9dQZEVXcJZyENOWUFo7/signals?format=json");
+            assert_eq!(body, json!({ "emittedSignals": [{ "identifier": identifier }] }));
         }
         for uri in [
             "spotify:track:37i9dQZEVXcJZyENOWUFo7",

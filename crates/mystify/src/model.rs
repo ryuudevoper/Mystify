@@ -24,6 +24,8 @@ pub enum Route {
     Settings,
     /// Extensions gallery (`""`) or a single extension's detail page (`"<file>"`).
     Extensions(String),
+    /// A custom native page registered by an extension via `Mystify.pages`.
+    CustomPage(String),
     Profile,
     Lyrics(String),
     User(String),
@@ -48,7 +50,7 @@ impl Route {
     }
     /// Whether it shows a [`Page`] that has to be loaded. The others draw what the app knows.
     pub fn loads(&self) -> bool {
-        !matches!(self, Self::Settings | Self::Listening | Self::Discover | Self::Extensions(_) | Self::LikedBy(_))
+        !matches!(self, Self::Settings | Self::Listening | Self::Discover | Self::Extensions(_) | Self::CustomPage(_) | Self::LikedBy(_))
     }
     pub fn uri(&self) -> &str {
         match self {
@@ -92,6 +94,7 @@ impl Route {
             Self::Discover => "Discover",
             Self::Settings => "Settings",
             Self::Extensions(_) => "Extensions",
+            Self::CustomPage(_) => "CustomPage",
             Self::Profile => "Profile",
             Self::Lyrics(_) => "Lyrics",
             Self::User(_) => "User",
@@ -406,9 +409,10 @@ pub enum ExtensionsView {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FpsLimit {
-    #[default]
     Fps60,
     Fps90,
+    /// As often as the display refreshes.
+    #[default]
     #[serde(alias = "Monitor")]
     Adaptive,
 }
@@ -623,11 +627,7 @@ impl Extras {
     }
 
     pub fn frame_limit(&self) -> FpsLimit {
-        self.fps_limit.unwrap_or(if self.graphics != Graphics::Maximum {
-            FpsLimit::Fps60
-        } else {
-            FpsLimit::Adaptive
-        })
+        self.fps_limit.unwrap_or_default()
     }
 
     pub const MAX_TRACK_OFFSET_MS: i32 = 30_000;
@@ -692,12 +692,19 @@ impl PlaylistSortSetting {
         }
     }
 
-    /// Start a column in its usual direction, or reverse the active column.
-    pub fn click_header(self, key: PlaylistSort) -> Self {
-        if self.key == key {
+    /// The order a list has before anything is sorted. New likes come first.
+    pub fn original(liked: bool) -> Self {
+        if liked { Self::new(PlaylistSort::Added) } else { Self::default() }
+    }
+
+    /// Start a column in its usual direction, then reverse it, then go back to `original`.
+    pub fn click_header(self, key: PlaylistSort, original: Self) -> Self {
+        if self.key != key {
+            Self::new(key)
+        } else if self.desc == key.default_desc() {
             Self { key, desc: !self.desc }
         } else {
-            Self::new(key)
+            original
         }
     }
 }
@@ -1143,12 +1150,14 @@ pub enum CoverShape {
     #[default]
     Rounded,
     Circle,
+    Square,
 }
 
 impl CoverShape {
-    pub const ALL: [(Self, &'static str); 2] = [
+    pub const ALL: [(Self, &'static str); 3] = [
         (Self::Circle, "Circle"),
         (Self::Rounded, "Rounded"),
+        (Self::Square, "Square"),
     ];
 }
 
@@ -1207,6 +1216,9 @@ pub struct Extras {
     pub fades_begun: bool,
     /// 0 is the usual length, see [`Extras::crossfade_secs`].
     pub crossfade_length: u8,
+    /// Also crossfade when manually skipping or picking another song.
+    #[serde(default)]
+    pub manual_crossfade: bool,
     pub canvas: bool,
     pub reduce: bool,
     /// The colors of the background drift while a song plays.
@@ -1250,7 +1262,7 @@ pub struct Extras {
     /// Color palette of the Full-Screen audio visualizer.
     #[serde(default)]
     pub visualizer_color: VisualizerColor,
-    /// Cover shape in the bottom playback bar (Rounded or Circle).
+    /// Cover shape in the bottom playback bar (Rounded, Circle, or Square).
     #[serde(default)]
     pub cover_shape: CoverShape,
     /// Legacy zoom in tens of percentage points relative to 100%.
@@ -1263,6 +1275,12 @@ pub struct Extras {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps_limit: Option<FpsLimit>,
     pub close_behavior: CloseBehavior,
+    /// macOS: only the note in the menu bar, without the song.
+    pub hide_menu_song: bool,
+    /// macOS: the song and its controls around the notch.
+    pub notch: bool,
+    /// macOS: the song and its lyrics over the lock screen and the screen saver.
+    pub lock_screen: bool,
     /// One-time migration so existing installs switch from the legacy tray default to Quit.
     #[serde(default)]
     pub close_behavior_v2: bool,
@@ -1275,6 +1293,9 @@ pub struct Extras {
     /// The window is glass over the desktop.
     #[serde(default)]
     pub desktop: desktop::Preferences,
+    /// Optional disk budget (in MB) for cached remote cover art.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_cache_limit_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_bounds: Option<WindowBounds>,
     /// Preferred monitor identifier at startup (`None` = remember last window position).
@@ -1302,9 +1323,33 @@ pub struct Extras {
     /// Shortcuts that work in other windows too.
     #[serde(default)]
     pub hotkeys: bool,
+    /// Modifier combo and enabled global hotkey groups.
+    #[serde(default)]
+    pub hotkey_config: hotkeys::HotkeyConfig,
+    /// Mouse wheel scroll speed multiplier (`0.5..=4.0`). `0.0` falls back to `1.0`.
+    #[serde(default = "default_scroll_speed")]
+    pub scroll_speed: f32,
+    /// Require double-clicking a track row to start playback (single click selects).
+    #[serde(default)]
+    pub double_click_to_play: bool,
     pub no_connect: bool,
     /// Spotify is not told what is played here.
     pub no_history: bool,
+    /// Private session: pauses Spotify history, local listening history, and Discord Rich Presence.
+    #[serde(default)]
+    pub private_session: bool,
+    /// Optional built-in Discord Rich Presence over local IPC (off by default).
+    #[serde(default)]
+    pub discord_rpc: bool,
+    /// Discord Application ID used for local Rich Presence.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discord_app_id: String,
+    /// Selected color scheme per theme ID (`/* @scheme Name */`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub theme_schemes: HashMap<String, String>,
+    /// Declarative `@setting` overrides per theme ID.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub theme_settings: HashMap<String, HashMap<String, String>>,
     pub custom_css: bool,
     pub skip_dj_speech: bool,
     #[serde(default)]
@@ -1375,6 +1420,9 @@ pub struct Extras {
     /// Japanese, Korean and Chinese in Latin letters below the words.
     #[serde(default)]
     pub lyric_latin: bool,
+    /// No search, copy, timing and script buttons below the lyrics.
+    #[serde(default)]
+    pub hide_lyric_buttons: bool,
     /// From before there were modes. [`Desk::new`] turns it into one.
     #[serde(skip_serializing)]
     pub no_sweep: bool,
@@ -1441,6 +1489,9 @@ fn normal_size() -> usize {
 fn default_bg_dim() -> u8 {
     45
 }
+fn default_scroll_speed() -> f32 {
+    1.0
+}
 fn flat_eq() -> [f32; EQ_BANDS] {
     [0.0; EQ_BANDS]
 }
@@ -1478,6 +1529,13 @@ impl Extras {
         }
         first
     }
+    pub fn scroll_speed(&self) -> f32 {
+        if self.scroll_speed.is_finite() && self.scroll_speed > 0. {
+            self.scroll_speed.clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
     pub fn crossfade_secs(&self) -> u8 {
         if self.crossfade_length == 0 { 6 } else { self.crossfade_length.min(MAX_CROSSFADE) }
     }
@@ -1488,6 +1546,7 @@ impl Extras {
             gapless: !self.no_gapless,
             crossfade_ms: if self.crossfade.0 { u64::from(self.crossfade_secs()) * 1000 } else { 0 },
         });
+        player.send(PlayerCommand::SetManualCrossfade(self.manual_crossfade));
     }
     pub fn toggle_mute(&mut self, current: f32) -> f32 {
         if current > 0.0 {
@@ -1507,6 +1566,23 @@ impl Extras {
         self.history.truncate(10)
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheBreakdown {
+    pub audio: u64,
+    pub downloads: u64,
+    pub covers: u64,
+    pub pages: u64,
+    pub history: u64,
+}
+
+impl CacheBreakdown {
+    pub fn total(&self) -> u64 {
+        self.audio
+            .saturating_add(self.covers)
+            .saturating_add(self.pages)
+    }
+}
+
 pub type Pages = HashMap<Route, Arc<Page>>;
 /// A horizontal shelf being dragged with the mouse.
 #[derive(Clone, Debug)]
@@ -1667,6 +1743,7 @@ impl PlaylistRecs {
 #[derive(Default)]
 pub struct View {
     pub last_tray: Option<(String, bool)>,
+    pub last_window_title: String,
     pub everyday: everyday::View,
     #[cfg(windows)]
     pub call: Option<duck::call::Call>,
@@ -1692,6 +1769,8 @@ pub struct View {
     pub discover: discover::Discover,
     pub remote_ab: connect::RemoteAbRepeat,
     pub mini_requested: bool,
+    pub mini_toggle_requested: bool,
+    pub mini_lyrics_bar_requested: bool,
     pub mini_artwork: mini::MiniArtwork,
     pub mini_lyrics: mini::MiniLyricsCache,
     pub recent_start: Option<(String, f64)>,
@@ -1762,7 +1841,7 @@ pub struct View {
     pub home_dir: f32,
     pub home_at: f64,
     /// Glass that floats over the page: the player, search, playlist find bar, and hover sidebar.
-    pub floating: [Rect; 4],
+    pub floating: [Rect; 5],
     /// How far the page is scrolled.
     pub page_scroll: f32,
     /// Horizontal shelf being dragged, and the momentum after letting go.
@@ -1846,8 +1925,10 @@ pub struct View {
     pub submenu: Option<menus::Submenu>,
     pub save_menu: Option<save_menu::SaveMenu>,
     pub save_request: u64,
-    /// What is in the listener's playlists, as far as a heart has asked for it.
+    /// What is in the listener's playlists, as far as it has arrived.
     pub list_contents: HashMap<String, save_menu::Contents>,
+    /// What is in the listener's playlists was asked for, so that songs can show they are in one.
+    pub lists_asked: bool,
     pub queued_changes: Vec<changes::Change>,
     pub submenu_pos: Vec2,
     pub submenu_time: f64,
@@ -1869,6 +1950,10 @@ pub struct View {
     pub last_playback_gen: u64,
     pub telemetry: crate::debug_info::Telemetry,
     pub cache_bytes: Option<u64>,
+    pub cache_breakdown: Option<CacheBreakdown>,
+    pub ext_install_url: String,
+    pub theme_install_url: String,
+    pub ext_cover_image: Option<(String, ImageSet)>,
     /// When the cache was last measured for Settings, in `Context::time`.
     pub cache_at: f64,
     pub scanning: bool,
@@ -2309,8 +2394,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn column_headers_start_in_the_expected_direction_and_toggle() {
-        let mut setting = PlaylistSortSetting::default();
+    fn column_headers_sort_reverse_and_return_to_the_original_order() {
+        let original = PlaylistSortSetting::original(false);
+        let mut setting = original;
         for (key, desc) in [
             (PlaylistSort::Title, false),
             (PlaylistSort::Album, false),
@@ -2318,13 +2404,20 @@ mod tests {
             (PlaylistSort::Added, true),
             (PlaylistSort::Duration, true),
         ] {
-            setting = setting.click_header(key);
+            setting = setting.click_header(key, original);
             assert_eq!(setting, PlaylistSortSetting { key, desc });
-            setting = setting.click_header(key);
+            setting = setting.click_header(key, original);
             assert_eq!(setting, PlaylistSortSetting { key, desc: !desc });
-            setting = setting.click_header(key);
-            assert_eq!(setting, PlaylistSortSetting { key, desc });
+            assert_eq!(setting.click_header(PlaylistSort::Artist, original), PlaylistSortSetting::new(PlaylistSort::Artist));
+            setting = setting.click_header(key, original);
+            assert_eq!(setting, original);
         }
+        // Liked Songs start with the newest, so that is what they return to.
+        let liked = PlaylistSortSetting::original(true);
+        assert_eq!(liked, PlaylistSortSetting { key: PlaylistSort::Added, desc: true });
+        let title = PlaylistSortSetting { key: PlaylistSort::Title, desc: true };
+        assert_eq!(title.click_header(PlaylistSort::Title, liked), liked);
+        assert_eq!(liked.click_header(PlaylistSort::Added, liked).click_header(PlaylistSort::Added, liked), liked);
         assert_eq!(
             TrackColumn::DEFAULT_ORDER.map(TrackColumn::sort_key),
             [PlaylistSort::Album, PlaylistSort::Plays, PlaylistSort::Added, PlaylistSort::Duration]
@@ -2465,9 +2558,9 @@ mod tests {
         );
     }
     #[test]
-    fn frame_rate_limit_follows_preset_unless_saved() {
+    fn frame_rate_limit_follows_the_display_unless_saved() {
         let extras: Extras = serde_json::from_str("{}").unwrap();
-        assert_eq!(extras.frame_limit(), FpsLimit::Fps60);
+        assert_eq!(extras.frame_limit(), FpsLimit::Adaptive);
         for limit in [FpsLimit::Adaptive, FpsLimit::Fps90, FpsLimit::Fps60] {
             let saved = serde_json::json!({ "fps_limit": limit });
             let mut prefs: Extras = serde_json::from_value(saved).unwrap();
@@ -2489,6 +2582,14 @@ mod tests {
         assert!(WindowBounds { width: f32::NAN, height: 800., maximized: false, ..Default::default() }.sanitized().is_none());
         assert_eq!(extras.audio_quality, AudioQuality::Auto);
         assert_eq!(extras.artwork, ArtworkQuality::Default);
+        assert_eq!(extras.scroll_speed(), 1.0);
+        assert_eq!(Extras::default().scroll_speed(), 1.0);
+        let fast: Extras = serde_json::from_str(r#"{"scroll_speed":2.5}"#).unwrap();
+        assert_eq!(fast.scroll_speed(), 2.5);
+        let clamped_hi: Extras = serde_json::from_str(r#"{"scroll_speed":99.0}"#).unwrap();
+        assert_eq!(clamped_hi.scroll_speed(), 4.0);
+        let clamped_lo: Extras = serde_json::from_str(r#"{"scroll_speed":0.1}"#).unwrap();
+        assert_eq!(clamped_lo.scroll_speed(), 0.5);
         assert_eq!(extras.language, None);
         assert!(!extras.custom_css);
         assert_eq!(

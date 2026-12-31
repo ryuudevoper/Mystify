@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 /// Installed copies are called `Mystify.exe` (or legacy `Stopify.exe`), downloaded ones carry the version in their name.
 #[cfg(any(windows, test))]
-fn player_file(path: &std::path::Path) -> bool {
+pub(crate) fn player_file(path: &std::path::Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     name.strip_suffix(".exe")
@@ -16,7 +16,7 @@ fn player_file(path: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-pub use imp::close_running;
+pub use imp::{close_running, send_link};
 pub use imp::Guard;
 
 pub enum Start {
@@ -169,6 +169,11 @@ mod imp {
 
     pub fn focus_existing() -> bool {
         player_windows(false).into_iter().any(bring_to_front)
+    }
+
+    /// Lets the open copy show a page.
+    pub fn send_link(link: &str) {
+        let _ = player_windows(false).into_iter().any(|w| crate::tray::request_link(w.0 as isize, link));
     }
 
     fn bring_to_front(hwnd: HWND) -> bool {

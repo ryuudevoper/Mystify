@@ -13,7 +13,7 @@
 [![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Livasky)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Mystify-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/livasky)
 
-[**Download for Windows**](https://github.com/Angelydapeely56/Mystify/releases/latest) · [**Overview**](#about-mystify) · [**Features**](#core-features) · [**What's new**](#whats-new-in-0910) · [**Customize & Build**](#customize--build) · [**Build from source**](#build-from-source)
+[**Download for Windows**](https://github.com/Angelydapeely56/Mystify/releases/latest) · [**Overview**](#about-mystify) · [**Features**](#core-features) · [**What's new**](#whats-new-in-0102) · [**Customize & Build**](#customize--build) · [**Build from source**](#build-from-source)
 
 </div>
 
@@ -65,7 +65,7 @@ Everything you expect from a daily music player lives in one native window: your
 1. Download **`Mystify-*-Setup.exe`** (Windows installer) or **`Mystify-*-Portable.exe`** (standalone, no install required) from [GitHub Releases](https://github.com/Angelydapeely56/Mystify/releases/latest).
 2. *(Optional)* Windows builds are currently unsigned. You can verify your download against **`SHA256SUMS.txt`** on the release page:
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mystify-0.9.10-Setup.exe'
+   Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mystify-0.10.3-Setup.exe'
    ```
 3. Launch Mystify, sign in with your Spotify account, and pick **This computer** in **Devices** to play audio natively. *(Features like Lossless/FLAC audio require a compatible Spotify Premium plan.)*
 
@@ -142,19 +142,22 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 | --- | --- | --- | --- |
 | `Ctrl+K` | Global search | `L` / `Q` | Toggle Lyrics / Queue panel |
 | `Ctrl+F` | Filter inside playlist or Settings | `Ctrl+Shift+M` | Toggle compact mini player |
-| `Ctrl+J` | Jump to currently playing track | `F11` | Toggle Full-Screen Mode |
-| `Ctrl+H` | Listening history & stats | `Ctrl+Z` | Undo track removal (within 30 s) |
+| `Ctrl+J` | Jump to currently playing track | `Ctrl+Shift+L` | Toggle floating lyrics bar |
+| `Ctrl+H` | Listening history & stats | `F11` | Toggle Full-Screen Mode |
+| `Ctrl+Z` | Undo track removal (within 30 s) | `Esc` | Close modal or overlay |
 
 ---
 
-## What's New in 0.9.10
+## What's New in 0.10.3
 
-- **Local files & metadata toolkit:** Import local tracks straight to Spotify Cloud Local Files, fix missing artwork, tags, and lyrics with atomic tag writes, and explore automatically generated local **For you** mixes.
-- **Discover Weekly & sorting:** Filter Discover Weekly by genre/mood pills, dismiss songs locally with one click, and click track column headers across playlists, albums, search, and Liked Songs to sort.
-- **Appearance, Visualizer & Mix editor:** Tune **Glass tint** alongside blur and opacity, switch playback bar **Cover shape** (`Circle` / `Rounded`), choose whether **Dynamic accent from cover art** applies to the **Whole app** or **Lyrics & full-screen** with smooth song-to-song fades, pick **Fluid** moving backgrounds and customizable **Visualizer** styles (`Ring`, `Bars`, `Wave`, `Mirror`) and palettes (`Cover`, `White`, `Rainbow`, `Sunset`), and use the full interactive Mix transition editor in both Liquid Glass and flat Mystify layouts.
-- **Stats charts, preinstalled Song Sections & bug fixes:** Added a **Daily activity** trend chart with daily average line, proportional **Time of day** circles, **By day of week** bars, and a **Top 5 / Top 10** toggle inside Listening stats, bundled a preinstalled **Song Sections** extension (A-B section bookmarking, looping, and Sections-only playlist playback), and fixed collaborative playlists in the `+` menu, full right-click menus in Recently Played, Discord Rich Presence track-start timestamps, multi-monitor maximized cut-off, and faster Bluetooth disconnect recovery.
+- **Sign-in TLS root fix (#199):** Bundled `webpki-roots` alongside OS native certificates so Spotify sign-in works reliably on Windows PCs without cached newer root CAs (like `Certainly Root R1`).
+- **Bulk remove, own profile, `spotify:` links & cleaner lyrics (#192, PR #196 & #197 by @zFra65):** Remove multiple selected songs at once via the multi-select bar, `Delete`, or right-click (with 30 s `Ctrl+Z` undo); click your account card in Settings to open your own profile; toggle **Open Spotify links in Mystify** under General on Windows; and optionally hide the bottom Lyrics toolbar buttons.
+- **WebP playlist covers (#198):** Added WebP decoding and artwork download support so playlist covers served as WebP by Spotify always load.
+- **Animated Covers extension & `setCoverVideo()` fix (PR #193 by @omar-bakrr):** Fixed extension cover videos so they play independently of Spotify Canvas with clean `1:1` square rendering, and bundled the opt-in **Animated Covers** extension (off by default under Settings → Extensions).
+- **Steady lyrics & macOS lock screen (PR #194 & #195 by @zFra65):** Lyrics now scale smoothly without jumping when side panels open or close, and macOS builds can show the playing song on the lock screen and screen saver.
+- **Double-click play on recommended songs (#186):** Aligned playlist recommended song rows with the **Double-click to play songs** setting.
 
-Read [RELEASE_NOTES.md](RELEASE_NOTES.md) for the full version history.
+See [GitHub Releases](https://github.com/Angelydapeely56/Mystify/releases) for earlier versions.
 
 ---
 
@@ -188,10 +191,12 @@ cargo build --locked --release -p mystify
 
 Cargo outputs the binary to `target/release/Mystify.exe`.
 
-### Linux & macOS (experimental source builds)
+### Linux, macOS & Mobile (Android / iOS)
 
 > [!NOTE]
 > **Platform support:** Official prebuilt releases are **Windows-only**, and we aren't planning official releases for other operating systems right now. Mystify is still evolving and our focus is getting performance and features rock-solid on Windows first. I'm a high school student and don't have macOS hardware to test on, and maintaining official Linux packages across different NVIDIA/Vulkan driver setups adds extra overhead. That said, you're always welcome to clone the repo, build and tweak Mystify locally on Linux or macOS, and open issues or pull requests.
+>
+> **Android & iOS:** A mobile version is not planned anytime soon. Between desktop being the priority, the mobile UI/background-audio work required, and stricter Google Android sideloading / developer verification rules (plus Apple's App Store and signing restrictions), Mystify is staying desktop-only for the foreseeable future.
 
 <details>
 <summary><b>Linux build steps (Ubuntu/Debian, Fedora, Arch)</b></summary>

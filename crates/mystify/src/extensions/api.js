@@ -1156,6 +1156,40 @@
             modalCallbacks.clear();
             act("close_modal");
         },
+        openPage: (id) => send("open_page", { id: String(id ?? "") }),
+    };
+    const lyricsProviders = [];
+    const customPages = new Map();
+    Mystify.player = Object.assign(Object.create(Player), {
+        setCoverVideo: (url) => send("set_cover_video", { url: url ? String(url) : null }),
+        setCoverImage: (url) => send("set_cover_image", { url: url ? String(url) : null }),
+        clearCoverOverride: () => {
+            send("set_cover_video", { url: null });
+            send("set_cover_image", { url: null });
+        },
+        setStatusBadge: (text, color) => send("set_status_badge", {
+            text: text ? String(text) : null,
+            color: color ? String(color) : null,
+        }),
+    });
+    Mystify.lyrics = {
+        registerProvider: ({ name, fetch } = {}) => {
+            if (typeof fetch !== "function") throw new TypeError("fetch must be a function");
+            lyricsProviders.push({ name: String(name ?? "Custom"), fetch });
+            send("register_lyrics_provider", { name: name ? String(name) : null });
+        },
+    };
+    Mystify.pages = {
+        register: ({ id, title, icon, onAction } = {}) => {
+            const pageId = String(id ?? "").trim();
+            if (!pageId) throw new TypeError("page id is required");
+            customPages.set(pageId, typeof onAction === "function" ? onAction : null);
+            send("register_page", { id: pageId, title: String(title ?? pageId), icon: String(icon ?? "") });
+        },
+        update: (id, blocks) => {
+            send("page_content", { id: String(id ?? ""), blocks: Array.isArray(blocks) ? blocks : [] });
+        },
+        open: (id) => send("open_page", { id: String(id ?? "") }),
     };
     Mystify.playlists = {
         list: async () => {
@@ -1292,6 +1326,27 @@
             waiting.delete(id);
             if (error != null) w?.reject(new Error(error));
             else w?.resolve(value);
+        },
+        lyrics_fetch({ req_id, track }) {
+            const provider = lyricsProviders[0];
+            if (!provider) {
+                send("lyrics_result", { req_id, synced: null, plain: null });
+                return;
+            }
+            Promise.resolve()
+                .then(() => provider.fetch(track))
+                .then(
+                    (res) => send("lyrics_result", {
+                        req_id,
+                        synced: typeof res?.synced === "string" ? res.synced : null,
+                        plain: typeof res?.plain === "string" ? res.plain : (typeof res === "string" ? res : null),
+                    }),
+                    () => send("lyrics_result", { req_id, synced: null, plain: null }),
+                );
+        },
+        page_action({ id, action }) {
+            const handler = customPages.get(id);
+            if (handler) run(handler, action);
         },
     };
     update(info.state);

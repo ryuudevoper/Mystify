@@ -175,23 +175,26 @@ type Catalog = HashMap<String, String>;
 
 fn catalog(lang: Language) -> Option<&'static Catalog> {
     static OPEN: [OnceLock<Catalog>; Language::ALL.len()] = [const { OnceLock::new() }; Language::ALL.len()];
-    let json = match lang {
+    let gz: &'static [u8] = match lang {
         Language::English => return None,
-        Language::Russian => include_str!("ru.json"),
-        Language::Polish => include_str!("pl.json"),
-        Language::German => include_str!("de.json"),
-        Language::Spanish => include_str!("es.json"),
-        Language::Indonesian => include_str!("id.json"),
-        Language::French => include_str!("fr.json"),
-        Language::Portuguese => include_str!("pt.json"),
-        Language::Italian => include_str!("it.json"),
-        Language::Turkish => include_str!("tr.json"),
-        Language::Hindi => include_str!("hi.json"),
-        Language::Chinese => include_str!("zh.json"),
-        Language::Japanese => include_str!("ja.json"),
-        Language::Arabic => include_str!("ar.json"),
+        Language::Russian => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/ru.json.gz")),
+        Language::Polish => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/pl.json.gz")),
+        Language::German => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/de.json.gz")),
+        Language::Spanish => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/es.json.gz")),
+        Language::Indonesian => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/id.json.gz")),
+        Language::French => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/fr.json.gz")),
+        Language::Portuguese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/pt.json.gz")),
+        Language::Italian => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/it.json.gz")),
+        Language::Turkish => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/tr.json.gz")),
+        Language::Hindi => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/hi.json.gz")),
+        Language::Chinese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/zh.json.gz")),
+        Language::Japanese => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/ja.json.gz")),
+        Language::Arabic => include_bytes!(concat!(env!("OUT_DIR"), "/i18n/ar.json.gz")),
     };
-    Some(OPEN[lang.index()].get_or_init(|| serde_json::from_str(json).expect("language catalog")))
+    Some(OPEN[lang.index()].get_or_init(|| {
+        let mut decoder = flate2::read::GzDecoder::new(gz);
+        serde_json::from_reader(&mut decoder).expect("language catalog")
+    }))
 }
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);

@@ -20,7 +20,10 @@ mod device_profiles;
 mod listening;
 mod debug_info;
 mod desktop;
+mod discord;
 mod discover;
+#[cfg(any(windows, test))]
+mod links;
 mod discover_weekly;
 mod display;
 mod dj;
@@ -62,8 +65,12 @@ mod library;
 mod living;
 mod local_fixer;
 mod local_foryou;
+#[cfg(target_os = "macos")]
+mod menubar;
 mod menus;
 mod native;
+#[cfg(target_os = "macos")]
+mod now_playing;
 mod offline;
 mod own_sections;
 mod pages;
@@ -252,6 +259,13 @@ impl Mystify {
                         d.skip(-1)
                     }
                 }
+                tray::Command::Like => {
+                    if let Some(d) = self.desk.as_mut() {
+                        if let Some(track) = d.audio.now_playing.clone() {
+                            d.like(ctx, &track);
+                        }
+                    }
+                }
             }
         }
         if let Some(d) = self.desk.as_mut() {
@@ -277,6 +291,34 @@ impl Mystify {
             ctx.hide_window();
             tray::set_visible(false);
         }
+    }
+    /// Runs what was chosen in the menu bar. Between frames that is only playback.
+    #[cfg(target_os = "macos")]
+    fn pump_menu(&mut self, ctx: &mut Context, frame: bool) {
+        for command in menubar::take(frame) {
+            if self.mini.active() && menubar::leaves_mini(command) {
+                if let Some(w) = self.window.as_deref() { self.mini.exit(w); }
+                if let Some(d) = self.desk.as_mut() {
+                    d.v.mini_artwork.clear(ctx);
+                    d.v.mini_lyrics.clear();
+                }
+                ctx.set_focus(None);
+                ctx.request_repaint();
+                if command == menubar::Command::MiniPlayer {
+                    continue;
+                }
+            }
+            menubar::run(self.desk.as_mut(), ctx, command);
+        }
+        if menubar::waiting() {
+            // Pages and dialogs need the window.
+            if self.window.as_ref().is_some_and(|w| w.is_visible() == Some(false) || w.is_minimized() == Some(true)) {
+                ctx.show_window();
+            }
+            ctx.request_repaint();
+        }
+        menubar::sync(self.desk.as_ref());
+        now_playing::sync(self.desk.as_mut());
     }
     /// Tracks the normal logical window size and maximized state (ignoring mini-player,
     /// fullscreen, and minimized states) so closing and reopening restores the listener's resize.
@@ -497,8 +539,19 @@ impl Mystify {
         self.task = Some(task);
     }
     async fn pair(tx: &mpsc::Sender<Auth>) -> Auth {
-        let Ok(d) = login::start_device_login(login::DEFAULT_SCOPES).await else {
-            return Auth::Start(tr("Couldn’t request a code. Try again."));
+        let d = match login::start_device_login(login::DEFAULT_SCOPES).await {
+            Ok(d) => d,
+            Err(err) => {
+                let kind = match &err {
+                    mystify_core::SpotifyError::Status { status, .. } => format!("http_{status}"),
+                    mystify_core::SpotifyError::Http(e) if e.is_timeout() => "timeout".into(),
+                    mystify_core::SpotifyError::Http(e) if e.is_connect() => "connect".into(),
+                    mystify_core::SpotifyError::Http(_) => "http_error".into(),
+                    _ => "other".into(),
+                };
+                crash::record_error("auth", format!("device_code_failed kind={kind}"));
+                return Auth::Start(tr("Couldn’t request a code. Try again."));
+            }
         };
         let end = Instant::now() + Duration::from_secs(d.expires_in.min(3600));
         let _ = tx.send(Auth::Waiting {
@@ -667,9 +720,33 @@ impl Mystify {
                 }
             }
             if !matches!(self.auth, Auth::Waiting { .. }) {
-                let label = tr("Proxy settings");
-                let size = ui.ctx.measure(label, 14., Weight::Semibold).x + 36.;
-                if pill(ui, "proxy-settings", sub(a, (w - size) * 0.5, 255., size, 34.), label, None, false) {
+                let can_offline = !OfflineManifest::load_default().is_empty()
+                    || login::load_stored_session().is_some();
+                let proxy_label = tr("Proxy settings");
+                let proxy_w = ui.ctx.measure(proxy_label, 14., Weight::Semibold).x + 36.;
+                if can_offline {
+                    let off_label = tr("Open offline");
+                    let off_w = ui.ctx.measure(off_label, 14., Weight::Semibold).x + 36.;
+                    let total_w = proxy_w + 10. + off_w;
+                    let start_x = (w - total_w) * 0.5;
+                    if pill(ui, "open-offline", sub(a, start_x, 255., off_w, 34.), off_label, None, false) {
+                        if let Some(t) = self.task.take() {
+                            t.abort();
+                        }
+                        let session = AuthSession::saved().unwrap_or_else(AuthSession::offline_placeholder);
+                        let mut d = Desk::new(session);
+                        d.v.monitors = self.monitors.clone();
+                        d.v.offline = true;
+                        self.desk = Some(d);
+                        self.login_since = None;
+                        self.proxy = None;
+                        self.auth = Auth::Checking;
+                        return;
+                    }
+                    if pill(ui, "proxy-settings", sub(a, start_x + off_w + 10., 255., proxy_w, 34.), proxy_label, None, false) {
+                        self.proxy = Some(proxy::Form::default())
+                    }
+                } else if pill(ui, "proxy-settings", sub(a, (w - proxy_w) * 0.5, 255., proxy_w, 34.), proxy_label, None, false) {
                     self.proxy = Some(proxy::Form::default())
                 }
             }
@@ -693,27 +770,47 @@ impl Mystify {
         self.stored_graphics.apply(ctx, false, self.stored_reduce)
     }
 }
+fn decompress_gz(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .expect("embedded asset");
+    out
+}
+
 /// The fonts of the interface, and the forms of letters that its language prefers.
 pub fn add_fonts(ctx: &mut Context) {
     for font in [
-        include_bytes!("../../../assets/fonts/SpotifyMixUI-Regular.ttf").as_slice(),
-        include_bytes!("../../../assets/fonts/SpotifyMixUI-Bold.ttf").as_slice(),
-        include_bytes!("../../../assets/fonts/SpotifyMixUITitle-Bold.ttf").as_slice(),
-        include_bytes!("../../../assets/fonts/SpotifyMixUITitle-Extrabold.ttf").as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUI-Regular.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUI-Bold.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUITitle-Bold.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUITitle-Extrabold.ttf.gz")).as_slice(),
     ] {
-        ctx.text.add_font(font.to_vec());
+        ctx.text.add_font(decompress_gz(font));
     }
     let cyrillic_now = i18n::current() == i18n::Language::Russian;
     for font in [
-        include_bytes!("../../../assets/fonts/SpotifyMixUI-Cyrl-Regular.ttf").as_slice(),
-        include_bytes!("../../../assets/fonts/SpotifyMixUI-Cyrl-Bold.ttf").as_slice(),
-        include_bytes!("../../../assets/fonts/SpotifyMixUITitle-Cyrl-Bold.ttf").as_slice(),
-        include_bytes!("../../../assets/fonts/SpotifyMixUITitle-Cyrl-Extrabold.ttf").as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUI-Cyrl-Regular.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUI-Cyrl-Bold.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUITitle-Cyrl-Bold.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/SpotifyMixUITitle-Cyrl-Extrabold.ttf.gz")).as_slice(),
     ] {
         if cyrillic_now {
-            ctx.text.add_font(font.to_vec());
+            ctx.text.add_font(decompress_gz(font));
         } else {
-            ctx.text.add_font_deferred(font.to_vec());
+            ctx.text.add_font_deferred_fn(move || decompress_gz(font));
+        }
+    }
+    let arabic_now = i18n::current() == i18n::Language::Arabic;
+    for font in [
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/IBMPlexSansArabic-Regular.ttf.gz")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/IBMPlexSansArabic-Bold.ttf.gz")).as_slice(),
+    ] {
+        if arabic_now {
+            ctx.text.add_font(decompress_gz(font));
+        } else {
+            ctx.text.add_font_deferred_fn(move || decompress_gz(font));
         }
     }
     ctx.text.set_locale(i18n::current().code());
@@ -721,9 +818,16 @@ pub fn add_fonts(ctx: &mut Context) {
     ctx.text.title = themes::TITLE_FONT.into();
     ctx.text.sans_companion = themes::CYRILLIC_FONT.into();
     ctx.text.title_companion = themes::CYRILLIC_TITLE_FONT.into();
+    if arabic_now {
+        ctx.text.sans_companion = "IBM Plex Sans Arabic".into();
+        ctx.text.title_companion = "IBM Plex Sans Arabic".into();
+    }
 }
 
 impl App for Mystify {
+    fn layout_min_size(&self, normal: (f32, f32)) -> (f32, f32) {
+        self.mini.layout_min_size().unwrap_or(normal)
+    }
     fn zoom(&self) -> f32 {
         if self.mini.active() { return 1.; }
         if cfg!(target_os = "android") {
@@ -807,6 +911,8 @@ impl App for Mystify {
             d.sync_taskbar(true);
             d.extensions_step(None);
         }
+        #[cfg(target_os = "macos")]
+        now_playing::sync(self.desk.as_mut());
         if std::mem::take(&mut self.idle_trimmed) {
             native::trim_working_set();
         }
@@ -823,6 +929,8 @@ impl App for Mystify {
     fn host_window(&mut self, w: Arc<Window>) {
         chrome::native_frame(&w, true);
         tray::init(w.clone());
+        #[cfg(target_os = "macos")]
+        menubar::init();
         tray::set_visible(true);
         let monitors = Self::sorted_monitors(&w);
         self.monitors = Self::monitor_entries(&monitors);
@@ -859,6 +967,8 @@ impl App for Mystify {
                 d.like(ctx, &song)
             }
         }
+        #[cfg(target_os = "macos")]
+        self.pump_menu(ctx, false);
         // A covered window gets no frames, and the next song still needs its transition.
         if let Some(d) = self.desk.as_mut() {
             d.local = d.player.snapshot();
@@ -920,7 +1030,18 @@ impl App for Mystify {
         self.poll_auth();
         if let Some(d) = self.desk.as_mut() {
             d.pump_hotkeys(ctx);
+            #[cfg(windows)]
+            if let Some(link) = links::take() {
+                if let Some(w) = self.window.as_deref().filter(|_| self.mini.active()) {
+                    self.mini.exit(w);
+                    d.v.mini_artwork.clear(ctx);
+                    d.v.mini_lyrics.clear();
+                }
+                d.open(ctx, &link)
+            }
         }
+        #[cfg(target_os = "macos")]
+        self.pump_menu(ctx, true);
         self.css
             .set_enabled(self.desk.as_ref().is_some_and(|d| d.extra.custom_css));
         self.css.poll();
@@ -958,6 +1079,34 @@ impl App for Mystify {
             }
         } else if let Some(d) = self.desk.as_mut() {
             d.tick(ctx);
+            if std::mem::take(&mut d.v.mini_toggle_requested) && d.can_mini_player() {
+                if let Some(w) = self.window.as_deref() {
+                    if self.mini.active() {
+                        self.mini.exit(w);
+                        d.v.mini_artwork.clear(ctx);
+                        d.v.mini_lyrics.clear();
+                    } else if self.mini.enter(w) {
+                        d.v.search_history_open = false;
+                        d.v.editing = false;
+                    }
+                    ctx.set_focus(None);
+                    ctx.request_repaint();
+                }
+            }
+            if std::mem::take(&mut d.v.mini_lyrics_bar_requested) && d.can_mini_player() {
+                if let Some(w) = self.window.as_deref() {
+                    if self.mini.lyrics_bar_open() {
+                        self.mini.exit(w);
+                        d.v.mini_artwork.clear(ctx);
+                        d.v.mini_lyrics.clear();
+                    } else if self.mini.enter_lyrics_bar(w) {
+                        d.v.search_history_open = false;
+                        d.v.editing = false;
+                    }
+                    ctx.set_focus(None);
+                    ctx.request_repaint();
+                }
+            }
             if self.mini.active() && !d.can_mini_player() {
                 if let Some(w) = self.window.as_deref() { self.mini.exit(w); }
                 d.v.mini_artwork.clear(ctx);
@@ -965,7 +1114,12 @@ impl App for Mystify {
             }
             if self.mini.active() {
                 drew_mini = true;
-                if let Some(action) = d.mini_ui(ctx, self.glow.unwrap(), self.mini.lyrics_open()) {
+                if let Some(action) = d.mini_ui(
+                    ctx,
+                    self.glow.unwrap(),
+                    self.mini.lyrics_open(),
+                    self.mini.lyrics_bar_open(),
+                ) {
                     if action == mini::MiniAction::Restore {
                         if let Some(w) = self.window.as_deref() { self.mini.exit(w); }
                         d.v.mini_artwork.clear(ctx);
@@ -975,13 +1129,25 @@ impl App for Mystify {
                     } else if action == mini::MiniAction::Lyrics {
                         if let Some(w) = self.window.as_deref() { self.mini.toggle_lyrics(w); }
                         ctx.request_repaint();
+                    } else if action == mini::MiniAction::LyricsBar {
+                        if let Some(w) = self.window.as_deref() { self.mini.toggle_lyrics_bar(w); }
+                        ctx.request_repaint();
                     } else {
                         d.mini_action(action, ctx.time);
                     }
                 }
             } else {
                 d.shell(ctx, self.glow.unwrap());
-                if std::mem::take(&mut d.v.mini_requested) && d.can_mini_player() {
+                if std::mem::take(&mut d.v.mini_lyrics_bar_requested) && d.can_mini_player() {
+                    if let Some(w) = self.window.as_deref() {
+                        if self.mini.enter_lyrics_bar(w) {
+                            d.v.search_history_open = false;
+                            d.v.editing = false;
+                            ctx.set_focus(None);
+                            ctx.request_repaint();
+                        }
+                    }
+                } else if std::mem::take(&mut d.v.mini_requested) && d.can_mini_player() {
                     if let Some(w) = self.window.as_deref() {
                         if self.mini.enter(w) {
                             d.v.search_history_open = false;
@@ -1011,7 +1177,13 @@ impl App for Mystify {
                     page_cache::clear();
                     self.desk = None;
                     #[cfg(windows)]
-                    tray::thumbnail::status(None);
+                    {
+                        tray::thumbnail::status(None);
+                        tray::thumbnail::liked(None);
+                    }
+                    if let Some(w) = self.window.as_deref() {
+                        w.set_title("Mystify");
+                    }
                     self.auth = Auth::Start(tr("Sign in to listen on this device."));
                 } else {
                     d.v.logout = false;
@@ -1112,9 +1284,19 @@ fn run_app() -> Result<(), String> {
     let background = startup != autostart::Mode::Off;
     #[cfg(not(windows))]
     let background = false;
+    #[cfg(windows)]
+    if let Some(link) = std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
+        links::put(link)
+    }
     let instance = match instance::acquire(handoff, background) {
         instance::Start::First(guard) => guard,
-        instance::Start::Existing => return Ok(()),
+        instance::Start::Existing => {
+            #[cfg(windows)]
+            if let Some(link) = links::take() {
+                instance::send_link(&link)
+            }
+            return Ok(());
+        }
     };
     // Setup can be cancelled. Move the profile only when the player owns the lock.
     user_data::adopt_old_folder();
@@ -1133,6 +1315,7 @@ fn run_app() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    let _ = RUNTIME.set(rt.handle().clone());
     let entered = rt.enter();
     tokio::task::spawn_blocking(user_data::remove_old_logs);
     let stored_window = stored
@@ -1173,13 +1356,15 @@ fn run_app() -> Result<(), String> {
             if let Some((session, pre)) = built {
                 let _ = tx.send(Auth::Preloaded(pre));
                 tray::wake();
-                if session
-                    .token()
-                    .await
-                    .is_err_and(|e| mystify_core::auth::login_rejected(&e))
-                {
-                    let _ = tx.send(Auth::Ended);
-                    tray::wake();
+                match session.token().await {
+                    Ok(token) => {
+                        session.ensure_username(&token).await;
+                    }
+                    Err(e) if mystify_core::auth::login_rejected(&e) => {
+                        let _ = tx.send(Auth::Ended);
+                        tray::wake();
+                    }
+                    Err(_) => {}
                 }
                 return;
             }
@@ -1187,9 +1372,10 @@ fn run_app() -> Result<(), String> {
                 Ok(s) => Auth::Ready(s),
                 Err(e)
                     if login::poll_retryable(&e)
-                        && login::load_stored_session().is_some() =>
+                        && (login::load_stored_session().is_some()
+                            || !OfflineManifest::load_default().is_empty()) =>
                 {
-                    Auth::Start(tr("Couldn't reach Spotify. Check your connection."))
+                    Auth::Ready(AuthSession::saved().unwrap_or_else(AuthSession::offline_placeholder))
                 }
                 Err(_) => Auth::Start(tr("Connect your Spotify account to get started.")),
             };
@@ -1244,10 +1430,10 @@ fn run_app() -> Result<(), String> {
         },
         app,
     );
+    drop(instance);
     drop(entered);
     // Dropping the runtime would wait for a running file scan or an open folder dialog.
     rt.shutdown_timeout(Duration::from_millis(250));
-    drop(instance);
     result
 }
 
@@ -1283,9 +1469,30 @@ fn larger_monitors_get_a_larger_interface() {
     assert_eq!(at(8640.), 1.5);
 }
 
+static RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+/// Runs an async future on the shared Tokio runtime (or a tiny temporary current-thread runtime
+/// in unit tests where `run_app` hasn't initialized `RUNTIME`).
+pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    if let Some(handle) = RUNTIME.get() {
+        handle.block_on(fut)
+    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(fut)
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fallback tokio runtime")
+            .block_on(fut)
+    }
+}
+
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn main() {
+    #[cfg(all(feature = "lab", target_os = "macos"))]
+    now_playing::lock::preview();
     crash::install();
+    mystify_core::proxy::init_tls();
     rust_glass::hide_unused_nvidia_vulkan();
     native::tune_allocator();
     let _ = i18n::init_for_launch();
@@ -1299,6 +1506,8 @@ struct Desk {
     #[cfg(windows)]
     startup: Option<(Instant, autostart::Mode)>,
     #[cfg(windows)]
+    links: Option<(Instant, bool)>,
+    #[cfg(windows)]
     setup_child: Option<std::process::Child>,
     dj: dj::PanelState,
     dj_access: Option<bool>,
@@ -1307,6 +1516,7 @@ struct Desk {
     friends_error: Option<String>,
     friends_loaded_at: Option<Instant>,
     connect: connect::Receiver,
+    discord: discord::DiscordRpc,
     history_log: connect::History,
     media: Option<media::Media>,
     extensions: extensions::Extensions,
@@ -1323,6 +1533,8 @@ struct Desk {
     download: Option<offline::ActiveDownload>,
     route: Route,
     pages: Pages,
+    page_touched: HashMap<Route, u64>,
+    page_touch_seq: u64,
     loading: HashMap<Route, u64>,
     errors: HashMap<Route, &'static str>,
     serial: u64,

@@ -93,6 +93,25 @@ pub fn clear_for(exe: &Path) -> io::Result<()> {
     write(RUN, exe, Mode::Off)
 }
 
+/// If the startup Run entry points to another Mystify executable,
+/// retarget it to `exe` while preserving the chosen startup mode.
+pub fn retarget_to(exe: &Path) {
+    let Ok(value) = CURRENT_USER.open(RUN).and_then(|k| k.get_string(NAME)) else {
+        return;
+    };
+    let Some((old_path, arg)) = parse(&value) else {
+        return;
+    };
+    let mode = Mode::from_arg(Some(arg));
+    if mode == Mode::Off {
+        return;
+    }
+    let old = Path::new(old_path);
+    if !crate::setup::same_target(old, exe) && crate::instance::player_file(old) {
+        let _ = write(RUN, exe, mode);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

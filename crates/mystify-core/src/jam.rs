@@ -641,7 +641,9 @@ fn parse_spotify_uri_token(input: &str) -> Option<String> {
         "spotify:jam:",
         "spotify://jam/",
     ] {
-        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed.len() > prefix.len()
+            && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             let rest = &trimmed[prefix.len()..];
             let token = rest.split(['?', '#', '/']).next().unwrap_or_default();
             return sanitize_join_token(token);
@@ -1273,6 +1275,12 @@ mod tests {
     }
 
     #[test]
+    fn does_not_panic_on_multibyte_utf8_search_queries() {
+        assert_eq!(parse_jam_link("造花であろうとした者", false), None);
+        assert_eq!(parse_jam_link("日本語の長い検索クエリ文字列テスト", false), None);
+    }
+
+    #[test]
     fn extracts_token_from_branch_html_body() {
         let html = r#"<html><script>window.location="spotify://socialsession/tok_Html99?si=1"</script></html>"#;
         assert_eq!(extract_token_from_html_body(html).as_deref(), Some("tok_Html99"));
@@ -1336,5 +1344,13 @@ mod tests {
         assert!(u1.session.as_ref().unwrap().session_members[0].is_owner);
         let u2 = parse_dealer_session_update("hm://social-connect/v2/session_update", payload).unwrap();
         assert_eq!(u2.reason, JamUpdateReason::UserJoined);
+    }
+
+    #[test]
+    fn parse_jam_link_handles_multibyte_utf8_without_panicking() {
+        assert!(parse_jam_link("造花であろうとした者", false).is_none());
+        assert!(parse_jam_link("造花であろうとした者", true).is_none());
+        assert!(parse_jam_link("日本語のとても長い曲名テスト文字列", false).is_none());
+        assert!(parse_jam_link("spotify:socialsession:abc123XYZ", false).is_some());
     }
 }

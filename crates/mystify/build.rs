@@ -27,14 +27,55 @@ fn build_id() {
     println!("cargo:rustc-env=MYSTIFY_BUILD={}", id.join(" "));
 }
 
+fn compress_gz(src: &std::path::Path, dst: &std::path::Path) {
+    use std::io::Write;
+    let data = std::fs::read(src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&data).unwrap_or_else(|e| panic!("compress {}: {e}", src.display()));
+    let out = enc.finish().unwrap_or_else(|e| panic!("finish {}: {e}", src.display()));
+    std::fs::write(dst, out).unwrap_or_else(|e| panic!("write {}: {e}", dst.display()));
+}
+
+fn compress_embedded_assets(manifest: &std::path::Path) {
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let i18n_out = out_dir.join("i18n");
+    std::fs::create_dir_all(&i18n_out).expect("create OUT_DIR/i18n");
+    for code in ["ar", "de", "es", "fr", "hi", "id", "it", "ja", "pl", "pt", "ru", "tr", "zh"] {
+        let src = manifest.join(format!("src/i18n/{code}.json"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        compress_gz(&src, &i18n_out.join(format!("{code}.json.gz")));
+    }
+    let fonts_out = out_dir.join("fonts");
+    std::fs::create_dir_all(&fonts_out).expect("create OUT_DIR/fonts");
+    for name in [
+        "SpotifyMixUI-Regular.ttf",
+        "SpotifyMixUI-Bold.ttf",
+        "SpotifyMixUITitle-Bold.ttf",
+        "SpotifyMixUITitle-Extrabold.ttf",
+        "SpotifyMixUI-Cyrl-Regular.ttf",
+        "SpotifyMixUI-Cyrl-Bold.ttf",
+        "SpotifyMixUITitle-Cyrl-Bold.ttf",
+        "SpotifyMixUITitle-Cyrl-Extrabold.ttf",
+        "IBMPlexSansArabic-Regular.ttf",
+        "IBMPlexSansArabic-Bold.ttf",
+    ] {
+        let src = manifest.join(format!("../../assets/fonts/{name}"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        compress_gz(&src, &fonts_out.join(format!("{name}.gz")));
+    }
+}
+
 fn main() {
     build_id();
     // The Android library is built from here as well.
-    let connect = if std::path::Path::new("src/connect").is_dir() { "src/connect" } else { "../mystify/src/connect" };
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let app = if manifest_dir.join("src/connect").is_dir() { manifest_dir } else { manifest_dir.join("../mystify") };
+    compress_embedded_assets(&app);
+    let connect = app.join("src/connect").to_string_lossy().replace('\\', "/");
     println!("cargo:rerun-if-changed={connect}/wire.proto");
     protobuf_codegen::Codegen::new()
         .pure()
-        .include(connect)
+        .include(&connect)
         .input(format!("{connect}/wire.proto"))
         .cargo_out_dir("connect")
         .run_from_script();

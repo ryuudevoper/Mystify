@@ -232,7 +232,12 @@ pub(crate) fn autoscroll_velocity(delta: f32) -> f32 {
             if restored { max.max(s.axes[a].target) } else { max }
         });
         let wheel = ui.ctx.scroll_area_axes(id, view.intersect(ui.clip), ui.layer, self.x, self.y);
-        let wheel = [wheel.x, wheel.y];
+        let speed = if ui.ctx.scroll_speed.is_finite() && ui.ctx.scroll_speed > 0.0 {
+            ui.ctx.scroll_speed.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let wheel = [wheel.x * speed, wheel.y * speed];
         let view_clip = view.intersect(ui.clip);
         // Middle mouse button toggles autoscroll or scrolls while held and dragged.
         if ui.ctx.autoscroll.is_none()
@@ -708,5 +713,34 @@ mod tests {
         assert!(dragged > after, "expected hold-drag scroll to continue");
         draw(&mut ctx, 0.28, &[Event::MiddleUp]);
         assert!(!ctx.autoscrolling(), "releasing after drag exits autoscroll");
+    }
+
+    #[test]
+    fn wheel_scroll_scales_with_context_scroll_speed() {
+        use crate::input::Event;
+        let run = |speed: f32| -> f32 {
+            let mut ctx = Context::new();
+            ctx.scroll_speed = speed;
+            let mut off = 0.0;
+            for (t, events) in [
+                (0.00, &[Event::PointerMoved(vec2(200.0, 100.0))][..]),
+                (0.02, &[]),
+                (0.04, &[Event::Scroll(vec2(0.0, -56.0))]),
+                (0.08, &[]),
+            ] {
+                ctx.begin_frame(vec2(400.0, 200.0), 1.0, t, events);
+                region(&mut ctx, "page", rect(0.0, 0.0, 400.0, 200.0), |ui| {
+                    ScrollArea::new().show(ui, |ui| {
+                        ui.space(2000.0);
+                    });
+                    off = scroll_offset(ui, "scroll").y;
+                });
+                ctx.end_frame();
+            }
+            off
+        };
+        let normal = run(1.0);
+        let fast = run(2.0);
+        assert!(normal > 0.0 && fast > normal * 1.8 && fast < normal * 2.2, "normal={normal}, fast={fast}");
     }
 }

@@ -110,6 +110,8 @@ pub trait App {
     /// How much larger than usual the interface is drawn. It stops where the window
     /// would have less room than [`Options::min_size`].
     fn zoom(&self) -> f32 { 1.0 }
+    /// Logical minimum for the current layout, including temporary compact windows.
+    fn layout_min_size(&self, normal: (f32, f32)) -> (f32, f32) { normal }
     /// Opt in to servicing background work without drawing a minimized window.
     fn minimized_interval(&self) -> Option<Duration> { None }
     /// The interface shows what is behind the window, so frames must not wait in a queue
@@ -367,7 +369,11 @@ fn frame_interval(limit: Option<Duration>, paced: bool, refresh: Option<Duration
 
 /// Time between two refreshes of the display that `window` is on.
 fn refresh_interval(window: &Window) -> Option<Duration> {
-    let millihertz = window.current_monitor()?.refresh_rate_millihertz()?;
+    let millihertz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .or_else(|| window.primary_monitor().and_then(|m| m.refresh_rate_millihertz()))
+        .or_else(|| window.available_monitors().filter_map(|m| m.refresh_rate_millihertz()).max())?;
     (millihertz >= 1000).then(|| Duration::from_secs_f64(1000.0 / f64::from(millihertz)))
 }
 
@@ -401,6 +407,13 @@ fn zoom_leaves_room_for_the_smallest_window() {
     assert_eq!(ppp(608, 432, 1.0, 1.0), 0.8, "a tiled window can be smaller than allowed");
     assert_eq!(ppp(100, 100, 1.0, 1.0), 0.5, "but it stays readable");
     assert_eq!(ppp(400, 300, 1.0, 0.5), 0.5);
+    for height in [60, 104, 320] {
+        for dpi in [1, 2] {
+            let size = PhysicalSize::new(320 * dpi, height * dpi);
+            let min = (320., height.min(104) as f32);
+            assert_eq!(pixels_per_point(size, dpi as f64, 1., min), dpi as f32);
+        }
+    }
 }
 
 /// The number that Android has for a key that controls music.
@@ -861,7 +874,7 @@ impl<A: App> Host<A> {
 
         if let Some(renderer) = &mut live.renderer { self.ctx.apply_stats(renderer.poll_stats()); }
         let scale = live.window.scale_factor();
-        let ppp = pixels_per_point(PhysicalSize { width, height }, scale, self.app.zoom(), self.options.min_size);
+        let ppp = pixels_per_point(PhysicalSize { width, height }, scale, self.app.zoom(), self.app.layout_min_size(self.options.min_size));
         self.ctx.zoom = ppp / scale as f32;
         let size = vec2(width as f32, height as f32) / ppp;
         let mut events = std::mem::take(&mut self.events);
@@ -1282,7 +1295,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         }
         let ppp = self.live.as_ref().map_or(1.0, |l| {
             let (size, scale) = (l.window.inner_size(), l.window.scale_factor());
-            pixels_per_point(size, scale, self.app.zoom(), self.options.min_size).into()
+            pixels_per_point(size, scale, self.app.zoom(), self.app.layout_min_size(self.options.min_size)).into()
         });
         self.present |= matches!(
             &ev,
@@ -1469,7 +1482,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                     let old_mon = live.settled_monitor;
                     let dest_mon = destination_monitor_key(&live.window, old_mon, new_scale);
                     let same_mon = dest_mon == old_mon;
-                    let min_size = self.options.min_size;
+                    let min_size = self.app.layout_min_size(self.options.min_size);
                     if !live.window.is_maximized() && live.window.fullscreen().is_none() {
                         let cur = live.window.inner_size();
                         if cur.width > 0 && cur.height > 0 {
@@ -1514,7 +1527,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                             // so we never fight the OS drag loop or ping-pong across the bezel.
                             live.pending_monitor = mon;
                         } else {
-                            apply_monitor_transition(live, mon, self.options.min_size);
+                            apply_monitor_transition(live, mon, self.app.layout_min_size(self.options.min_size));
                         }
                     } else {
                         live.pending_monitor = None;
@@ -1574,7 +1587,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 let clamp_after_dpi = std::mem::take(&mut live.needs_clamp);
                 live.pending_monitor = None;
                 if mon != live.settled_monitor {
-                    apply_monitor_transition(live, mon, self.options.min_size);
+                    apply_monitor_transition(live, mon, self.app.layout_min_size(self.options.min_size));
                     self.present = true;
                     self.redraw = true;
                 } else if clamp_after_dpi
@@ -1590,7 +1603,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                         scale,
                         None,
                         Some(area_size),
-                        self.options.min_size,
+                        self.app.layout_min_size(self.options.min_size),
                     );
                     if target != cur && cur.width > 0 && cur.height > 0 {
                         let _ = live.window.request_inner_size(target);

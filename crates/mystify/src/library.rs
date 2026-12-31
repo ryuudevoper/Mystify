@@ -759,10 +759,14 @@ impl Desk {
         let library = tr("Library");
         let name = ui.ctx.measure(library, 17., Weight::Bold).x;
         text(ui, sub(b, 0., 0., name + 4., 28.), library, 17., Weight::Bold, WHITE);
-        if icon(ui, "fold", sub(b, name + 4., 0., 28., 28.), Icon::Sidebar, tr("Show covers only"), false) {
+        let r = side_button(ui, "fold", sub(b, name + 8., -2., 40., 32.), Icon::Sidebar, tr("Show covers only"));
+        if r.hovered {
+            tooltip(ui.ctx, r.id, r.rect, tr("Show covers only"))
+        }
+        if r.clicked() {
             self.fold_library(true)
         }
-        let show_grid_btn = w - name - 4. - 28. >= 128.;
+        let show_grid_btn = w - name - 48. >= 128.;
         let search_x = if show_grid_btn { w - 124. } else { w - 92. };
         if icon(ui, "search", sub(b, search_x, 0., 28., 28.), Icon::Search, tr("Search in Library"), self.v.library_search) {
             self.search_library(ui.ctx, !self.v.library_search)
@@ -833,7 +837,8 @@ impl Desk {
             self.save();
             ui.ctx.request_repaint();
         } else if r.clicked() {
-            self.updater.open_offer(ui.ctx.time);
+            self.updater.check_now();
+            ui.ctx.toast(Some(Icon::Download), tr("Checking for updates…"));
             ui.ctx.request_repaint();
         }
         58.
@@ -842,7 +847,8 @@ impl Desk {
     pub fn update_icon(&mut self, ui: &mut Ui, a: Rect) -> bool {
         let Some((version, _)) = self.updater.banner_version(&self.extra.dismissed_update) else { return false };
         if icon(ui, "update-icon", a, Icon::Download, &tf("Update to {version}", &[("version", &version)]), true) {
-            self.updater.open_offer(ui.ctx.time);
+            self.updater.check_now();
+            ui.ctx.toast(Some(Icon::Download), tr("Checking for updates…"));
             ui.ctx.request_repaint()
         }
         let dot = Rect::from_center_size(vec2(a.right() - 7., a.top() + 7.), Vec2::splat(7.));
@@ -1407,7 +1413,7 @@ impl Desk {
             self.cover(ui, a, &i.art, i.kind == LibraryKind::Artist, item_icon(i))
         }
     }
-    /// The library folded to covers. A press on its edge opens it again.
+    /// The library folded to covers. Click or drag its edge to open it.
     pub fn rail(&mut self, ui: &mut Ui, history: bool) {
         let a = ui.available();
         let mut y = 12.;
@@ -1567,7 +1573,18 @@ impl Desk {
         out
     }
 
-    fn clear_track_selection(&mut self) {
+    /// The rows of `l` that are selected, where they can be removed.
+    pub fn selected_rows(&self, l: &PlaylistPage) -> Vec<String> {
+        // Imported files are deleted, not removed.
+        let imported = l.uri.starts_with("spotify:playlist:37i9dQZE") && l.title.eq_ignore_ascii_case("Local Files");
+        if imported || self.v.selected_tracks.is_empty() || self.v.selection_uri != canonical_uri(&l.uri) {
+            return Vec::new();
+        }
+        let rows = l.tracks.iter().zip(&l.uids);
+        rows.filter(|(t, id)| !id.is_empty() && self.v.selected_tracks.contains(&t.uri)).map(|(_, id)| id.clone()).collect()
+    }
+
+    pub fn clear_track_selection(&mut self) {
         self.v.selecting = false;
         self.v.selected_tracks.clear();
         self.v.selection_uri.clear();
@@ -1741,12 +1758,12 @@ impl Desk {
 
     fn click_track_row_selection(&mut self, ui: &mut Ui, list: &Rows, display_index: usize, shift: bool) {
         let key = canonical_uri(list.uri);
-        if !self.v.selecting || self.v.selection_uri != key {
-            self.v.selecting = true;
+        if self.v.selection_uri != key {
             self.v.selection_uri = key;
             self.v.selected_tracks.clear();
             self.v.selection_anchor = None;
         }
+        self.v.selecting = true;
         let len = list.order.map_or(list.tracks.len(), |o| o.len().min(list.tracks.len()));
         let idx_at = |i: usize| list.order.map_or(i, |o| o.get(i).copied().unwrap_or(i));
         let at = |i: usize| list.tracks.get(idx_at(i));
@@ -1759,7 +1776,7 @@ impl Desk {
                 };
                 for i in a..=b.min(len.saturating_sub(1)) {
                     if let Some(t) = at(i) {
-                        if offline::can_download(t) {
+                        if can_drag_track(t) || offline::can_download(t) {
                             self.v.selected_tracks.insert(t.uri.clone());
                         }
                     }
@@ -1770,7 +1787,7 @@ impl Desk {
             }
         }
         if let Some(t) = at(display_index) {
-            if offline::can_download(t) {
+            if can_drag_track(t) || offline::can_download(t) {
                 if !self.v.selected_tracks.remove(&t.uri) {
                     self.v.selected_tracks.insert(t.uri.clone());
                 }
@@ -1790,43 +1807,144 @@ impl Desk {
         } else {
             tf("{count} selected", &[("count", &count.to_string())])
         };
-        let room = (a.width() - 340.).max(110.);
+        let rows = list.own.map(|l| self.selected_rows(l)).unwrap_or_default();
+        let room = (a.width() - if list.own.is_some() { 376. } else { 340. }).max(90.);
         let l = clamp(ui, &label, 13.5, Weight::Semibold, room, 1);
         ui.painter().text(vec2(a.left() + 14., a.center().y - l.size.y * 0.5), &l, WHITE);
         let can = !tracks.is_empty();
+        let downloadable: Vec<Track> = tracks
+            .iter()
+            .filter(|t| offline::can_download(t))
+            .cloned()
+            .collect();
+        let can_dl = !downloadable.is_empty();
         let mut x = a.right() - 8.;
         let cancel_w = 32.;
         let cancel = rect(x - cancel_w, a.top() + 6., cancel_w, 32.);
         let clear = icon(ui, "select-cancel", cancel, Icon::Close, tr("Cancel"), false);
-        x -= cancel_w + 8.;
-        let dl = tr("Download");
-        let dl_w = (ui.ctx.measure(dl, 13.5, Weight::Semibold).x + 44.).max(94.);
-        let dl_rect = rect(x - dl_w, a.top() + 6., dl_w, 32.);
+        x -= cancel_w + 6.;
+
         let old = ui.enabled;
+        let to_rect = rect(x - 32., a.top() + 6., 32., 32.);
+        ui.enabled = old && can_dl;
+        let to_folder = icon(ui, "select-download-to", to_rect, Icon::Folder, tr("Download to…"), false);
+        x -= 36.;
+
+        let dl_rect = rect(x - 32., a.top() + 6., 32., 32.);
+        ui.enabled = old && can_dl;
+        let download = icon(ui, "select-download", dl_rect, Icon::Download, tr("Download"), false);
+        x -= 36.;
+
+        let q_rect = rect(x - 32., a.top() + 6., 32., 32.);
         ui.enabled = old && can;
-        let download = pill(ui, "select-download", dl_rect, dl, Some(Icon::Download), false);
-        ui.enabled = old;
-        x -= dl_w + 8.;
-        let to_label = tr("Download to…");
-        let to_w = (ui.ctx.measure(to_label, 13.5, Weight::Semibold).x + 44.).max(112.);
-        let mut to_folder = false;
-        if x - to_w > a.left() + 90. {
-            let to_rect = rect(x - to_w, a.top() + 6., to_w, 32.);
-            ui.enabled = old && can;
-            to_folder = pill(ui, "select-download-to", to_rect, to_label, Some(Icon::Folder), false);
-            ui.enabled = old;
+        let queue_all = icon(ui, "select-queue", q_rect, Icon::Queue, tr("Add to queue"), false);
+        x -= 36.;
+
+        let like_rect = rect(x - 32., a.top() + 6., 32., 32.);
+        ui.enabled = old && can;
+        let like_all = icon(ui, "select-like", like_rect, Icon::Heart, tr("Save to Liked Songs"), false);
+        x -= 36.;
+
+        let mut remove = false;
+        if list.own.is_some() {
+            let r = rect(x - 32., a.top() + 6., 32., 32.);
+            ui.enabled = old && !rows.is_empty();
+            remove = icon(ui, "select-remove", r, Icon::Trash, tr("Remove from playlist"), false);
+            x -= 36.;
         }
+        x -= 4.;
+
+        let add_label = tr("Add to playlist");
+        let add_w = (ui.ctx.measure(add_label, 13., Weight::Semibold).x + 40.).max(118.);
+        let add_rect = rect(x - add_w, a.top() + 6., add_w, 32.);
+        ui.enabled = old && can;
+        let add_clicked = pill(ui, "select-add-playlist", add_rect, add_label, Some(Icon::Plus), false);
+        ui.enabled = old;
+
+        let popup_id = Id::new("batch-add-playlist");
+        if add_clicked && can {
+            ui.ctx.toggle_popup(popup_id);
+        }
+        if ui.ctx.popup_open(popup_id) {
+            if !can {
+                ui.ctx.close_popups();
+            } else {
+                let playlists: Vec<LibraryItem> = self
+                    .library()
+                    .iter()
+                    .filter(|i| save_menu::own_playlist(i))
+                    .cloned()
+                    .collect();
+                let mut chosen: Option<LibraryItem> = None;
+                let mut add_liked = false;
+                rust_glass::widgets::popup::popup(ui.ctx, popup_id, add_rect, 256., |ui| {
+                    if ui.add(MenuItem::new(tr("Liked Songs")).icon(Icon::Heart)).clicked() {
+                        add_liked = true;
+                    }
+                    if !playlists.is_empty() {
+                        ui.space(4.);
+                        let sep = row(ui, 1.);
+                        ui.painter().fill(sep, 0., tone(0.1));
+                        ui.space(4.);
+                        let list_h = (playlists.len() as f32 * 34.).min(260.);
+                        ScrollArea::new()
+                            .id("batch-add-playlists-scroll")
+                            .height(list_h)
+                            .show(ui, |ui| {
+                                for pl in &playlists {
+                                    if ui.add(MenuItem::new(&pl.name).icon(Icon::Music)).clicked() {
+                                        chosen = Some(pl.clone());
+                                    }
+                                }
+                            });
+                    }
+                });
+                if add_liked {
+                    ui.ctx.close_popups();
+                    let liked_item = LibraryItem {
+                        uri: LIKED.into(),
+                        name: tr("Liked Songs").into(),
+                        kind: LibraryKind::LikedSongs,
+                        ..Default::default()
+                    };
+                    self.drop_songs_on_library_item(ui.ctx, &liked_item, tracks.clone());
+                } else if let Some(pl) = chosen {
+                    ui.ctx.close_popups();
+                    self.drop_songs_on_library_item(ui.ctx, &pl, tracks.clone());
+                }
+            }
+        }
+
         if clear {
+            ui.ctx.close_popups();
             self.clear_track_selection();
             ui.ctx.request_repaint();
-        } else if can && download {
+        } else if remove {
+            ui.ctx.close_popups();
+            self.change(ui.ctx, changes::Change::RemoveMany(list.uri.into(), rows));
+        } else if can && like_all {
+            ui.ctx.close_popups();
+            let liked_item = LibraryItem {
+                uri: LIKED.into(),
+                name: tr("Liked Songs").into(),
+                kind: LibraryKind::LikedSongs,
+                ..Default::default()
+            };
+            self.drop_songs_on_library_item(ui.ctx, &liked_item, tracks);
+        } else if can && queue_all {
+            ui.ctx.close_popups();
+            self.queue_tracks_batch(ui.ctx, &tracks);
+            self.clear_track_selection();
+        } else if can_dl && download {
+            ui.ctx.close_popups();
             let source = list.uri.to_string();
             self.clear_track_selection();
-            self.start_export(ui.ctx, tracks, source, None);
-        } else if can && to_folder {
+            self.start_export(ui.ctx, downloadable, source, None);
+        } else if can_dl && to_folder {
+            ui.ctx.close_popups();
             let source = list.uri.to_string();
             self.clear_track_selection();
-            self.pick_download_folder(ui.ctx, Some(offline::ExportPick { tracks, source }));
+            self.pick_download_folder(ui.ctx, Some(offline::ExportPick { tracks: downloadable, source }));
         }
     }
 
@@ -1846,6 +1964,13 @@ impl Desk {
         let playback_order = sorted.as_ref().map(|full| sorted_subset(full, playback));
         let list = Rows { order: display_order.as_deref().or(list.order), ..list };
         let playback = playback_order.as_deref().or(playback);
+        if let Some(l) = list.own.filter(|_| !self.v.editing && self.v.menu.is_none()) {
+            let rows = self.selected_rows(l);
+            // The key above Return on a Mac.
+            if !rows.is_empty() && (ui.ctx.input.take_key(Key::Delete) || cfg!(target_os = "macos") && ui.ctx.input.take_key(Key::Backspace)) {
+                self.change(ui.ctx, changes::Change::RemoveMany(list.uri.into(), rows));
+            }
+        }
         let (w, h) = (ui.available_width(), self.look.row);
         let dismissible = self.can_dismiss_tracks(list.uri);
         let ts = list.tracks;
@@ -2105,7 +2230,7 @@ impl Desk {
                 self.popup(ui.ctx, Menu::TrackColumns);
             }
             if let Some(key) = picked_sort {
-                self.set_playlist_sort(list.uri, sort.click_header(key));
+                self.set_playlist_sort(list.uri, sort.click_header(key, PlaylistSortSetting::original(liked_page)));
                 ui.ctx.request_repaint();
             }
         }
@@ -2138,8 +2263,8 @@ impl Desk {
             };
             let r = row_hit(ui, id, b, name);
             let available = t.is_playable();
-            if can_drag_track(t) && !choosing {
-                let reorder = can_reorder.then(|| source.clone()).flatten();
+            if can_drag_track(t) && (!choosing || self.v.selected_tracks.contains(&t.uri)) {
+                let reorder = (!choosing && can_reorder).then(|| source.clone()).flatten();
                 self.maybe_start_song_drag_with_reorder(ui.ctx, r.id, reorder, || {
                     if !self.v.selected_tracks.is_empty() && self.v.selected_tracks.contains(&t.uri) {
                         self.selected_tracks_in(&list)
@@ -2179,8 +2304,9 @@ impl Desk {
             let hover = self.extra.row_hover(ui.ctx, id, inside);
             let play_hover = if available { hover } else { 0. };
             let on = available && self.current(&t.uri);
-            let pickable = offline::can_download(t);
-            let picked = choosing && pickable && self.v.selected_tracks.contains(&t.uri);
+            let pickable = can_drag_track(t) || offline::can_download(t);
+            let same_list = canonical_uri(list.uri) == self.v.selection_uri;
+            let picked = same_list && pickable && self.v.selected_tracks.contains(&t.uri);
             match css::active().parts.get(css::Part::Lists) {
                 1 => ui.painter().fill(rect(b.left(), b.bottom() - 1., b.width(), 1.), 0., muted_color().fade(0.18)),
                 2 if i % 2 == 0 => ui.painter().fill(b, if flat { 4. } else { h * 0.24 }, text_color().fade(0.045)),
@@ -2337,14 +2463,29 @@ impl Desk {
             }
             if dots || r.secondary_clicked && !on_artist {
                 self.popup(ui.ctx, Menu::track(t.clone(), source))
-            } else if r.clicked() && ui.ctx.dragged::<DraggedSongs>().is_none() {
+            } else if (r.clicked() || r.double_clicked) && ui.ctx.dragged::<DraggedSongs>().is_none() {
                 let mods = ui.ctx.input.modifiers;
+                let clicked_play_col = ui
+                    .ctx
+                    .input
+                    .pointer
+                    .is_some_and(|p| index.contains(p));
                 if choosing {
-                    if pickable {
+                    if pickable && r.clicked() {
                         self.click_track_row_selection(ui, &list, i, mods.shift);
                     }
-                } else if (mods.command || mods.ctrl || mods.shift) && pickable {
+                } else if (mods.command || mods.ctrl || mods.shift) && pickable && r.clicked() {
                     self.click_track_row_selection(ui, &list, i, mods.shift);
+                    ui.ctx.request_repaint();
+                } else if self.extra.double_click_to_play && !r.double_clicked && !clicked_play_col {
+                    // Single click selects the row without interrupting playback when double-click mode is enabled.
+                    let key = canonical_uri(list.uri);
+                    self.v.selection_uri = key;
+                    self.v.selected_tracks.clear();
+                    if pickable {
+                        self.v.selected_tracks.insert(t.uri.clone());
+                    }
+                    self.v.selection_anchor = Some(i);
                     ui.ctx.request_repaint();
                 } else if !available {
                     ui.ctx.toast(Some(Icon::Info), tr("This song is not available."));

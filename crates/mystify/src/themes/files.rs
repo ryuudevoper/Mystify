@@ -20,6 +20,29 @@ pub fn is_own(id: &str) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ThemeSettingKind {
+    Slider {
+        min: f32,
+        max: f32,
+        default: f32,
+        unit: String,
+    },
+    Toggle {
+        default: bool,
+    },
+    Color {
+        default: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeSetting {
+    pub key: String,
+    pub label: String,
+    pub kind: ThemeSettingKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub id: String,
     pub file: String,
@@ -28,6 +51,7 @@ pub struct Theme {
     pub author: String,
     /// What it is like, in a sentence.
     pub about: String,
+    pub update_url: String,
     /// The version of the interface it is made for. Without one it leaves the choice alone.
     pub layout: Option<Skin>,
     pub font: Option<String>,
@@ -36,6 +60,10 @@ pub struct Theme {
     pub wallpaper: Option<String>,
     pub dim: u8,
     pub colors: CustomTheme,
+    /// Named color scheme CSS sections declared via `/* @scheme Name */`.
+    pub schemes: Vec<(String, String)>,
+    /// Declarative theme controls declared via `/* @setting key: ... */`.
+    pub settings: Vec<ThemeSetting>,
     /// JavaScript that changes the look while the app runs.
     pub script: Option<String>,
     stamp: Option<(SystemTime, u64)>,
@@ -49,12 +77,20 @@ impl Theme {
             plain_name(inside).then(|| inside.to_owned())
         };
         let about = |key: &str| about(&source, key).map(|at| source[at].to_owned()).filter(|v| !v.is_empty());
+        let (base_css, schemes) = parse_schemes(&source);
+        let settings = parse_theme_settings(&source);
+        let update_url = about("updateurl")
+            .or_else(|| about("update-url"))
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or_default();
+        let colors = style(&base_css);
         Self {
             id: format!("{OWN}{file}"),
             file: file.to_owned(),
             name: about("name").unwrap_or_else(|| file.trim_end_matches(".css").to_owned()),
             author: about("author").unwrap_or_default(),
             about: about("about").unwrap_or_default(),
+            update_url,
             layout: about("layout").and_then(|l| match l.to_ascii_lowercase().as_str() {
                 "glass" => Some(Skin::Glass),
                 "spotify" => Some(Skin::Spotify),
@@ -64,15 +100,56 @@ impl Theme {
             title_font: value("--title-font"),
             wallpaper: value("--wallpaper").and_then(picture),
             dim: value("--wallpaper-dim").and_then(|v| css::parse_opacity(&v)).map_or(DIM, |v| (v * 100.).round() as u8),
-            colors: style(&source),
+            colors,
+            schemes,
+            settings,
             script: script(&source).map(|at| source[at].trim().to_owned()).filter(|s| !s.is_empty()),
             stamp: None,
             source,
         }
     }
+    /// Resolves base CSS plus selected `@scheme` and `@setting` overrides.
+    pub fn resolved_colors(
+        &self,
+        scheme: Option<&str>,
+        overrides: Option<&HashMap<String, String>>,
+    ) -> CustomTheme {
+        if self.schemes.is_empty() && self.settings.is_empty() {
+            return self.colors;
+        }
+        let (base_css, _) = parse_schemes(&self.source);
+        let mut combined = base_css;
+        if let Some((_, css_part)) = scheme
+            .and_then(|name| self.schemes.iter().find(|(n, _)| n == name))
+            .or_else(|| self.schemes.first())
+        {
+            combined.push('\n');
+            combined.push_str(css_part);
+        }
+        if !self.settings.is_empty() {
+            combined.push_str("\n:root {\n");
+            for s in &self.settings {
+                let val = overrides
+                    .and_then(|m| m.get(&s.key))
+                    .cloned()
+                    .unwrap_or_else(|| match &s.kind {
+                        ThemeSettingKind::Slider { default, unit, .. } => format!("{default}{unit}"),
+                        ThemeSettingKind::Toggle { default } => if *default { "1" } else { "0" }.to_owned(),
+                        ThemeSettingKind::Color { default } => default.clone(),
+                    });
+                combined.push_str(&format!("  --{}: {val};\n", s.key));
+            }
+            combined.push_str("}\n");
+        }
+        style(&combined)
+    }
     /// Whether the file says anything that is understood here.
     fn is_empty(&self) -> bool {
-        self.colors == CustomTheme::default() && self.script.is_none() && self.font.is_none() && self.wallpaper.is_none()
+        self.colors == CustomTheme::default()
+            && self.script.is_none()
+            && self.font.is_none()
+            && self.wallpaper.is_none()
+            && self.schemes.is_empty()
     }
     /// Sets a variable and leaves the rest of the file as it is.
     pub fn set(&mut self, name: &str, value: &str) {
@@ -159,7 +236,12 @@ fn about(source: &str, key: &str) -> Option<Range<usize>> {
     let mut start = 0;
     for line in source[..top].split_inclusive('\n') {
         let said = line.trim_start_matches(['/', '*', ' ', '\t']);
-        if let Some(rest) = said.strip_prefix('@').and_then(|l| l.strip_prefix(key)).filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+        let rest = said.strip_prefix('@').and_then(|l| {
+            l.get(..key.len())
+                .filter(|p| p.eq_ignore_ascii_case(key))
+                .map(|_| &l[key.len()..])
+        });
+        if let Some(rest) = rest.filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
             let value = rest.split("*/").next().unwrap_or_default().trim();
             let at = start + line.len() - rest.trim_start_matches([' ', '\t']).len();
             return Some(at..at + value.len());
@@ -217,16 +299,25 @@ impl Library {
         self.list.iter().find(|t| t.id == id)
     }
     pub fn base(&self, id: &str, palette: Palette) -> Base {
+        self.base_with(id, palette, None, None)
+    }
+    pub fn base_with(
+        &self,
+        id: &str,
+        palette: Palette,
+        scheme: Option<&str>,
+        overrides: Option<&HashMap<String, String>>,
+    ) -> Base {
         if id == "custom" {
             Base::Palette(palette)
         } else if let Some(theme) = self.find(id) {
-            Base::File(theme.colors)
+            Base::File(theme.resolved_colors(scheme, overrides))
         } else {
             super::find(id).map_or(Base::Plain, Base::Preset)
         }
     }
     /// Reads files that are new or have changed.
-    fn scan(&mut self, dir: &std::path::Path) {
+    pub fn scan(&mut self, dir: &std::path::Path) {
         self.scanned = Some(Instant::now());
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
         files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("css")));
@@ -408,6 +499,125 @@ impl Desk {
     }
 }
 
+fn parse_schemes(source: &str) -> (String, Vec<(String, String)>) {
+    let body = without_script(source);
+    let mut base = String::new();
+    let mut schemes: Vec<(String, String)> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let marker = trimmed
+            .strip_prefix("/*")
+            .and_then(|s| s.strip_suffix("*/"))
+            .map(str::trim)
+            .and_then(|s| s.strip_prefix("@scheme"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = marker {
+            if let Some(prev) = current.take() {
+                schemes.push(prev);
+            }
+            current = Some((name.chars().take(48).collect(), String::new()));
+            continue;
+        }
+        if let Some((_, ref mut buf)) = current {
+            buf.push_str(line);
+            buf.push('\n');
+        } else {
+            base.push_str(line);
+            base.push('\n');
+        }
+    }
+    if let Some(last) = current {
+        schemes.push(last);
+    }
+    (base, schemes)
+}
+
+fn pretty_key(key: &str) -> String {
+    let mut out = String::new();
+    for (i, word) in key.split(['-', '_']).filter(|w| !w.is_empty()).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            if i == 0 {
+                out.extend(first.to_uppercase());
+            } else {
+                out.push(first);
+            }
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() { key.to_owned() } else { out }
+}
+
+fn parse_theme_settings(source: &str) -> Vec<ThemeSetting> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(spec) = trimmed
+            .strip_prefix("/*")
+            .and_then(|s| s.strip_suffix("*/"))
+            .map(str::trim)
+            .and_then(|s| s.strip_prefix("@setting"))
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let Some((key_raw, rest_raw)) = spec.split_once(':') else { continue };
+        let key: String = key_raw
+            .trim()
+            .trim_start_matches('-')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if key.is_empty() || out.iter().any(|s: &ThemeSetting| s.key == key) {
+            continue;
+        }
+        let rest = rest_raw.trim();
+        let kind = if let Some(s) = rest.strip_prefix("slider") {
+            let Some((range_part, def_part)) = s.split_once('=') else { continue };
+            let Some((min_s, max_s)) = range_part.trim().split_once("..") else { continue };
+            let Ok(min) = min_s.trim().parse::<f32>() else { continue };
+            let Ok(max) = max_s.trim().parse::<f32>() else { continue };
+            if !(min.is_finite() && max.is_finite() && max > min) {
+                continue;
+            }
+            let def_trim = def_part.trim();
+            let num_len = def_trim
+                .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+                .unwrap_or(def_trim.len());
+            let Ok(default) = def_trim[..num_len].parse::<f32>() else { continue };
+            let unit = def_trim[num_len..].trim().to_owned();
+            ThemeSettingKind::Slider { min, max, default: default.clamp(min, max), unit }
+        } else if let Some(s) = rest.strip_prefix("toggle") {
+            let Some((_, def_part)) = s.split_once('=') else { continue };
+            let d = def_part.trim().eq_ignore_ascii_case("true") || def_part.trim() == "1";
+            ThemeSettingKind::Toggle { default: d }
+        } else if let Some(s) = rest.strip_prefix("color") {
+            let Some((_, def_part)) = s.split_once('=') else { continue };
+            let val = def_part.trim();
+            if css::parse_color(val).is_none() {
+                continue;
+            }
+            ThemeSettingKind::Color { default: val.to_owned() }
+        } else {
+            continue;
+        };
+        out.push(ThemeSetting {
+            label: pretty_key(&key),
+            key,
+            kind,
+        });
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +727,37 @@ mod tests {
         assert!([c.panel_radius, c.card_radius, c.button_radius, c.cover_radius, c.gap, c.row_height, c.cover_size].iter().all(Option::is_some));
         let full = Base::File(c).colors(Skin::Spotify);
         assert_eq!((full.button_bg, full.play_bg), (c.raised, c.accent), "the rest comes from the main colors");
+    }
+    #[test]
+    fn parses_update_url_schemes_settings_and_contrast_ratio() {
+        let src = r#"/*
+ * @name Multi
+ * @updateURL https://raw.githubusercontent.com/a/b/main/multi.css
+ */
+/* @setting panel-radius: slider 0..24 = 12px */
+/* @setting accent: color = #ff5500 */
+/* @setting compact: toggle = false */
+:root { --panel: #101010; }
+/* @scheme Mocha */
+:root { --accent: #cba6f7; }
+/* @scheme Latte */
+:root { --accent: #8839ef; --panel: #eff1f5; }
+"#;
+        let t = Theme::parse("multi.css", src.into());
+        assert_eq!(t.update_url, "https://raw.githubusercontent.com/a/b/main/multi.css");
+        assert_eq!(t.schemes.len(), 2);
+        assert_eq!(t.schemes[0].0, "Mocha");
+        assert_eq!(t.schemes[1].0, "Latte");
+        assert_eq!(t.settings.len(), 3);
+        let mocha = t.resolved_colors(Some("Mocha"), None);
+        assert_eq!(mocha.panel_radius, Some(12.));
+        assert_eq!(mocha.accent, Some(Color::hex(0xff5500)));
+        let mut overrides = HashMap::new();
+        overrides.insert("accent".into(), "#123456".into());
+        let latte = t.resolved_colors(Some("Latte"), Some(&overrides));
+        assert_eq!(latte.panel, Some(Color::hex(0xeff1f5)));
+        assert_eq!(latte.accent, Some(Color::hex(0x123456)));
+        assert!(editor::contrast_ratio(Color::WHITE, Color::BLACK) > 20.0);
+        assert!((editor::contrast_ratio(Color::hex(0x444444), Color::hex(0x444444)) - 1.0).abs() < 1e-4);
     }
 }

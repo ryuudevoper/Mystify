@@ -25,6 +25,10 @@ pub enum Change {
     },
     Restore(String, Track, Position),
     Remove(String, String),
+    /// Rows of a playlist, by their IDs.
+    RemoveMany(String, Vec<String>),
+    /// Songs that stood together, and where they go back to.
+    RestoreMany(String, Vec<(Vec<Track>, Position)>),
     Move(String, String, Position),
     Place(String, Root),
 }
@@ -57,6 +61,29 @@ fn restore_at(l: &PlaylistPage, uid: &str) -> Option<Change> {
     Some(Restore(l.uri.clone(), l.tracks[i].clone(), position))
 }
 
+/// Each run of removed rows goes back in front of the row that stays after it.
+fn restore_many_at(l: &PlaylistPage, uids: &[String]) -> Option<Change> {
+    if l.uids.len() != l.tracks.len() {
+        return None;
+    }
+    let mut runs = Vec::new();
+    let mut run = Vec::new();
+    for (t, uid) in l.tracks.iter().zip(&l.uids) {
+        if uids.contains(uid) {
+            run.push(t.clone());
+        } else if !run.is_empty() {
+            if uid.is_empty() {
+                return None;
+            }
+            runs.push((std::mem::take(&mut run), Position::BeforeUid(uid.clone())));
+        }
+    }
+    if !run.is_empty() {
+        runs.push((run, Position::Bottom));
+    }
+    (!runs.is_empty()).then(|| RestoreMany(l.uri.clone(), runs))
+}
+
 fn insert_at(uids: &[String], pos: &Position, fallback: usize) -> usize {
     match pos {
         Position::Top => 0,
@@ -87,13 +114,13 @@ impl Change {
             Pin(_, false) => tr("Unpinned"),
             Create(_, true) => tr("Folder created"),
             Create(_, false) | Collect(..) => tr("Playlist created"),
-            Edit(..) | Lists { .. } => tr("Changes saved"),
+            Edit(..) | Lists { .. } | RestoreMany(..) => tr("Changes saved"),
             Public(_, true) => tr("Made public"),
             Public(_, false) => tr("Made private"),
             Delete(_) => tr("Removed from library"),
             Add(..) | AddMany(..) => tr("Added to playlist"),
             Restore(..) => tr("Song restored"),
-            Remove(..) => tr("Removed from playlist"),
+            Remove(..) | RemoveMany(..) => tr("Removed from playlist"),
             Move(..) => tr("Track moved"),
             Place(..) => tr("Playlist moved"),
         }
@@ -191,6 +218,19 @@ impl Change {
                 actions::add_to_playlist(a, &u, &[uri], pos, None).await?
             }
             Remove(u, id) => actions::remove_from_playlist(a, &u, &[id]).await?,
+            RemoveMany(u, ids) => {
+                for ids in ids.chunks(100) {
+                    actions::remove_from_playlist(a, &u, ids).await?
+                }
+            }
+            RestoreMany(u, runs) => {
+                for (ts, pos) in runs {
+                    let uris: Vec<String> = ts.iter().map(local_files::spotify_playlist_uri).collect();
+                    for uris in uris.chunks(100) {
+                        actions::add_to_playlist(a, &u, uris, pos.clone(), None).await?
+                    }
+                }
+            }
             Move(u, id, pos) => actions::move_playlist_items(a, &u, &[id], pos).await?,
             Place(u, pos) => actions::move_in_rootlist(a, user, &[u], pos).await?,
         }
@@ -204,7 +244,7 @@ impl Change {
                 let lists = add.iter().map(|(u, _)| u).chain(remove).map(|u| Route::item(u));
                 lists.chain(liked.map(|_| Route::item(LIKED))).chain([Route::library()]).collect()
             }
-            Add(u, ..) | AddMany(u, ..) | Restore(u, ..) | Remove(u, _) | Move(u, ..) | Edit(u, ..) | Public(u, _)
+            Add(u, ..) | AddMany(u, ..) | Restore(u, ..) | Remove(u, _) | RemoveMany(u, _) | RestoreMany(u, _) | Move(u, ..) | Edit(u, ..) | Public(u, _)
                 if !u.contains(":folder:") =>
             {
                 vec![Route::item(u), Route::library()]
@@ -336,6 +376,19 @@ impl Change {
                         l.tracks.insert(i, normalize_playlist_track(t.clone()));
                         l.uids.insert(i, String::new());
                     }
+                    RestoreMany(_, runs) => {
+                        l.uids.resize(l.tracks.len(), String::new());
+                        for (ts, pos) in runs {
+                            let i = insert_at(&l.uids, pos, l.tracks.len());
+                            l.tracks.splice(i..i, ts.iter().cloned().map(normalize_playlist_track));
+                            l.uids.splice(i..i, ts.iter().map(|_| String::new()));
+                        }
+                    }
+                    RemoveMany(_, ids) if l.uids.len() == l.tracks.len() => {
+                        let mut rows = l.uids.iter();
+                        l.tracks.retain(|_| !ids.contains(rows.next().unwrap()));
+                        l.uids.retain(|id| !ids.contains(id));
+                    }
                     Remove(_, id) | Move(_, id, _)
                         if !id.is_empty() && l.uids.len() == l.tracks.len() =>
                     {
@@ -378,7 +431,7 @@ impl Desk {
     pub fn can_restore_song(&self, uri: &str) -> bool {
         self.pending.is_none() && self.v.collection_tools.last_removal.as_ref().is_some_and(|(c, at)| {
             at.elapsed() <= Duration::from_secs(30) && match c {
-                Restore(u, ..) => u == uri,
+                Restore(u, ..) | RestoreMany(u, _) => u == uri,
                 Like(_, true) => uri == LIKED || uri == LIKED_SONGS_URI,
                 _ => false,
             }
@@ -395,6 +448,10 @@ impl Desk {
                 Some(Page::List(l)) => restore_at(l, uid),
                 _ => None,
             },
+            RemoveMany(u, uids) => match self.pages.get(&Route::item(u)).map(AsRef::as_ref) {
+                Some(Page::List(l)) => restore_many_at(l, uids),
+                _ => None,
+            },
             Like(t, false) => Some(Like(t.clone(), true)),
             _ => None,
         };
@@ -405,14 +462,14 @@ impl Desk {
             _ => None,
         };
         let forget_undo = match &c {
-            Restore(..) => true,
+            Restore(..) | RestoreMany(..) => true,
             Like(t, true) => matches!(&self.v.collection_tools.last_removal, Some((Like(old, true), _)) if t.uri == old.uri),
             Add(u, t, _) => matches!(&self.v.collection_tools.last_removal, Some((Restore(list, old, _), _)) if u == list && t.uri == old.uri),
             Delete(u) => self.can_restore_song(u),
             _ => false,
         };
         let mut keys = c.keys();
-        if !matches!(c, Like(..) | LikeMany(_) | Lists { .. } | Follow(..) | Add(..) | AddMany(..) | Restore(..) | Remove(..) | Move(..)) {
+        if !matches!(c, Like(..) | LikeMany(_) | Lists { .. } | Follow(..) | Add(..) | AddMany(..) | Restore(..) | Remove(..) | RemoveMany(..) | RestoreMany(..) | Move(..)) {
             keys.extend(
                 self.pages
                     .keys()
@@ -463,6 +520,9 @@ impl Desk {
                 }
             }
         }
+        if matches!(c, RemoveMany(..)) {
+            self.clear_track_selection();
+        }
         self.v.revision += 1;
         let membership = if let Save(i, value) = &c {
             Some((
@@ -494,7 +554,12 @@ impl Desk {
                 operation: "add",
                 uris: ts.iter().map(|t| t.uri.clone()).collect(),
             }),
-            Remove(u, _) => Some(extensions::ChangeNotice::Playlist {
+            RestoreMany(u, runs) => Some(extensions::ChangeNotice::Playlist {
+                uri: u.clone(),
+                operation: "add",
+                uris: runs.iter().flat_map(|(ts, _)| ts).map(|t| t.uri.clone()).collect(),
+            }),
+            Remove(u, _) | RemoveMany(u, _) => Some(extensions::ChangeNotice::Playlist {
                 uri: u.clone(),
                 operation: "remove",
                 uris: Vec::new(),
@@ -540,10 +605,12 @@ impl Desk {
             return;
         };
         let mut add_after = None;
+        let saved = res.is_ok();
         match res {
             Err(msg) => {
                 self.v.create_add_track = None;
                 self.v.list_contents.clear();
+                self.v.lists_asked = false;
                 if let Some((u, value)) = undo.membership {
                     self.v.membership.insert(u, value);
                 }
@@ -587,6 +654,7 @@ impl Desk {
                 }
                 if let Some(u) = undo.delete {
                     self.forget_playlist(&u);
+                    self.v.list_contents.remove(&u);
                     self.pages.remove(&Route::item(&u));
                     self.pages.remove(&Route::Library(u.clone()));
                     if self.route.uri() == u {
@@ -608,6 +676,9 @@ impl Desk {
                 && matches!(&k, Route::Item(u, _) if self.is_downloaded(u));
             if sync_downloaded {
                 self.v.download_sync_failed.remove(&canonical_uri(k.uri()));
+            }
+            if saved && k.uri().starts_with("spotify:playlist:") {
+                self.jobs.saved_in(0, vec![LibraryItem { uri: k.uri().into(), kind: LibraryKind::Playlist, subtitle: "You".into(), ..Default::default() }]);
             }
             if k == Route::library() || self.pages.contains_key(&k) || sync_downloaded {
                 self.reload(k)
@@ -665,6 +736,32 @@ mod tests {
             let Page::List(restored) = page else { panic!() };
             assert_eq!(restored.tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
             assert_eq!(restored.uids.len(), restored.tracks.len());
+        }
+    }
+    #[test]
+    fn many_rows_go_and_come_back_in_order() {
+        let ids = ["a", "b", "c", "d", "e"];
+        let list = PlaylistPage {
+            uri: "p".into(),
+            tracks: ids.iter().map(|id| Track { uri: "same".into(), title: (*id).into(), ..Default::default() }).collect(),
+            uids: ids.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let titles = |p: &Page| match p {
+            Page::List(l) => {
+                assert_eq!(l.uids.len(), l.tracks.len());
+                l.tracks.iter().map(|t| t.title.clone()).collect::<String>()
+            }
+            _ => panic!(),
+        };
+        for (gone, left) in [("ab", "cde"), ("bd", "ace"), ("ade", "bc"), ("abcde", "")] {
+            let gone: Vec<String> = gone.chars().map(String::from).collect();
+            let inverse = restore_many_at(&list, &gone).unwrap();
+            let mut page = Page::List(list.clone());
+            RemoveMany("p".into(), gone).preview(&mut page, false);
+            assert_eq!(titles(&page), left);
+            inverse.preview(&mut page, false);
+            assert_eq!(titles(&page), "abcde");
         }
     }
     #[test]

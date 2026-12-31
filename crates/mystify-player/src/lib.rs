@@ -304,6 +304,7 @@ pub enum PlayerCommand {
     EndClips,
     SetShuffleMode(ShuffleMode),
     SetSmartCrossfade(bool),
+    SetManualCrossfade(bool),
     SetPauseOnDisconnect(bool),
     SetKeepQueue(bool),
     /// Temporary multiplier, independent of the user's saved volume.
@@ -395,6 +396,8 @@ pub enum PlayerCommand {
     /// Moves a track within the user queue, context order or autoplay tail.
     MoveUpcoming { from: usize, to: usize },
     AppendDj { revision: u64, tracks: Vec<Track> },
+    /// Appends additional tracks to the active context (e.g. full artist discography) without interrupting playback.
+    ExtendContext { context_uri: String, tracks: Vec<Track> },
     SkipDjSpeech(bool),
     Stop,
     /// Replaces the context/volume without starting playback (used for restore).

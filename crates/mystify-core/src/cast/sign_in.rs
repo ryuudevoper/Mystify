@@ -137,9 +137,9 @@ impl<S: Stream> Channel<'_, S> {
             .ok_or_else(|| anyhow!("the Cast device presented no certificate"))?
             .to_vec();
         check_connection_certificate(&peer, now)?;
-        let mut nonce = [0; 16];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
-            .map_err(|_| anyhow!("no random numbers"))?;
+        let nonce: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+            .map_err(|_| anyhow!("no random numbers"))?
+            .expose();
         self.send_payload(
             PLATFORM,
             NS_DEVICE_AUTH,
@@ -1247,8 +1247,11 @@ mod tests {
         let now = UnixTime::since_unix_epoch(Duration::from_secs(1_767_225_600));
 
         // The reply echoes no nonce, so the device signed `peer` alone.
-        verify(&reply, b"any", b"STRING", &GOOGLE_ROOTS, now).unwrap();
-        assert!(verify(&reply, b"any", b"STRINGS", &GOOGLE_ROOTS, now).is_err());
+        let challenge_bytes: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .expose();
+        verify(&reply, &challenge_bytes, b"STRING", &GOOGLE_ROOTS, now).unwrap();
+        assert!(verify(&reply, &challenge_bytes, b"STRINGS", &GOOGLE_ROOTS, now).is_err());
     }
 
     #[test]

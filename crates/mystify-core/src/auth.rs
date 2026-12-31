@@ -408,19 +408,7 @@ impl AuthSession {
             };
             match session.token().await {
                 Ok(token) => {
-                    if session.username().is_none() {
-                        if let Some(username) = crate::login::fetch_current_username(&token).await {
-                            if let Ok(mut g) = session.inner.username.lock() {
-                                *g = Some(username.clone());
-                            }
-                            if let Some(mut persisted) = load_stored_session() {
-                                if persisted.username.is_none() {
-                                    persisted.username = Some(username);
-                                    let _ = crate::login::save_stored_session(&persisted);
-                                }
-                            }
-                        }
-                    }
+                    session.ensure_username(&token).await;
                     return Ok(session);
                 }
                 Err(err) => {
@@ -437,20 +425,79 @@ impl AuthSession {
         Self::from_dbrts(dbrts).await
     }
 
+    /// Fetches and persists the account username when missing from a stored session.
+    pub async fn ensure_username(&self, token: &str) {
+        if self.username().is_some() {
+            return;
+        }
+        if let Some(username) = crate::login::fetch_current_username(token).await {
+            if let Ok(mut g) = self.inner.username.lock() {
+                *g = Some(username.clone());
+            }
+            if let Some(mut persisted) = load_stored_session() {
+                if persisted.username.is_none() {
+                    persisted.username = Some(username);
+                    let _ = crate::login::save_stored_session(&persisted);
+                }
+            }
+        }
+    }
+
     /// The saved login, without asking Spotify whether it still works: the first request finds
     /// out. `None` when it takes more to tell which account to use.
     pub fn saved() -> Option<Self> {
         if AccessToken::from_env().is_ok() {
             return None;
         }
-        let stored = load_stored_session()?;
-        let username = stored.username.clone().filter(|u| !u.is_empty())?;
-        // As in `from_default`, the login of the desktop app goes first for the same account.
-        let dbrts = Dbrts::load_default().ok().filter(|d| d.username.eq_ignore_ascii_case(&username));
-        Some(Self::from_saved(stored, username, dbrts))
+        let dbrts = Dbrts::load_default().ok();
+        let stored = load_stored_session();
+        if let Some(stored) = stored {
+            let username = stored
+                .username
+                .clone()
+                .filter(|u| !u.is_empty())
+                .or_else(|| {
+                    dbrts
+                        .as_ref()
+                        .map(|d| d.username.clone())
+                        .filter(|u| !u.is_empty())
+                });
+            // As in `from_default`, the login of the desktop app goes first for the same account.
+            let matching_dbrts = stored
+                .username
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .and_then(|u| dbrts.filter(|d| d.username.eq_ignore_ascii_case(u)));
+            return Some(Self::from_saved(stored, username, matching_dbrts));
+        }
+        let dbrts = dbrts?;
+        Some(Self::from_dbrts_saved(dbrts))
     }
 
-    fn from_saved(stored: crate::login::StoredSession, username: String, dbrts: Option<Dbrts>) -> Self {
+    /// Minimal offline-only session used when launching without internet access and
+    /// no cached login tokens, so downloaded playlists and local files remain playable.
+    pub fn offline_placeholder() -> Self {
+        Self {
+            inner: Arc::new(SessionInner {
+                username: std::sync::Mutex::new(None),
+                persist_standard: false,
+                state: tokio::sync::Mutex::new(SessionState {
+                    access_token: String::new(),
+                    expires_at_ms: 0,
+                    nonce: String::new(),
+                    refresh_token: String::new(),
+                    dbrts: None,
+                    fallback: None,
+                }),
+            }),
+        }
+    }
+
+    fn from_saved(
+        stored: crate::login::StoredSession,
+        username: Option<String>,
+        dbrts: Option<Dbrts>,
+    ) -> Self {
         let mut state = SessionState {
             access_token: String::new(),
             expires_at_ms: 0,
@@ -466,17 +513,17 @@ impl AuthSession {
         }
         Self {
             inner: Arc::new(SessionInner {
-                username: std::sync::Mutex::new(Some(username)),
+                username: std::sync::Mutex::new(username),
                 persist_standard: true,
                 state: tokio::sync::Mutex::new(state),
             }),
         }
     }
 
-    async fn from_dbrts(dbrts: Dbrts) -> Result<Self, SpotifyError> {
+    fn from_dbrts_saved(dbrts: Dbrts) -> Self {
         let nonce = dbrts.nonce.clone();
         let dbrts_username = (!dbrts.username.is_empty()).then(|| dbrts.username.clone());
-        let session = Self {
+        Self {
             inner: Arc::new(SessionInner {
                 username: std::sync::Mutex::new(dbrts_username),
                 persist_standard: false,
@@ -489,7 +536,11 @@ impl AuthSession {
                     fallback: None,
                 }),
             }),
-        };
+        }
+    }
+
+    async fn from_dbrts(dbrts: Dbrts) -> Result<Self, SpotifyError> {
+        let session = Self::from_dbrts_saved(dbrts);
         session.refresh().await?;
         Ok(session)
     }
@@ -873,16 +924,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_saved_login_is_used_without_asking() {
-        let session = AuthSession::from_saved(stored(now_ms() + 600_000), "mira".into(), None);
+        let session = AuthSession::from_saved(stored(now_ms() + 600_000), Some("mira".into()), None);
         assert_eq!(session.username().as_deref(), Some("mira"));
         assert_eq!(session.token().await.unwrap(), "own");
+    }
+
+    #[tokio::test]
+    async fn a_saved_login_without_username_is_used_without_asking() {
+        let session = AuthSession::from_saved(stored(now_ms() + 600_000), None, None);
+        assert!(session.username().is_none());
+        assert_eq!(session.token().await.unwrap(), "own");
+    }
+
+    #[test]
+    fn a_saved_desktop_login_is_built_without_asking() {
+        let desktop = Dbrts { username: "mira".into(), refresh_token: "x".into(), pem_private_key: "k".into(), nonce: "n".into() };
+        let session = AuthSession::from_dbrts_saved(desktop);
+        assert_eq!(session.username().as_deref(), Some("mira"));
+        assert!(!session.inner.persist_standard);
     }
 
     #[tokio::test]
     async fn our_own_login_steps_in_for_the_one_of_the_desktop_app() {
         // Its key cannot be read, so this fails before anything is sent.
         let desktop = Dbrts { username: "mira".into(), refresh_token: "x".into(), pem_private_key: "no key".into(), nonce: "n".into() };
-        let session = AuthSession::from_saved(stored(now_ms() + 600_000), "mira".into(), Some(desktop));
+        let session = AuthSession::from_saved(stored(now_ms() + 600_000), Some("mira".into()), Some(desktop));
         assert_eq!(session.token().await.unwrap(), "own");
         let state = session.inner.state.lock().await;
         assert!(state.dbrts.is_none() && state.fallback.is_none() && state.refresh_token == "again");
