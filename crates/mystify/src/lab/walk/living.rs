@@ -41,7 +41,7 @@ async fn living_lyrics_are_a_choice() {
     // Whoever runs this may have chosen something else.
     let e = &mut w.desk().extra;
     for off in [
-        &mut e.no_lyric_live, &mut e.no_lyric_pulse, &mut e.no_lyric_solo, &mut e.no_lyric_spread, &mut e.no_lyric_film,
+        &mut e.no_lyric_live, &mut e.no_lyric_pulse, &mut &mut e.no_lyric_solo, &mut e.no_lyric_spread, &mut e.no_lyric_film,
         &mut e.no_lyric_blur, &mut e.no_lyric_mini, &mut e.lyrics_alone, &mut e.no_side_video, &mut e.no_lyric_translation,
     ] {
         *off = false

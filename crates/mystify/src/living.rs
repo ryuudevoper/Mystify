@@ -120,6 +120,7 @@ pub struct Pulse {
     /// The strongest voice of the last seconds, and how strong it is next to that, from 0 to 1.
     loudest: f32,
     voice: f32,
+    glint: Glint,
 }
 impl Pulse {
     /// As if this had been heard, for films of the interface without sound.
@@ -134,6 +135,28 @@ impl Pulse {
     /// How loud someone sings right now, from 0 to 1. One half where that is not known.
     pub fn voice(&self, now: f64) -> f32 {
         if self.loudest > 0. && now - self.at < 0.5 { self.voice } else { 0.5 }
+    }
+}
+
+/// Turns light, high beats into a glimmer from 0 to 1. Soft ones hardly show, and stronger ones a little more.
+#[derive(Default)]
+struct Glint {
+    loud: f32,
+    mean: f32,
+    now: f32,
+}
+impl Glint {
+    fn step(&mut self, level: Option<f32>, beat: f32, dt: f32) -> f32 {
+        let near = |seconds: f32| 1. - (-dt / seconds).exp();
+        let hit = level.map_or(0., |level| {
+            self.loud = level.max(self.loud * (-dt / 8.).exp()).max(0.004);
+            let hit = ((level - self.mean * 1.15) / (self.loud * 0.8)).clamp(0., 1.);
+            self.mean += (level - self.mean) * near(0.18);
+            // A kick has its own movement.
+            hit.powf(1.3) * (1. - 0.6 * beat)
+        });
+        self.now += (hit - self.now) * if hit > self.now { near(0.018) } else { near(0.13) };
+        self.now
     }
 }
 
@@ -167,6 +190,8 @@ pub struct Wash {
     pub playing: bool,
     pub still: bool,
     pub beat: f32,
+    /// The same for light, high beats.
+    pub glint: f32,
     /// Whether lines that aren't sung are blurred.
     pub blur: bool,
     pub eco: bool,
@@ -318,6 +343,7 @@ impl Desk {
         pulse.at = now;
         if dt > 1. {
             pulse.follow = Follow::default();
+            pulse.glint = Glint::default();
         }
         let level = pulse.bass.read(self.player.equalizer());
         if level.is_some() {
@@ -326,7 +352,9 @@ impl Desk {
             let goal = (heard / pulse.loudest).clamp(0., 1.);
             pulse.voice += (goal - pulse.voice) * (1. - (-dt / if goal > pulse.voice { 0.05 } else { 0.22 }).exp())
         }
-        pulse.follow.step(level, dt.min(0.1))
+        let beat = pulse.follow.step(level, dt.min(0.1));
+        pulse.glint.step(level.map(|_| pulse.bass.air()), beat, dt.min(0.1));
+        beat
     }
 
     pub fn wash(&mut self, now: f64, reduce: bool) -> Wash {
@@ -351,11 +379,13 @@ impl Desk {
         let still = self.extra.reduce || reduce || self.extra.graphics == Graphics::Off;
         let playing = self.audio.is_playing();
         // Another device sends no sound that could be followed.
-        let heard = playing && !still && !self.extra.no_lyric_pulse && self.remote_target().is_none();
+        let heard = playing && !still && !(self.extra.no_lyric_pulse && self.extra.no_lyric_glint) && self.remote_target().is_none();
         let beat = if heard { self.beat(now) } else { 0. };
+        let glint = if heard && !self.extra.no_lyric_glint { self.v.pulse.glint.now } else { 0. };
+        let beat = if self.extra.no_lyric_pulse { 0. } else { beat };
         let eco = self.extra.eco;
         let blur = !eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
-        Wash { goal, playing, still, beat, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false, reach: Default::default() }
+        Wash { goal, playing, still, beat, glint, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false, reach: Default::default() }
     }
 
     /// Whether lyrics that fill the page are drawn in this style.
@@ -430,14 +460,22 @@ pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: 
     // Square corners need none, and it would be looked at for every pixel.
     let mask = if corner > 0. { p.add_mask(a, corner, false, Default::default()) } else { 0 };
     p.with_mask(mask, |p| {
+        // The smaller lights catch a little of the light, high beats.
+        let glimmer = |mut c: Tones| {
+            for (c, by) in c[1..].iter_mut().zip([0.16, 0.30, 0.34]) {
+                let by = by * wash.glint;
+                *c = Color { r: c.r * (1. + by), g: c.g * (1. + by), b: c.b * (1. + by), a: c.a }.lerp(Color::WHITE, by * 0.10)
+            }
+            c
+        };
         let look = Liquid {
-            colors: flow.tones, time: flow.time, beat: wash.beat.max(flow.flare * 0.85), open: flow.open, spread: 1., corner: 0,
+            colors: glimmer(flow.tones), time: flow.time, beat: wash.beat.max(flow.flare * 0.85), open: flow.open, spread: 1., corner: 0,
             push: vec2(flow.push[0].value, flow.push[1].value), pushed: flow.pushed.value,
             ripple: flow.ripple, rippled: flow.rippled,
             tilt: vec2(flow.tilt[0].value, flow.tilt[1].value),
         };
         if flow.spread < 1. {
-            p.liquid(a, &Liquid { colors: flow.before, ..look });
+            p.liquid(a, &Liquid { colors: glimmer(flow.before), ..look });
         }
         // Slow to come in and to settle.
         let spread = flow.spread * flow.spread * (3. - 2. * flow.spread);
@@ -525,7 +563,7 @@ mod tests {
         for (name, goal) in songs {
             let mut host = rust_glass::headless::Headless::new(1343, 818, 1.).unwrap();
             for (step, beat) in [(0, 0.), (12, 0.), (12, 1.)].into_iter().enumerate().map(|(n, (more, beat))| ((n, more), beat)) {
-                let mut app = Demo(Wash { goal, playing: true, still: false, beat, blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() });
+                let mut app = Demo(Wash { goal, playing: true, still: false, beat, glint: 0., blur: true, eco: false, song: 0, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() });
                 for _ in 0..2 + step.1 * 4 {
                     host.step(&mut app, 0.25, &[])
                 }
@@ -538,7 +576,7 @@ mod tests {
     #[test]
     fn the_next_song_waits_for_its_cover_and_runs_in() {
         let (red, blue) = (from_one(Color::hex(0xa02020)), from_one(Color::hex(0x2040a0)));
-        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() };
+        let mut w = Wash { goal: red, playing: true, still: false, beat: 0., glint: 0., blur: true, eco: false, song: 1, sure: true, spread: true, turn: 2.2, solo: false, reach: Default::default() };
         let mut f = Flow::new(&w, 0.);
         let mut now = 0.;
         let mut run = |f: &mut Flow, w: &Wash, seconds: f64| {
@@ -578,6 +616,20 @@ mod tests {
         assert_eq!(a, yellow);
         assert!(b.r > b.b * 1.3 && b.luma() < yellow.luma() * 1.2, "{b:?}");
         assert_eq!(clear([grey; 4]), [grey; 4]);
+    }
+
+    #[test]
+    fn light_beats_glimmer_and_a_steady_hiss_does_not() {
+        let peak = |level: &dyn Fn(usize) -> f32| {
+            let mut g = Glint::default();
+            (0..600).map(|n| g.step(Some(level(n)), 0., 1. / 60.)).skip(240).collect::<Vec<_>>()
+        };
+        let top = |v: &[f32]| v.iter().copied().fold(0f32, f32::max);
+        // Hats eight times in two seconds, and every fourth is louder.
+        let hats = peak(&|n| if n % 15 < 2 { if n / 15 % 4 == 0 { 0.08 } else { 0.03 } } else { 0.004 });
+        let (strong, weak) = (top(&hats[..12]), top(&hats[16..58]));
+        assert!(strong > 0.4 && (0.03..strong * 0.6).contains(&weak), "{strong} {weak}");
+        assert!(top(&peak(&|_| 0.05)) < 0.02);
     }
 
     #[test]

@@ -971,6 +971,7 @@ impl Desk {
             setting_hint(ui, tr("Large lyrics take their colors from the cover."));
             if colors {
                 switch(ui, tr("Colors pulse with the beat"), |e| &mut e.no_lyric_pulse);
+                switch(ui, tr("Colors glimmer with light, high beats"), |e| &mut e.no_lyric_glint);
                 switch(ui, tr("More color while nobody sings"), |e| &mut e.no_lyric_solo);
                 switch(ui, tr("Colors spread into the next song"), |e| &mut e.no_lyric_spread);
                 switch(ui, tr("Colors follow the video"), |e| &mut e.no_lyric_film);

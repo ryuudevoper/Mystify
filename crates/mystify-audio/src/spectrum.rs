@@ -98,8 +98,15 @@ pub struct Bass {
     low: [f32; 2],
     mid: [f32; 2],
     voice: f32,
+    high: [f32; 2],
+    air: f32,
 }
 impl Bass {
+    /// The same for cymbals, hats and the crack of a snare.
+    pub fn air(&self) -> f32 {
+        self.air
+    }
+
     /// How strong the tones were in which people sing, at the last [`Self::read`] that heard something.
     pub fn voice(&self) -> f32 {
         self.voice
@@ -119,7 +126,8 @@ impl Bass {
         }
         let below = |hz: f32| 1. - (-std::f32::consts::TAU * hz / eq.sample_rate().max(8000) as f32).exp();
         let (part, floor, ceiling) = (below(CUTOFF), below(300.), below(3000.));
-        let (mut power, mut voice) = (0., 0.);
+        let top = below(5500.);
+        let (mut power, mut voice, mut air) = (0., 0., 0.);
         for i in 0..count {
             let bits = tap.ring[h.wrapping_sub(count).wrapping_add(i) % CAP].load(Ordering::Relaxed);
             let x = (f32::from_bits(bits as u32) + f32::from_bits((bits >> 32) as u32)) * 0.5;
@@ -128,10 +136,16 @@ impl Bass {
             self.mid[0] += (x - self.mid[0]) * ceiling;
             self.mid[1] += (self.mid[0] - self.mid[1]) * floor;
             voice += (self.mid[0] - self.mid[1]).powi(2);
+            // Twice, as voices still have much below that.
+            self.high[0] += (x - self.high[0]) * top;
+            let high = x - self.high[0];
+            self.high[1] += (high - self.high[1]) * top;
+            air += (high - self.high[1]).powi(2);
             self.low[1] += (self.low[0] - self.low[1]) * part;
             power += self.low[1] * self.low[1];
         }
         self.voice = (voice / count as f32).sqrt();
+        self.air = (air / count as f32).sqrt();
         Some((power / count as f32).sqrt())
     }
 }
@@ -153,6 +167,17 @@ mod tests {
             level
         };
         assert!(level(60.) > 0.2 && level(2000.) < 0.01);
+        let air = |hz: f32| {
+            let (eq, mut bass) = (EqShared::new(), Bass::default());
+            bass.read(&eq);
+            for i in 0..N {
+                let x = (i as f32 * std::f32::consts::TAU * hz / eq.sample_rate() as f32).sin() * 0.5;
+                eq.tap.push(&[x, x]);
+            }
+            bass.read(&eq).unwrap();
+            bass.air()
+        };
+        assert!(air(9000.) > 6. * air(1500.) && air(200.) < 0.01, "{} {}", air(9000.), air(1500.));
     }
     #[test]
     fn locates_antiphase_tone_and_sleeps_when_hidden() {
