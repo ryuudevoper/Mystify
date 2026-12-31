@@ -530,5 +530,9 @@
  "Only counts what was played on this device.": "Conta só o que tocou neste aparelho.",
  "Listened in Mystify": "Ouvido no Mystify",
  "Last 12 months": "Últimos 12 meses",
- "Couldn’t load what you played this year. Try again later.": "Não deu para carregar o que você ouviu no ano. Tente mais tarde."
+ "Couldn’t load what you played this year. Try again later.": "Não deu para carregar o que você ouviu no ano. Tente mais tarde.",
+ "Push a song aside to queue it": "Deslizar a música para pôr na fila",
+ "Vibrate with gestures": "Vibrar com os gestos",
+ "Save energy while the battery is low": "Economizar energia com a bateria baixa",
+ "Lyrics and colors become simpler and move less while the battery is low or the phone saves energy.": "A letra e as cores ficam mais simples e se mexem menos com a bateria baixa ou com a economia do celular ligada."
 }

@@ -266,6 +266,17 @@ pub(crate) struct ImageUpload {
     pub data: Option<(Stream, std::sync::Arc<Vec<u8>>)>,
 }
 
+/// How far a finger went sideways from where it was put down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Swipe {
+    /// Where it was put down.
+    pub origin: Vec2,
+    /// How far it went. To the left is negative.
+    pub by: f32,
+    /// It was lifted in this frame.
+    pub ended: bool,
+}
+
 /// The state of one window. Every widget reads and writes it.
 ///
 /// [`App::update`](crate::App::update) gets it each frame. Most code reaches
@@ -361,6 +372,9 @@ pub struct Context {
     touch_vel: Vec2,
     touch_coast: Vec2,
     touch_long_pressed: bool,
+    touch_swiping: bool,
+    /// A finger that goes sideways where nothing scrolls that way.
+    pub swipe: Option<Swipe>,
 }
 
 /// A widget's state, with the frame and time it was last used.
@@ -471,6 +485,8 @@ impl Context {
             touch_vel: Vec2::ZERO,
             touch_coast: Vec2::ZERO,
             touch_long_pressed: false,
+            touch_swiping: false,
+            swipe: None,
         }
     }
 
@@ -562,7 +578,9 @@ impl Context {
         if self.input.pressed || self.input.secondary_clicked || self.input.middle_clicked || self.input.scroll != Vec2::ZERO {
             self.touch_coast = Vec2::ZERO;
         }
+        self.swipe = None;
         if self.input.touch_cancelled {
+            self.touch_swiping = false;
             self.touch_drag_widget = false;
             self.touch_scrolling = false;
             self.touch_scroll_target = [None; 2];
@@ -639,7 +657,16 @@ impl Context {
                 let travel = p - self.input.touch_origin;
                 let can_scroll = (touch_axes[0] && travel.x.abs() >= TOUCH_SLOP)
                     || (touch_axes[1] && travel.y.abs() >= TOUCH_SLOP);
-                if !self.touch_scrolling && can_scroll {
+                if !self.touch_scrolling && !touch_axes[0] && travel.x.abs() >= 12.0 && travel.x.abs() > travel.y.abs() * 1.6 {
+                    self.touch_swiping = true;
+                }
+                if self.touch_swiping {
+                    self.active = None;
+                    self.drag = None;
+                    self.hovered = None;
+                    self.swipe = Some(Swipe { origin: self.input.touch_origin, by: travel.x, ended: false });
+                    self.repaint = true;
+                } else if !self.touch_scrolling && can_scroll {
                     self.touch_scrolling = true;
                     self.active = None;
                     self.drag = None;
@@ -702,7 +729,12 @@ impl Context {
                     self.input.scroll += step;
                 }
             }
-            if self.touch_scrolling || self.touch_long_pressed {
+            if self.touch_swiping {
+                let by = self.input.pointer.map_or(0.0, |p| p.x - self.input.touch_origin.x);
+                self.swipe = Some(Swipe { origin: self.input.touch_origin, by, ended: true });
+                self.repaint = true;
+            }
+            if self.touch_scrolling || self.touch_long_pressed || self.touch_swiping {
                 self.active = None;
                 self.drag = None;
                 self.hovered = None;
@@ -720,6 +752,7 @@ impl Context {
             self.touch_scrolling = false;
             self.touch_drag_widget = false;
             self.touch_long_pressed = false;
+            self.touch_swiping = false;
             self.touch_vel = Vec2::ZERO;
         }
         if !self.input.touch_active && self.touch_coast.length() > 12.0 {

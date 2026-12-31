@@ -623,7 +623,7 @@ impl Extras {
         self.lyric_turn.unwrap_or(living::TURN).clamp(1, living::LONGEST_TURN)
     }
     pub fn lighter_animations(&self) -> bool {
-        self.eco || self.graphics == Graphics::Medium
+        self.saves() || self.graphics == Graphics::Medium
     }
 
     pub fn frame_limit(&self) -> FpsLimit {
@@ -1176,6 +1176,11 @@ pub struct Extras {
     pub no_taskbar_player: bool,
     /// The line that is sung on the taskbar while Mystify is minimized with its lyrics open.
     pub no_taskbar_lyrics: bool,
+    /// Whether pushing a song aside on a phone leaves it alone instead of adding it to the queue.
+    pub no_row_swipe: bool,
+    pub no_buzz: bool,
+    /// Whether a low battery changes nothing.
+    pub no_auto_eco: bool,
     pub bar_tools: BarTools,
     pub track_columns: TrackColumns,
     pub open_pane: Pane,
@@ -1532,6 +1537,10 @@ impl Extras {
         }
         first
     }
+    /// Whether to save energy: always, or while the battery is low.
+    pub fn saves(&self) -> bool {
+        self.eco || !self.no_auto_eco && phone::saving()
+    }
     pub fn taskbar_lyrics(&self) -> bool {
         self.lively(self.no_taskbar_lyrics)
     }
@@ -1873,6 +1882,14 @@ pub struct View {
     pub bare_lyrics: bool,
     pub lying_closed: bool,
     pub lying_touched: f64,
+    /// How far the big player of a phone is pulled down, and whether a finger still does.
+    pub player_pull: f32,
+    pub player_held: bool,
+    /// The last tap on the cover, and the last jump: when, and to which side.
+    pub cover_tapped: (f64, i32),
+    pub cover_jump: (f64, i32),
+    /// The row that a finger pushes aside, how far, and whether that is enough.
+    pub row_swipe: Option<(Id, f32, bool)>,
     /// When the moving colors were last drawn.
     pub washed: f64,
     /// Available displays (`(id, label)`) populated from the host window for Settings → General.

@@ -2252,8 +2252,9 @@ impl Desk {
             let src = list.order.map_or(i, |o| o.get(i).copied().unwrap_or(i));
             let Some(t) = ts.get(src) else { continue };
             let b = sub(area, 0., step * i as f32, w, if flat { h } else { h - 2. });
-            let mid = |x: f32, w: f32| sub(b, x, 0., w, b.height());
             let id = ui.make_id(("row", list.limit, i, &t.uri));
+            let b = self.swipe_row(ui, id, b, t);
+            let mid = |x: f32, w: f32| sub(b, x, 0., w, b.height());
             let source = list.own.and_then(|l| l.uids.get(src).filter(|x| !x.is_empty()).map(|x| (list.uri.to_owned(), x.clone())));
             self.v.right_targets.push((b, Menu::track(t.clone(), source.clone())));
             let name = if t.title.is_empty() {

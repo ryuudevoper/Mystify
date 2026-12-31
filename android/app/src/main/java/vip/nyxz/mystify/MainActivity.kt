@@ -3,10 +3,12 @@ package vip.nyxz.mystify
 import android.Manifest
 import android.app.NativeActivity
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
@@ -18,11 +20,14 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.system.Os
 import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -199,6 +204,10 @@ class MainActivity : NativeActivity() {
         super.onStart()
         seen = true
         if (tilting) watchTilt(true)
+        val events = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        for (e in arrayOf(Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED, Intent.ACTION_BATTERY_LOW, Intent.ACTION_BATTERY_OKAY)) events.addAction(e)
+        registerReceiver(power, events)
+        tellPower()
     }
 
     override fun onResume() {
@@ -211,6 +220,7 @@ class MainActivity : NativeActivity() {
     override fun onStop() {
         seen = false
         if (tilting) watchTilt(false)
+        unregisterReceiver(power)
         super.onStop()
     }
 
@@ -247,6 +257,7 @@ class MainActivity : NativeActivity() {
             m.has("open") -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.getString("open"))))
             m.has("share") -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.getString("share")), null))
             m.has("uninstall") -> startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")))
+            m.has("buzz") -> buzz(m.getString("buzz"))
             m.has("rotate") -> rotate(m.getBoolean("rotate"))
             m.has("needs") -> {
                 val needs = m.getJSONObject("needs")
@@ -265,6 +276,33 @@ class MainActivity : NativeActivity() {
 
     override fun onRequestPermissionsResult(code: Int, names: Array<String>, results: IntArray) {
         if (code == 2) Bridge.send("music", results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+    }
+
+    /** Follows what the owner of the phone has set for touches. */
+    private fun buzz(what: String) {
+        val kind = when {
+            what == "held" -> HapticFeedbackConstants.LONG_PRESS
+            what == "done" && Build.VERSION.SDK_INT >= 30 -> HapticFeedbackConstants.CONFIRM
+            else -> HapticFeedbackConstants.CLOCK_TICK
+        }
+        window.decorView.performHapticFeedback(kind)
+    }
+
+    private val power = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = tellPower()
+    }
+    private var saving: Boolean? = null
+
+    /** Low is what Android calls low, unless it charges. */
+    private fun tellPower() {
+        val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = battery?.let { it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / it.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1) } ?: 100
+        val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        val now = (getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode || (!plugged && level in 0..20)
+        if (now != saving) {
+            saving = now
+            Bridge.send("saving", now)
+        }
     }
 
     private fun clipboard() = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

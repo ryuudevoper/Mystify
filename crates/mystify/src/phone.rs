@@ -51,6 +51,38 @@ pub fn set_tilt(x: f32, y: f32) {
     }
 }
 
+static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the battery is low, or the device saves it.
+pub fn saving() -> bool {
+    SAVING.load(Ordering::Relaxed)
+}
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_saving(on: bool) {
+    SAVING.store(on, Ordering::Relaxed)
+}
+
+/// What a finger is told about what it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Buzz {
+    /// It is far enough to do something once it lifts.
+    Far,
+    Done,
+    Held,
+}
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_quiet(on: bool) {
+    QUIET.store(on, Ordering::Relaxed)
+}
+pub fn buzz(what: Buzz) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    android::buzz(what);
+    #[cfg(not(target_os = "android"))]
+    let _ = what;
+}
+
 /// Whether this runs on something held in the hand, where there are no windows, keys or folders.
 pub fn handheld() -> bool {
     cfg!(target_os = "android") || HANDHELD.load(Ordering::Relaxed)
@@ -81,6 +113,9 @@ pub fn sheet(ctx: &Context, size: Vec2, dialog: bool) -> Rect {
     rect(s.left(), s.bottom() - h, s.width(), h)
 }
 
+/// How far something is pulled up or down until it goes.
+const PULL: f32 = 56.;
+
 /// How a finger moved something that can be thrown aside.
 #[derive(Default)]
 struct Throw {
@@ -91,6 +126,9 @@ struct Throw {
     /// 1 if it went up instead, -1 if down.
     rise: i8,
     tapped: bool,
+    /// How far a finger that is still down has pulled it down.
+    down: f32,
+    at: Vec2,
 }
 
 /// Follows a finger that goes sideways over `a`, and says what it did once it lifts.
@@ -109,12 +147,25 @@ fn throw(ui: &mut Ui, name: &str, a: Rect, label: &str) -> Throw {
     if r.held {
         moved += r.delta;
         by = if moved.x.abs() > moved.y.abs() && moved.x.abs() > 8. { moved.x } else { 0. };
+        if by == 0. && moved.y > 8. {
+            out.down = moved.y - 8.
+        }
+        // Felt once when it is far enough, and again when it is taken back and forth.
+        let far = by.abs() > (a.width() * 0.22).min(90.) || by == 0. && moved.y.abs() > PULL;
+        let was: bool = ui.ctx.get(id.with("far"));
+        ui.ctx.set(id.with("far"), far);
+        if far && !was {
+            buzz(Buzz::Far)
+        }
+    } else {
+        ui.ctx.set(id.with("far"), false)
     }
+    out.at = ui.ctx.input.pointer.unwrap_or(a.center());
     if r.released {
         let far = (a.width() * 0.22).min(90.);
         if by.abs() > far {
             out.step = if by < 0. { 1 } else { -1 }
-        } else if moved.y.abs() > 48. && moved.y.abs() > moved.x.abs() {
+        } else if moved.y.abs() > PULL && moved.y.abs() > moved.x.abs() {
             out.rise = if moved.y < 0. { 1 } else { -1 }
         } else {
             out.tapped = moved.length() < 8.
@@ -143,6 +194,42 @@ fn above(ctx: &mut Context, name: &str, a: Rect, add: impl FnOnce(&mut Ui)) {
 }
 
 impl Desk {
+    /// Lets a finger push the row of a song to the right, which adds the song to the queue. Returns
+    /// where the row is.
+    pub fn swipe_row(&mut self, ui: &mut Ui, id: Id, b: Rect, t: &Track) -> Rect {
+        const FAR: f32 = 76.;
+        if !handheld() || self.extra.no_row_swipe {
+            return b;
+        }
+        let here = ui.ctx.swipe.filter(|s| b.contains(s.origin) && ui.clip.contains(s.origin) && t.is_playable() && t.narration.is_none());
+        if let Some(s) = here {
+            let far = s.by > FAR;
+            let was = self.v.row_swipe.filter(|r| r.0 == id).is_some_and(|r| r.2);
+            if far && !was && !s.ended {
+                buzz(Buzz::Far)
+            }
+            // Beyond that it is heavier.
+            let by = s.by.clamp(0., FAR) + (s.by - FAR).max(0.) * 0.3;
+            self.v.row_swipe = Some((id, by, far && !s.ended));
+            if s.ended && far {
+                buzz(Buzz::Done);
+                self.queue_tracks_batch(ui.ctx, std::slice::from_ref(t))
+            }
+        } else if let Some((_, by, _)) = self.v.row_swipe.filter(|r| r.0 == id) {
+            let by = by * (-ui.ctx.dt * 16.).exp();
+            self.v.row_swipe = (by > 0.5 && !ui.ctx.theme.reduce_motion).then_some((id, by, false));
+            ui.ctx.request_repaint()
+        }
+        let Some((_, by, far)) = self.v.row_swipe.filter(|r| r.0 == id && r.1 > 0.) else { return b };
+        let part = (by / FAR).min(1.);
+        let mut p = ui.painter();
+        p.fill(sub(b, 0., 0., by, b.height()), 6., accent_color().fade(if far { 1. } else { 0.28 + 0.3 * part }));
+        if by > 22. {
+            p.icon(vec2(b.left() + by * 0.5, b.center().y), 20., Icon::Queue, if far { Color::BLACK } else { text_color().fade(part) })
+        }
+        drop(p);
+        b.translate(vec2(by, 0.))
+    }
     /// Steps back by one: out of what lies on top, then to the page before, then out of the app.
     pub fn phone_back(&mut self, ctx: &mut Context) {
         let covered = ctx.any_popup_open()
@@ -274,6 +361,15 @@ impl Desk {
             self.v.last_pane = self.v.pane
         }
         let expand = slide(ctx, "expand", self.v.expanded);
+        // The big player goes along with the finger that pulls it down.
+        if !std::mem::take(&mut self.v.player_held) && self.v.player_pull > 0. {
+            self.v.player_pull *= (-ctx.dt * if self.v.expanded { 15. } else { 7. }).exp();
+            if self.v.player_pull < 0.5 || ctx.theme.reduce_motion {
+                self.v.player_pull = 0.
+            }
+            ctx.request_repaint()
+        }
+        let expand = expand * (1. - (self.v.player_pull / (s.height() * 0.75)).clamp(0., 1.));
         let pane = slide(ctx, "inspector", side_open);
         let flat = css::spotify();
 
@@ -455,7 +551,7 @@ impl Desk {
         let words = self.v.stage.mode == 1 && song.as_ref().is_some_and(|t| self.stage_has_lyrics(t));
         let film = !words && self.video_behind();
         let color = self.cover_color(song.as_ref().map(|t| (&t.art, t.color)));
-        region(ctx, "stage", all.translate(vec2(0., 60. * (1. - t))), |ui| {
+        region(ctx, "stage", all.translate(vec2(0., 60. * (1. - t) + self.v.player_pull * 0.8)), |ui| {
             ui.opacity = t;
             ui.clip = all;
             let dark = css::active().bg_top.unwrap_or(Color::BLACK);
@@ -475,6 +571,8 @@ impl Desk {
                 p.gradient(sub(all, 0., all.height() * 0.45, all.width(), all.height() * 0.55), 0., Color::black(0.), Color::black(0.86), vec2(0., 1.))
             }
             let a = s.shrink2(vec2(24., 0.));
+            // Lyrics scroll by themselves, so there it is pulled down by its head.
+            let head = throw(ui, "stage-head", sub(a, 0., 0., a.width(), 56.), tr("Close player"));
             if icon(ui, "down", sub(a, -10., 8., 40., 40.), Icon::ChevronDown, tr("Close player"), false) {
                 self.v.expanded = false;
                 self.v.stage.eq_open = false
@@ -500,9 +598,25 @@ impl Desk {
             let room = Rect { min: vec2(a.left(), a.top() + 60.), max: vec2(a.right(), names.top() - 20.) };
             // The lyrics scroll there, and nothing else is in the way.
             let aside = if words { Throw::default() } else { throw(ui, "stage-throw", room, tr("Cover")) };
+            for part in [&head, &aside] {
+                if part.down > 0. {
+                    (self.v.player_pull, self.v.player_held) = (part.down, true)
+                }
+            }
+            if aside.tapped && song.is_some() {
+                // Twice on one side of the cover goes ten seconds that way.
+                let side = if aside.at.x < room.center().x { -1 } else { 1 };
+                let (when, before) = self.v.cover_tapped;
+                if ui.ctx.time - when < 0.35 && before == side {
+                    self.seek_by(ui.ctx, 10_000 * side as i64);
+                    buzz(Buzz::Done);
+                    self.v.cover_jump = (ui.ctx.time, side)
+                }
+                self.v.cover_tapped = (ui.ctx.time, side)
+            }
             if aside.step != 0 && song.is_some() {
                 self.skip(aside.step)
-            } else if aside.rise < 0 {
+            } else if aside.rise < 0 || head.rise < 0 {
                 self.v.expanded = false;
                 self.v.stage.eq_open = false
             }
@@ -516,6 +630,18 @@ impl Desk {
                     ui.painter().shadow(art, 8., 28., Color::black(0.45));
                     self.now_cover(ui, art)
                 }
+            }
+            let (when, side) = self.v.cover_jump;
+            let since = (ui.ctx.time - when) as f32;
+            if !words && since < 0.7 {
+                let seen = (since / 0.08).min(1.) * ((0.7 - since) / 0.25).min(1.);
+                let c = vec2(room.center().x + side as f32 * room.width() * 0.27, room.center().y);
+                let mut p = ui.painter();
+                p.fill(Rect::from_center_size(c, Vec2::splat(84.)), Corner::Capsule, Color::black(0.5 * seen));
+                p.icon(c - vec2(0., 9.), 26., if side < 0 { Icon::Backward } else { Icon::Forward }, Color::white(seen));
+                drop(p);
+                center(ui, rect(c.x - 40., c.y + 8., 80., 20.), "10 s", 13., Weight::Bold, Color::white(seen));
+                ui.ctx.request_repaint()
             }
             match &song {
                 Some(t) => {

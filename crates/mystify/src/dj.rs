@@ -853,7 +853,7 @@ impl Desk {
         // At rest it would move by less than a pixel, and keep an idle window drawing for that.
         let moves = !self.extra.reduce && lit > 0.01;
         if moves {
-            let ms = if self.extra.eco { 66 } else { 33 };
+            let ms = if self.extra.saves() { 66 } else { 33 };
             ui.ctx.request_repaint_after(Duration::from_millis(ms));
         }
         let motion = if moves { ui.ctx.time as f32 } else { 0. };

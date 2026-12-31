@@ -383,7 +383,7 @@ impl Desk {
         let beat = if heard { self.beat(now) } else { 0. };
         let glint = if heard && !self.extra.no_lyric_glint { self.v.pulse.glint.now } else { 0. };
         let beat = if self.extra.no_lyric_pulse { 0. } else { beat };
-        let eco = self.extra.eco;
+        let eco = self.extra.saves();
         let blur = !eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
         Wash { goal, playing, still, beat, glint, blur, eco, song: id, sure, spread: !self.extra.no_lyric_spread, turn: self.extra.lyric_turn() as f32, solo: false, reach: Default::default() }
     }

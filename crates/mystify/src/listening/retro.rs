@@ -170,7 +170,7 @@ impl Desk {
             ui.clip = all;
             ui.painter().fill(all, 0., Color::BLACK);
             living::paint_as(ui, Id::new("retro-wash"), all, 0., false, 1., &living::Wash {
-                goal: tones.unwrap_or_else(|| living::from_one(Color::gray(0.3))), playing: true, still, beat: 0., glint: 0., blur: false, eco: self.extra.eco,
+                goal: tones.unwrap_or_else(|| living::from_one(Color::gray(0.3))), playing: true, still, beat: 0., glint: 0., blur: false, eco: self.extra.saves(),
                 song: r.scene as u64, sure: tones.is_some(), spread: true, turn: 1.8, solo: true, reach: Default::default(),
             });
             ui.painter().fill(all, 0., Color::black(0.20));

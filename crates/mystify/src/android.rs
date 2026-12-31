@@ -46,6 +46,16 @@ pub fn uninstall() {
     ask(json!({ "uninstall": true }))
 }
 
+/// Lets the phone answer a finger, as far as its owner wants that.
+pub fn buzz(what: phone::Buzz) {
+    let what = match what {
+        phone::Buzz::Far => "far",
+        phone::Buzz::Done => "done",
+        phone::Buzz::Held => "held",
+    };
+    ask(json!({ "buzz": what }))
+}
+
 pub fn refused() -> Option<String> {
     REFUSED.lock().unwrap().take()
 }
@@ -274,6 +284,10 @@ fn told(message: &Value) -> Option<()> {
         // The keys on the side of the phone, while another device plays.
         "volume" => control(PlayerCommand::SetVolume(value.as_u64()? as f32 / 100.))?,
         "network" => mystify_core::spclient::set_metered(value.as_str()? == "metered"),
+        "saving" => {
+            phone::set_saving(value.as_bool()?);
+            tray::wake()
+        }
         "end" => {
             let goes_on = value.as_bool()?;
             if goes_on {

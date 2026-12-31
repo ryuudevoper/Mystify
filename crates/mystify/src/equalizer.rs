@@ -774,7 +774,7 @@ impl Desk {
         let fresh = self.v.eq.levels.len() != bars;
         self.v.eq.levels.resize(bars, 0.);
         if live {
-            let period = if self.extra.eco || self.extra.reduce { 0.085 } else { 0.033 };
+            let period = if self.extra.saves() || self.extra.reduce { 0.085 } else { 0.033 };
             let t = ui.ctx.time;
             if t - self.v.eq.sampled >= period || fresh {
                 let edges: Vec<_> = (0..=bars)
@@ -972,7 +972,7 @@ impl Desk {
         let fresh = self.v.stage.vis_levels.len() != BARS;
         self.v.stage.vis_levels.resize(BARS, 0.);
         if live {
-            let period = if self.extra.eco || self.extra.reduce { 0.085 } else { 0.033 };
+            let period = if self.extra.saves() || self.extra.reduce { 0.085 } else { 0.033 };
             let t = ui.ctx.time;
             if t - self.v.stage.vis_sampled >= period || fresh {
                 let edges: Vec<f32> = (0..=BARS)

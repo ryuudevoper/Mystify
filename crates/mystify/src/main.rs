@@ -919,7 +919,7 @@ impl App for Mystify {
     }
     fn frame_limit(&self) -> Option<Duration> {
         self.desk.as_ref().and_then(|d| {
-            if d.extra.eco {
+            if d.extra.saves() {
                 Some(Duration::from_micros(33333))
             } else {
                 d.extra.frame_limit().interval()

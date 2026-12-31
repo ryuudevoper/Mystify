@@ -449,12 +449,16 @@ impl Desk {
         self.lab_keys(ctx);
         // Keep the live page behind the preview, but never click through it.
         let preview_input = self.v.enlarged_art.is_some().then(|| std::mem::take(&mut ctx.input));
+        phone::set_quiet(self.extra.no_buzz);
+        if phone::handheld() && ctx.input.secondary_clicked {
+            phone::buzz(phone::Buzz::Held)
+        }
         self.retro_keys(ctx);
         let show_news = self.begin(ctx);
         css::set_skin(self.extra.skin.unwrap_or_default());
         self.theme_step(ctx);
         self.look.apply(ctx);
-        self.extra.graphics.apply(ctx, self.extra.eco, self.extra.reduce);
+        self.extra.graphics.apply(ctx, self.extra.saves(), self.extra.reduce);
         let in_focus_view = self.in_lyrics_or_fullscreen();
         let dyn_active = self.extra.dynamic_accent
             && (self.extra.dynamic_theme_scope == DynamicThemeScope::WholeApp || in_focus_view);

@@ -152,3 +152,66 @@ async fn a_phone_on_its_side_shows_large_lyrics() {
     w.frames(3);
     assert!(w.desk().v.lying_closed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn fingers_push_pull_and_tap_twice() {
+    let mut w = Walk::scaled((PHONE.0 * 2, PHONE.1 * 2), 2.).await;
+    w.app.0.set_skin(&mut w.host.ctx, Skin::Spotify);
+    super::super::super::phone::set_insets([74, 40, 0, 0, 0]);
+    super::super::super::phone::HANDHELD.store(true, std::sync::atomic::Ordering::Relaxed);
+    w.play("water", 1, 74_000, true).await;
+    w.go(list("m_rain")).await;
+    let song = match w.desk().pages.get(&list("m_rain")).map(AsRef::as_ref) {
+        Some(Page::List(l)) => l.tracks[2].clone(),
+        _ => panic!("no songs"),
+    };
+    let at = w.top(&song.title);
+    let playing = w.desk().audio.now_playing.clone().unwrap().uri;
+    let queued = |w: &mut Walk| w.desk().audio.upcoming.iter().any(|u| u.track.uri == song.uri);
+    assert!(!queued(&mut w));
+    // Not far enough, and then far enough.
+    w.finger(at, vec2(50., 4.)).await;
+    assert!(!queued(&mut w));
+    w.events(&[E::TouchStart(1, at)]);
+    for n in 1..=8 { w.events(&[E::TouchMove(1, at + vec2(14. * n as f32, 0.))]) }
+    w.frames(6);
+    w.save("phone-swipe");
+    w.events(&[E::TouchEnd(1, at + vec2(112., 0.))]);
+    w.wait().await;
+    assert!(queued(&mut w), "pushed aside, the song is in the queue");
+    assert_eq!(w.desk().audio.now_playing.clone().unwrap().uri, playing, "and does not play at once");
+    // Up and down still scrolls.
+    let before = w.desk().v.page_scroll;
+    w.finger(at, vec2(6., -160.)).await;
+    assert!(w.desk().v.page_scroll > before + 60.);
+
+    w.desk().expand_player();
+    w.wait().await;
+    let cover = vec2(330., 400.);
+    let from = w.desk().audio.position_ms;
+    for _ in 0..2 {
+        w.events(&[E::TouchStart(1, cover)]);
+        w.frames(2);
+        w.events(&[E::TouchEnd(1, cover)]);
+        w.frames(3);
+    }
+    w.frames(6);
+    w.save("phone-tap-twice");
+    w.wait().await;
+    let now = w.desk().audio.position_ms;
+    assert!((9_000..11_500).contains(&now.saturating_sub(from)), "{from} -> {now}");
+    // The player goes along with the finger, and comes back when it is not far.
+    w.events(&[E::TouchStart(1, cover)]);
+    for n in 1..=10 { w.events(&[E::TouchMove(1, cover + vec2(0., 20. * n as f32))]) }
+    w.frames(4);
+    w.save("phone-pull");
+    assert!(w.desk().v.player_pull > 150.);
+    for n in 1..=9 { w.events(&[E::TouchMove(1, cover + vec2(0., 200. - 20. * n as f32))]) }
+    w.events(&[E::TouchEnd(1, cover + vec2(0., 20.))]);
+    w.wait().await;
+    assert!(w.desk().v.expanded && w.desk().v.player_pull == 0.);
+    w.finger(cover, vec2(0., 170.)).await;
+    assert!(!w.desk().v.expanded);
+    super::super::super::phone::HANDHELD.store(false, std::sync::atomic::Ordering::Relaxed);
+}

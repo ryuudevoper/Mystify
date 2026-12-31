@@ -567,6 +567,19 @@ impl Desk {
                         this.save();
                     }
                     setting_hint(ui, tr("One click pauses or plays, two skip and three go back. When this is off, buttons on headphones and other Bluetooth remotes do nothing."));
+                    if this.setting_switch(ui, tr("Push a song aside to queue it"), !this.extra.no_row_swipe) {
+                        this.extra.no_row_swipe ^= true;
+                        this.save();
+                    }
+                    if this.setting_switch(ui, tr("Vibrate with gestures"), !this.extra.no_buzz) {
+                        this.extra.no_buzz ^= true;
+                        this.save();
+                    }
+                    if this.setting_switch(ui, tr("Save energy while the battery is low"), !this.extra.no_auto_eco) {
+                        this.extra.no_auto_eco ^= true;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Lyrics and colors become simpler and move less while the battery is low or the phone saves energy."));
                 }
                 // Always reserve the status row height so skipping songs never shifts the page layout.
                 let a = row(ui, 26.);

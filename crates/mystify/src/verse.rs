@@ -771,7 +771,7 @@ impl Desk {
             if voice {
                 self.v.lyric_drift = (fall.shift(n) / b.height().max(1.), ui.ctx.time)
             }
-            let blur = !self.extra.eco && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
+            let blur = !self.extra.saves() && !self.extra.no_lyric_blur && self.extra.graphics != Graphics::Off;
             let reading_ahead = ui.ctx.time < resume;
             if live && reading_ahead {
                 ui.ctx.request_repaint_after(Duration::from_secs_f64((resume - ui.ctx.time).max(0.02)))
@@ -1008,7 +1008,7 @@ impl Desk {
             ui.ctx.theme.scroll_bars = bars;
             ui.ctx.set(lights, shine);
             if let Some(ms) = next.filter(|_| synced && playing) {
-                match lyric_repaint_delay(ms, ui.ctx.input.focused, self.extra.eco, ui.ctx.quality) {
+                match lyric_repaint_delay(ms, ui.ctx.input.focused, self.extra.saves(), ui.ctx.quality) {
                     None => ui.ctx.request_repaint(),
                     Some(delay) => ui.ctx.request_repaint_after(delay),
                 }

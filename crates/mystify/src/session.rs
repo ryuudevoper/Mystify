@@ -2445,7 +2445,7 @@ fn evict_page_map(
             self.connect.refresh()
         }
         self.v.was_focused = focused;
-        self.extra.graphics.apply(ctx, self.extra.eco, self.extra.reduce);
+        self.extra.graphics.apply(ctx, self.extra.saves(), self.extra.reduce);
         self.jobs.woken.store(false, std::sync::atomic::Ordering::Release);
         let drain_start = Instant::now();
         for n in 0..=32 {
