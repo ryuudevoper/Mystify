@@ -29,6 +29,8 @@ async fn a_year_is_told_in_pictures() {
         for _ in 0..40 { w.frames(1) }
         w.save(&format!("retro-{name}-0"));
         w.app.0.year_loaded(&mut w.host.ctx, Some(mystify_core::catalog::YearTop { artists: artists.clone(), songs: many.clone(), here: false }));
+        // Also without a pointer.
+        assert!(w.find(tr("Next")).is_some() && w.find(tr("Previous")).is_some());
         for n in 1..8 {
             w.wait().await;
             w.save(&format!("retro-{name}-{n}"));

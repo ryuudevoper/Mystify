@@ -1363,7 +1363,7 @@ impl Art {
     /// Image, time it appeared and aspect of a cover whose longer side is `side` points. Until the
     /// right file is there, the largest loaded one stands in. A cover that was already visible in
     /// another size appeared at minus infinity, so it does not fade in again.
-    fn picture(&mut self, ctx: &Context, jobs: &Jobs, art: &ImageSet, side: f32, quality: ArtworkQuality) -> Option<(ImageId, f64, f32)> {
+    pub(crate) fn picture(&mut self, ctx: &Context, jobs: &Jobs, art: &ImageSet, side: f32, quality: ArtworkQuality) -> Option<(ImageId, f64, f32)> {
         if side * ctx.pixels_per_point * 1.3 <= COVER_PX as f32 {
             if let Some(url) = self.source_ref(art, side, ctx.pixels_per_point, quality) {
                 if let Some(e) = self.images.get_mut(url) {

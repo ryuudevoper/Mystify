@@ -159,6 +159,10 @@ impl Desk {
             Scene::Here => top.songs.get(3).map(|t| t.art.clone()),
             _ => top.songs.first().map(|t| t.art.clone()),
         }.unwrap_or_default();
+        // Asked for early, so that each picture has its colors when it comes.
+        for art in top.songs.iter().take(5).map(|t| &t.art).chain(top.artists.iter().take(5).map(|a| &a.art)) {
+            self.art.picture(ctx, &self.jobs, art, 300., self.extra.artwork);
+        }
         let tones = self.art.tones(&art);
         let accent = tones.map_or(accent_color(), |t| {
             let (h, sat, _) = t[0].to_hsv();
@@ -182,7 +186,10 @@ impl Desk {
                 (1, Rect { min: vec2(all.left() + all.width() * 0.32, all.top()), max: all.max }, 1, tr("Next")),
             ] {
                 let response = ui.ctx.interact(id.with(n), side, all, ui.layer, Sense::Click);
-                ui.ctx.access_label(response.id, label);
+                let layer = ui.layer;
+                if let Some(node) = ui.ctx.access_node(response.id, rust_glass::accessibility::Role::Button, side, layer) {
+                    node.label(label);
+                }
                 if response.clicked() { step = by }
             }
 
