@@ -25,6 +25,7 @@ mod gallery;
 mod own_themes;
 mod save_menu;
 mod hidden_tracks;
+mod retro;
 
 const NORMAL: (u32, u32) = (1340, 844);
 const SMALL: (u32, u32) = (760, 540);

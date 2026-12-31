@@ -1758,6 +1758,7 @@ pub struct View {
     /// The lyrics page they were made of, and its lines.
     #[cfg(windows)]
     pub taskbar_lines: (usize, Arc<Vec<taskbar::Line>>),
+    pub retro: Option<listening::retro::Retro>,
     /// Whether the lyrics were open in the last frame.
     pub lyrics_seen: bool,
     pub device_profiles: device_profiles::Monitor,

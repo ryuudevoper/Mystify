@@ -449,7 +449,10 @@ pub fn vivid(ctx: &mut Context) -> Color {
 }
 
 pub fn paint(ui: &mut Ui, a: Rect, corner: f32, behind: bool, shown: f32, wash: &Wash) {
-    let id = Id::new("living-wash");
+    paint_as(ui, Id::new("living-wash"), a, corner, behind, shown, wash)
+}
+/// The same for a place whose colors have nothing to do with what plays.
+pub fn paint_as(ui: &mut Ui, id: Id, a: Rect, corner: f32, behind: bool, shown: f32, wash: &Wash) {
     let now = ui.ctx.time;
     let mut flow = ui.ctx.try_get::<Flow>(id).unwrap_or_else(|| Flow::new(wash, now));
     let moving = flow.step(wash, now);

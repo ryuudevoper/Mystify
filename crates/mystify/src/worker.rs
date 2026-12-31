@@ -98,6 +98,7 @@ pub enum Event {
     UpnpDevices(Vec<cast::upnp::soap::UpnpDevice>),
     UpnpStopped(u64, Option<String>),
     PictureShared(listening::picture::Shared),
+    Year(Option<mystify_core::catalog::YearTop>),
     /// Songs played before a restart, the latest first.
     Earlier(Vec<Track>),
     /// The listener's playlists for the menu of a heart, what is in one of them, and the end of it.
@@ -1365,6 +1366,17 @@ impl Jobs {
                 tokio::time::sleep(rest).await;
                 j.send(Event::Translated(song.uri, Vec::new()))
             }
+        });
+    }
+    pub fn load_year(&self) {
+        if cfg!(any(test, feature = "lab")) {
+            return;
+        }
+        let j = self.clone();
+        tokio::spawn(async move {
+            let pf = Pathfinder::new(j.api.clone());
+            let found = tokio::time::timeout(Duration::from_secs(20), mystify_core::catalog::load_year_top(&pf, 50)).await;
+            j.send(Event::Year(found.ok().and_then(Result::ok)))
         });
     }
     pub fn credits(&self, uri: String) {

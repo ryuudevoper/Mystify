@@ -449,6 +449,7 @@ impl Desk {
         self.lab_keys(ctx);
         // Keep the live page behind the preview, but never click through it.
         let preview_input = self.v.enlarged_art.is_some().then(|| std::mem::take(&mut ctx.input));
+        self.retro_keys(ctx);
         let show_news = self.begin(ctx);
         css::set_skin(self.extra.skin.unwrap_or_default());
         self.theme_step(ctx);
@@ -565,7 +566,7 @@ impl Desk {
                     }
                 }
             }
-            if self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.spotify_layout(ctx) }
+            if self.retro(ctx) || self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.spotify_layout(ctx) }
         } else {
             if desktop {
                 // It is painted already.
@@ -588,7 +589,7 @@ impl Desk {
             } else {
                 self.backdrop(ctx, g);
             }
-            if self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.layout(ctx) }
+            if self.retro(ctx) || self.phone_lying(ctx) {} else if phone::narrow(ctx) { self.phone_layout(ctx) } else { self.layout(ctx) }
         }
         self.overlays(ctx, show_news);
         if let Some(input) = preview_input {

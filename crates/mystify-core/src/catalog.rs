@@ -4355,6 +4355,31 @@ pub async fn load_user_top_artists(
     Ok(parse_top_artists(&v))
 }
 
+/// What someone played most in about the last year.
+#[derive(Clone, Debug, Default)]
+pub struct YearTop {
+    pub artists: Vec<Card>,
+    pub songs: Vec<Track>,
+    /// Whether this is only what was played on this device.
+    pub here: bool,
+}
+
+fn parse_top_songs(v: &Value) -> Vec<Track> {
+    let items = v.pointer("/data/me/profile/topTracks/items").and_then(Value::as_array);
+    items.into_iter().flatten().map(|i| i.get("data").or_else(|| i.get("track")).unwrap_or(i))
+        .filter(|t| t.get("uri").and_then(Value::as_str).is_some_and(|u| u.starts_with("spotify:track:")))
+        .map(|t| parse_track(t, "")).collect()
+}
+
+/// Loads the artists and songs the listener played most in about the last year.
+pub async fn load_year_top(pf: &Pathfinder, limit: u64) -> Result<YearTop, SpotifyError> {
+    let input = serde_json::json!({ "offset": 0, "limit": limit, "sortBy": "AFFINITY", "timeRange": "LONG_TERM" });
+    let v = pf
+        .web("userTopContent", serde_json::json!({ "includeTopArtists": true, "topArtistsInput": input, "includeTopTracks": true, "topTracksInput": input }))
+        .await?;
+    Ok(YearTop { artists: parse_top_artists(&v), songs: parse_top_songs(&v), here: false })
+}
+
 /// Loads a public Spotify profile (header, public playlists, followers and
 /// following shelves) via spclient `/user-profile-view/v3`.
 pub async fn load_user_profile(
@@ -5587,6 +5612,13 @@ mod tests {
         assert_eq!(cards[0].kind, EntityKind::Artist);
         assert!(cards[0].round);
         assert_eq!(cards[0].art.sources[0].url, "https://i.scdn.co/image/abc");
+        let v = serde_json::json!({"data": {"me": {"profile": {"topTracks": {"items": [
+            {"data": {"__typename": "Track", "uri": "spotify:track:t1", "name": "Tide", "duration": {"totalMilliseconds": 5000},
+                "artists": {"items": [{"uri": "spotify:artist:a1", "profile": {"name": "One"}}]}}},
+            {"data": {"__typename": "NotFound"}}
+        ]}}}}});
+        let songs = parse_top_songs(&v);
+        assert_eq!((songs.len(), songs[0].title.as_str(), songs[0].artist_names.as_str(), songs[0].duration_ms), (1, "Tide", "One", 5000));
     }
 
     #[test]

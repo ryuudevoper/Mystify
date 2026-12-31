@@ -8,6 +8,7 @@ mod journal;
 mod page;
 pub mod picture;
 mod recap;
+pub mod retro;
 #[cfg(test)]
 mod tests;
 
