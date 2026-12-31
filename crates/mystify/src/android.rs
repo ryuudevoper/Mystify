@@ -41,6 +41,11 @@ pub fn share(link: &str) {
     ask(json!({ "share": link }))
 }
 
+/// Puts a picture into the gallery and lets the listener send it.
+pub fn picture(file: &std::path::Path) {
+    ask(json!({ "picture": file.to_string_lossy() }))
+}
+
 /// Opens the question of Android. It erases what the app has kept as well.
 pub fn uninstall() {
     ask(json!({ "uninstall": true }))

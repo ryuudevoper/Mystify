@@ -31,6 +31,9 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 smithay-clipboard = "0.7.2"
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
 

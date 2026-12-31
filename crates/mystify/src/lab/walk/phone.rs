@@ -207,6 +207,9 @@ async fn fingers_push_pull_and_tap_twice() {
     w.frames(4);
     w.save("phone-pull");
     assert!(w.desk().v.player_pull > 150.);
+    let title = w.desk().audio.now_playing.clone().unwrap().title;
+    let lower = w.node_anywhere(&title).unwrap().rect.top();
+    assert!(lower > 850., "it goes along with the finger: {lower}");
     for n in 1..=9 { w.events(&[E::TouchMove(1, cover + vec2(0., 200. - 20. * n as f32))]) }
     w.events(&[E::TouchEnd(1, cover + vec2(0., 20.))]);
     w.wait().await;

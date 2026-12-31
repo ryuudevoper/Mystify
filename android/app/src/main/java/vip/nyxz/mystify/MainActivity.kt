@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -24,9 +25,11 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.system.Os
 import android.text.InputType
+import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.OrientationEventListener
@@ -257,6 +260,7 @@ class MainActivity : NativeActivity() {
             m.has("open") -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.getString("open"))))
             m.has("share") -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, m.getString("share")), null))
             m.has("uninstall") -> startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")))
+            m.has("picture") -> keep(File(m.getString("picture")))
             m.has("buzz") -> buzz(m.getString("buzz"))
             m.has("rotate") -> rotate(m.getBoolean("rotate"))
             m.has("needs") -> {
@@ -276,6 +280,26 @@ class MainActivity : NativeActivity() {
 
     override fun onRequestPermissionsResult(code: Int, names: Array<String>, results: IntArray) {
         if (code == 2) Bridge.send("music", results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+    }
+
+    /** Moves a picture from the folder of the app into the gallery, and offers to send it. */
+    private fun keep(file: File) {
+        Thread {
+            try {
+                val about = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Mystify")
+                }
+                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, about) ?: return@Thread
+                contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+                file.delete()
+                val send = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                runOnUiThread { startActivity(Intent.createChooser(send, null)) }
+            } catch (e: Exception) {
+                Log.w("Mystify", "the picture was not kept", e)
+            }
+        }.start()
     }
 
     /** Follows what the owner of the phone has set for touches. */

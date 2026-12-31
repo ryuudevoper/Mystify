@@ -104,6 +104,12 @@ impl Jobs {
 impl Desk {
     pub(crate) fn picture_shared(&mut self, ctx: &mut Context, result: Shared) {
         match result {
+            #[cfg(target_os = "android")]
+            Ok(Some(path)) => {
+                android::picture(&path);
+                ctx.toast(Some(Icon::Check), tr("Picture saved to your gallery"))
+            }
+            #[cfg(not(target_os = "android"))]
             Ok(Some(path)) => {
                 ctx.toast(Some(Icon::Check), tr("Picture saved to Downloads"));
                 css::open_folder(&path);

@@ -400,8 +400,9 @@ impl Desk {
             self.phone_head(ctx, head, 1. - expand);
             // Behind the keyboard they would only be in the way of what is typed.
             if keyboard(ctx) < 80. {
+                // It lies above the big player, so it waits until that is nearly gone.
                 above(ctx, "phone-foot", all, |ui| {
-                    ui.opacity = 1. - expand;
+                    ui.opacity = (1. - expand * 1.7).max(0.);
                     self.phone_tabs(ui, tabs);
                     self.phone_bar(ui, bar)
                 })
@@ -551,8 +552,10 @@ impl Desk {
         let words = self.v.stage.mode == 1 && song.as_ref().is_some_and(|t| self.stage_has_lyrics(t));
         let film = !words && self.video_behind();
         let color = self.cover_color(song.as_ref().map(|t| (&t.art, t.color)));
-        region(ctx, "stage", all.translate(vec2(0., 60. * (1. - t) + self.v.player_pull * 0.8)), |ui| {
-            ui.opacity = t;
+        // Everything on it goes along with the finger, and the ground behind it stays.
+        let s = s.translate(vec2(0., 60. * (1. - t) + self.v.player_pull * 0.8));
+        region(ctx, "stage", all, |ui| {
+            ui.opacity = (t * 1.5).min(1.);
             ui.clip = all;
             let dark = css::active().bg_top.unwrap_or(Color::BLACK);
             ui.painter().gradient(all, 0., color.lerp(dark, 0.30), color.lerp(dark, 0.88), vec2(0., 1.));
