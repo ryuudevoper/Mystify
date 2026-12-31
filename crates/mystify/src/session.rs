@@ -1928,13 +1928,22 @@ fn evict_page_map(
         }
         self.scan()
     }
-    /// The small player on the taskbar and the line that is sung, while the window is away.
+    /// The small player on the taskbar and the line that is sung, while the window is away or lies
+    /// behind others. `focused` is `None` while no frames are drawn.
     #[cfg(windows)]
-    pub fn sync_taskbar(&mut self, away: bool) {
-        if !away {
-            self.v.lyrics_seen = self.lyrics_in_sight()
+    pub fn sync_taskbar(&mut self, focused: Option<bool>) {
+        let (away, gone) = (focused != Some(true), focused.is_none());
+        if !gone {
+            self.v.lyrics_seen = self.lyrics_in_sight();
+            // Some frames in a second are enough for what counts on by itself.
+            if away && self.v.taskbar_told.is_some_and(|(at, uri, playing)| at.elapsed() < Duration::from_millis(250) && playing == self.audio.is_playing() && uri == self.audio.now_playing.as_ref().map_or(0, |t| Id::new(&t.uri).0)) {
+                return;
+            }
+            self.v.taskbar_told = away.then(|| (Instant::now(), self.audio.now_playing.as_ref().map_or(0, |t| Id::new(&t.uri).0), self.audio.is_playing()))
+        } else {
+            self.v.taskbar_told = None
         }
-        let verse = if away { self.taskbar_verse() } else { None };
+        let verse = if away { self.taskbar_verse(gone) } else { None };
         let a = &self.audio;
         let song = a.now_playing.as_ref().filter(|_| away && !self.extra.no_taskbar_player).map(|t| taskbar::Song {
             title: t.title.clone(),
@@ -1947,24 +1956,26 @@ fn evict_page_map(
         if self.extra.no_taskbar_player && !self.extra.taskbar_lyrics() {
             self.v.taskbar = None
         } else if song.is_some() || verse.is_some() || self.v.taskbar.is_some() {
-            self.v.taskbar.get_or_insert_with(taskbar::Bar::new).show(song, verse)
+            self.v.taskbar.get_or_insert_with(taskbar::Bar::new).show(song, verse, if gone { 0 } else { tray::window() })
         }
     }
-    /// What is sung now, if the lyrics were open when the window went away. No frame is drawn
-    /// meanwhile, so what the lyrics of the next song need happens here.
+    /// What is sung now, if the lyrics were open when the window went away. If that is `gone`, no
+    /// frame is drawn, and what the lyrics of the next song need happens here.
     #[cfg(windows)]
-    fn taskbar_verse(&mut self) -> Option<taskbar::Verse> {
+    fn taskbar_verse(&mut self, gone: bool) -> Option<taskbar::Verse> {
         if !self.v.lyrics_seen || !self.extra.taskbar_lyrics() {
             return None;
         }
         let song = self.audio.now_playing.clone()?;
         let key = Route::Lyrics(song.uri.clone());
-        while let Ok(event) = self.rx.try_recv() {
-            self.v.held.push_back(event)
-        }
-        for event in std::mem::take(&mut self.v.held) {
-            if let Some(other) = self.lyrics_event(event) {
-                self.v.held.push_back(other)
+        if gone {
+            while let Ok(event) = self.rx.try_recv() {
+                self.v.held.push_back(event)
+            }
+            for event in std::mem::take(&mut self.v.held) {
+                if let Some(other) = self.lyrics_event(event) {
+                    self.v.held.push_back(other)
+                }
             }
         }
         if !self.v.offline || local_files::is_local_uri(&song.uri) {
@@ -2471,7 +2482,7 @@ fn evict_page_map(
         }
         self.sync_tray();
         #[cfg(windows)]
-        self.sync_taskbar(false);
+        self.sync_taskbar(Some(ctx.input.focused));
         if ctx.time > 0.25 {
             self.extensions_step(Some(ctx));
         } else if !self.v.hotkeys_tried || !self.v.media_tried || !self.extra.extensions.is_empty() || self.themes.find(self.effective_theme()).is_some_and(|t| t.script.is_some()) {

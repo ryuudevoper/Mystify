@@ -1770,6 +1770,9 @@ pub struct View {
     pub retro: Option<listening::retro::Retro>,
     /// Settings from another device that were pasted.
     pub settings_text: String,
+    /// When it was last told what plays, that song, and whether it played.
+    #[cfg(windows)]
+    pub taskbar_told: Option<(Instant, u64, bool)>,
     /// Whether the lyrics were open in the last frame.
     pub lyrics_seen: bool,
     pub device_profiles: device_profiles::Monitor,

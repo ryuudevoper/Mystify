@@ -25,7 +25,6 @@
  "An import is already in progress.": "Já há uma importação em andamento.",
  "Answer the question that Discord shows.": "Responda à pergunta que o Discord mostrou.",
  "Any order": "Qualquer ordem",
- "Appears on the free part of the taskbar while Mystify is minimized, and takes the size that fits.": "Aparece na parte livre da barra de tarefas enquanto o Mystify está minimizado, no tamanho que couber.",
  "Apr": "Abr",
  "Asks once more before anything is removed.": "Pergunta mais uma vez antes de remover qualquer coisa.",
  "Audio output disconnected. Choose an output before resuming.": "A saída de áudio foi desconectada. Escolha outra antes de continuar.",
@@ -511,7 +510,6 @@
  "Words follow the voice in the song": "Palavras seguem a voz da música",
  "Mystify listens to the song on this device, so long notes stay lit as long as they are sung. Nothing is sent anywhere.": "O Mystify escuta a música neste aparelho, e a nota longa fica acesa enquanto é cantada. Nada é enviado.",
  "Lyrics on the taskbar": "Letra na barra de tarefas",
- "The line that is sung and its translation, if the lyrics were open when you minimized Mystify.": "Mostra o verso cantado e a tradução, se a letra estava aberta quando você minimizou o Mystify.",
  "Colors glimmer with light, high beats": "Cores cintilam de leve com as batidas agudas",
  "Your year in music": "Seu ano em música",
  "Looking at what you played…": "Vendo o que você ouviu…",
@@ -549,5 +547,7 @@
  "Couldn’t save the settings. Check disk space and permissions.": "Não deu para salvar as configurações. Veja o espaço em disco e as permissões.",
  "There are no Mystify settings in this.": "Isso não tem configurações do Mystify.",
  "These settings are in use now. Open Mystify again so that all of them count.": "Configurações aplicadas. Abra o Mystify de novo para todas valerem.",
- "Open Mystify on your phone": "Abra o Mystify no celular"
+ "Open Mystify on your phone": "Abra o Mystify no celular",
+ "Appears on the free part of the taskbar while Mystify is minimized or behind other windows, and takes the size that fits.": "Aparece na parte livre da barra de tarefas quando o Mystify está minimizado ou atrás de outra janela, no tamanho que couber.",
+ "The line that is sung and its translation next to the clock, while the lyrics are open in Mystify but it is minimized or behind other windows.": "Mostra o verso cantado e a tradução ao lado do relógio, quando a letra está aberta no Mystify mas ele está minimizado ou atrás de outra janela."
 }

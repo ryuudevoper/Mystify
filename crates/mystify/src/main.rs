@@ -909,7 +909,7 @@ impl App for Mystify {
             d.sleep_poll(None);
             d.sync_tray();
             #[cfg(windows)]
-            d.sync_taskbar(true);
+            d.sync_taskbar(None);
             d.extensions_step(None);
         }
         #[cfg(target_os = "macos")]

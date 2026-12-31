@@ -220,7 +220,7 @@ impl Words {
         }
     }
     fn step(&mut self, window: HWND) -> Result<u32> {
-        let verse = lock(&self.shared.verse).clone();
+        let verse = lock(&self.shared.verse).clone().filter(|_| self.shared.wanted());
         let place = *lock(&self.shared.words_place);
         let (Some(verse), Some((left, right)), Ok((bar, r, scale))) = (verse, place, open_bar()) else {
             self.hide(window);

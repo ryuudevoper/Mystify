@@ -1,5 +1,5 @@
-//! A small player on the free part of the Windows taskbar while the window is minimized, and the
-//! line that is sung next to it.
+//! A small player on the free part of the Windows taskbar while the window is minimized or
+//! lies behind others, and the line that is sung next to it.
 //!
 //! Each is a window of its own that belongs to the taskbar, so it stays above it and goes away with
 //! it under a full screen. Explorer waits for the thread of such a window now and then, so that
@@ -71,9 +71,47 @@ struct Shared {
     verse: Mutex<Option<Verse>>,
     words_place: Mutex<Option<(i32, i32)>>,
     words_window: AtomicIsize,
+    /// The window of the app while that is open, or 0. Then both only come when others cover it.
+    open: AtomicIsize,
+    covered: AtomicBool,
     light: AtomicBool,
     window: AtomicIsize,
     ended: AtomicBool,
+}
+
+impl Shared {
+    fn wanted(&self) -> bool {
+        self.open.load(Relaxed) == 0 || self.covered.load(Relaxed)
+    }
+}
+
+/// Whether other windows lie over most of `window`. The one that is used never counts as covered.
+fn is_covered(window: HWND) -> bool {
+    const ACROSS: i32 = 6;
+    const DOWN: i32 = 5;
+    unsafe {
+        if GetForegroundWindow() == window || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetWindowRect(window, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return false;
+        }
+        // A maximized one goes a little beyond the screen.
+        let s = info.rcWork;
+        let (l, t, r, b) = (r.left.max(s.left), r.top.max(s.top), r.right.min(s.right), r.bottom.min(s.bottom));
+        if r <= l || b <= t {
+            return false;
+        }
+        let over = (0..ACROSS * DOWN).filter(|n| {
+            let at = POINT { x: l + (r - l) * (2 * (n % ACROSS) + 1) / (2 * ACROSS), y: t + (b - t) * (2 * (n / ACROSS) + 1) / (2 * DOWN) };
+            let mut process = 0;
+            GetWindowThreadProcessId(GetAncestor(WindowFromPoint(at), GA_ROOT), Some(&mut process));
+            process != std::process::id()
+        }).count() as i32;
+        over * 100 >= ACROSS * DOWN * 60
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -90,8 +128,13 @@ impl Bar {
         let _ = std::thread::Builder::new().name("taskbar-look".into()).spawn(move || look_thread(b));
         Self(shared)
     }
-    /// Shows this song and what is sung of it, or nothing.
-    pub fn show(&self, song: Option<Song>, verse: Option<Verse>) {
+    /// Shows this song and what is sung of it, or nothing. While the window of the app is `open`,
+    /// they wait until something covers that.
+    pub fn show(&self, song: Option<Song>, verse: Option<Verse>, open: isize) {
+        if self.0.open.swap(open, Relaxed) != open {
+            self.0.covered.store(false, Relaxed);
+            self.poke()
+        }
         let (mut now, mut words) = (lock(&self.0.song), lock(&self.0.verse));
         let verse = verse.map(|v| v.after(words.as_ref()));
         let other = *now != song || words.is_some() != verse.is_some();
@@ -205,6 +248,7 @@ fn look_thread(shared: Arc<Shared>) {
     let automation: Option<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
     let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().ok();
     let mut looked: Option<Instant> = None;
+    let mut since: Option<Instant> = None;
     while !shared.ended.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(150));
         let art = lock(&shared.song).as_ref().map(|s| s.art.clone());
@@ -212,7 +256,16 @@ fn look_thread(shared: Arc<Shared>) {
             looked = None;
             continue;
         }
-        if looked.is_none_or(|at| at.elapsed() > Duration::from_millis(1200)) {
+        let open = shared.open.load(Relaxed);
+        if open != 0 {
+            // Not for what only passes by, but gone at once when the app is wanted again.
+            since = is_covered(HWND(open as _)).then(|| since.unwrap_or_else(Instant::now));
+            let covered = since.is_some_and(|at| at.elapsed() > Duration::from_millis(450));
+            if shared.covered.swap(covered, Relaxed) != covered {
+                poke(&shared)
+            }
+        }
+        if shared.wanted() && looked.is_none_or(|at| at.elapsed() > Duration::from_millis(1200)) {
             looked = Some(Instant::now());
             let light = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").and_then(|k| k.get_u32("SystemUsesLightTheme")).is_ok_and(|v| v == 1);
             let found = automation.as_ref().map(find_gaps);
@@ -657,7 +710,7 @@ impl State {
                 let _ = DestroyWindow(window);
                 return;
             }
-            let song = lock(&self.shared.song).clone();
+            let song = lock(&self.shared.song).clone().filter(|_| self.shared.wanted());
             let place = if song.is_some() { self.place() } else { Err("") };
             let why = place.as_ref().err().copied().unwrap_or("");
             if why != self.why {
@@ -783,7 +836,7 @@ mod tests {
             Line { from, until: from + 1300, text: text.into(), translation: Some(meaning.into()), words: vec![(0, half, from, from + 500), (half + 1, text.len() as u32, from + 500, from + 1300)] }
         };
         let lines = Arc::new((0..12u64).map(|n| if n % 2 == 0 { line(n * 1500, "Tell me how many roads it takes", "Me diz quantas estradas ainda faltam") } else { line(n * 1500, "Only the rain", "Só a chuva") }).collect::<Vec<_>>());
-        bar.show(Some(song), Some(Verse { lines, ms: 0., at: Instant::now(), playing: true }));
+        bar.show(Some(song), Some(Verse { lines, ms: 0., at: Instant::now(), playing: true }), 0);
         let window = || HWND(bar.0.window.load(Relaxed) as _);
         let seen = || unsafe { !window().is_invalid() && IsWindowVisible(window()).as_bool() };
         assert!(wait(6., &seen), "free {:?}, or is something on the whole screen?", *lock(&bar.0.place));
@@ -802,7 +855,14 @@ mod tests {
         assert!(its.left >= mine.right || its.right <= mine.left, "side by side");
         std::thread::sleep(Duration::from_millis(std::env::var("STAY").map_or(0, |s| s.parse().unwrap())));
         assert!(mine.top >= all.top && mine.bottom <= all.bottom && mine.left >= all.left);
-        bar.show(None, None);
+        // While the app is open and used, nothing is there. No window is not covered either.
+        let song = lock(&bar.0.song).clone();
+        let verse = lock(&bar.0.verse).clone();
+        bar.show(song.clone(), verse.clone(), 1);
+        assert!(wait(3., &|| !seen() && unsafe { !IsWindowVisible(words).as_bool() }));
+        bar.show(song, verse, 0);
+        assert!(wait(3., &seen));
+        bar.show(None, None, 0);
         assert!(wait(3., &|| !seen()));
         let gone = window();
         drop(bar);

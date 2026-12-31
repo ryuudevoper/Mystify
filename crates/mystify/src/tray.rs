@@ -42,6 +42,11 @@ pub fn toggle() {
     imp::push(Command::Toggle)
 }
 
+/// The window of the app, or 0.
+#[cfg(windows)]
+pub fn window() -> isize {
+    imp::window()
+}
 /// Does what a button of the tray menu does.
 #[cfg(windows)]
 pub fn push(command: Command) {
@@ -903,6 +908,9 @@ mod imp {
     const SUBCLASS_ID: usize = 2;
 
     static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+    pub fn window() -> isize {
+        HWND_RAW.load(Ordering::Relaxed)
+    }
     static HICON_RAW: AtomicIsize = AtomicIsize::new(0);
     static BUTTON_CREATED: AtomicU32 = AtomicU32::new(0);
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
