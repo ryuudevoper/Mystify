@@ -140,7 +140,12 @@ const MOST_KEPT: usize = 3000;
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum Kept {
-    Now { editions: Pairs },
+    Now {
+        editions: Pairs,
+        /// Whether the song was looked for as well when this is another version of it.
+        #[serde(default)]
+        versions: bool,
+    },
     Before(Pairs),
 }
 
@@ -151,21 +156,21 @@ fn kept_file(uri: &str, language: &str) -> Option<std::path::PathBuf> {
 }
 
 /// What was kept, and whether it is still good without asking again. `enough` says whether it is all of the song.
-fn read_kept(file: &std::path::Path, enough: impl Fn(&Pairs) -> bool) -> Option<(Pairs, bool)> {
+fn read_kept(file: &std::path::Path, version: bool, enough: impl Fn(&Pairs) -> bool) -> Option<(Pairs, bool)> {
     let kept: Kept = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let age = std::fs::metadata(file).ok()?.modified().ok()?.elapsed().unwrap_or_default();
     Some(match kept {
         // Only one edition was looked at then.
         Kept::Before(known) => (known, false),
-        Kept::Now { editions } => {
-            let good = age < if enough(&editions) { KEPT } else { KEPT_WITHOUT };
+        Kept::Now { editions, versions } => {
+            let good = (versions || !version) && age < if enough(&editions) { KEPT } else { KEPT_WITHOUT };
             (editions, good)
         }
     })
 }
 
 fn keep(file: &std::path::Path, known: &Pairs) {
-    let (Some(dir), Ok(text)) = (file.parent(), serde_json::to_string(&serde_json::json!({ "editions": known }))) else { return };
+    let (Some(dir), Ok(text)) = (file.parent(), serde_json::to_string(&serde_json::json!({ "editions": known, "versions": true }))) else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
@@ -181,7 +186,7 @@ fn keep(file: &std::path::Path, known: &Pairs) {
 
 /// `None` if there was no answer. `enough` says whether other editions of the song are not needed.
 async fn fetch_known(api: &ApiClient, track: &Track, language: &str, enough: impl Fn(&Pairs) -> bool) -> Option<Pairs> {
-    let title = clean_search_title(&track.title);
+    let title = song_of(&track.title);
     let artist = track.artists.first().map_or(&track.artist_names, |a| &a.name);
     let found = find_track(api, track).await?;
     let Some(id) = found["track_id"].as_u64() else { return Some(Vec::new()) };
@@ -268,6 +273,28 @@ fn word_times(body: &str) -> Option<Lyrics> {
     (!lines.is_empty() && ordered).then(|| Lyrics { sync_type: "SYLLABLE_SYNCED".into(), lines, provider: Some("musixmatch".into()), provider_display_name: Some("Musixmatch".into()), ..Default::default() })
 }
 
+/// The title without what tells a version of a song from the song: "Harbor - Acoustic" is "Harbor".
+/// What is sung is mostly the same, and only one of them may have a translation.
+fn song_of(title: &str) -> String {
+    const VERSIONS: [&str; 16] = ["acoustic", "stripped", "live", "sped", "slowed", "nightcore", "demo", "remix", "mix", "edit", "version", "session", "sessions", "unplugged", "instrumental", "mixed"];
+    let mut s = clean_search_title(title);
+    loop {
+        let cut = if let Some(n) = s.rfind(" - ") {
+            Some((n, n + 3))
+        } else if s.ends_with([')', ']']) {
+            s.rfind(['(', '[']).map(|n| (n, n + 1))
+        } else {
+            None
+        };
+        let Some((end, from)) = cut else { return s };
+        let version = s[from..].to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| VERSIONS.contains(&w));
+        if !version || s[..end].trim().is_empty() {
+            return s;
+        }
+        s = clean_search_title(&s[..end])
+    }
+}
+
 type Song = (Vec<char>, Vec<char>);
 fn found_song(title: &str, artist: &str) -> Song {
     (letters(&clean_search_title(title)), letters(artist))
@@ -313,7 +340,7 @@ fn covers(lines: &[Voices<String>], known: &Pairs) -> bool {
 /// there at once the next time, also without a connection.
 pub async fn load_translation(api: &ApiClient, track: &Track, language: &str, lines: &[Voices<String>]) -> Option<Vec<Voices<Option<String>>>> {
     let file = kept_file(&track.uri, language);
-    let kept = file.as_deref().and_then(|f| read_kept(f, |known| covers(lines, known)));
+    let kept = file.as_deref().and_then(|f| read_kept(f, song_of(&track.title) != clean_search_title(&track.title), |known| covers(lines, known)));
     let known = match kept {
         Some((known, true)) => known,
         old => match fetch_known(api, track, language, |known| covers(lines, known)).await {
@@ -475,7 +502,7 @@ fn place(lines: &[String], known: &[(String, String)], left: f32) -> Vec<Option<
     for (line, text) in lines.iter().zip(&mut out) {
         // One that is all in brackets stays so.
         if let Some(text) = text.as_mut().filter(|t| !t.starts_with('(') && line.starts_with('(') && line.ends_with(')')) {
-            *text = format!("({text})")
+            *text = format!("({})", text.replace(" (", ", ").replace(['(', ')'], ""))
         }
     }
     out
@@ -573,21 +600,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mystify-kept-{}", std::process::id()));
         let file = dir.join("a.pt.json");
         let all = |known: &Pairs| !known.is_empty();
-        assert!(read_kept(&file, all).is_none());
+        assert!(read_kept(&file, false, all).is_none());
         let known = vec![("Hold me".to_owned(), "Me abraça".to_owned())];
         keep(&file, &known);
-        assert_eq!(read_kept(&file, all), Some((known.clone(), true)));
+        assert_eq!(read_kept(&file, false, all), Some((known.clone(), true)));
         // Part of a song is asked for again sooner, as listeners go on translating it.
         let week = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(week).unwrap();
-        assert_eq!(read_kept(&file, all), Some((known.clone(), true)));
-        assert_eq!(read_kept(&file, |_| false), Some((known.clone(), false)));
+        assert_eq!(read_kept(&file, false, all), Some((known.clone(), true)));
+        assert_eq!(read_kept(&file, false, |_| false), Some((known.clone(), false)));
         // From when only one edition was looked at. Still there without a connection.
         std::fs::write(&file, r#"[["Hold me","Me abraça"]]"#).unwrap();
-        assert_eq!(read_kept(&file, all), Some((known, false)));
+        assert_eq!(read_kept(&file, false, all), Some((known, false)));
+        // A version of a song, from when the song itself was not looked for.
+        std::fs::write(&file, r#"{"editions":[["Hold me","Me abraça"]]}"#).unwrap();
+        assert!(read_kept(&file, false, all).unwrap().1 && !read_kept(&file, true, all).unwrap().1);
         // Songs without a translation are not asked for each time either.
         keep(&file, &Vec::new());
-        assert_eq!(read_kept(&file, all), Some((Vec::new(), true)));
+        assert_eq!(read_kept(&file, false, all), Some((Vec::new(), true)));
         std::fs::remove_dir_all(dir).unwrap();
         // Only names that stay inside the folder.
         assert!(kept_file("spotify:track:../../x", "pt").is_none());
@@ -615,6 +645,11 @@ mod tests {
         ] });
         assert_eq!(editions(&found, &found_song("Harbor", "The Rowers"), 1), [4, 2]);
         assert!(editions(&Value::Null, &found_song("Harbor", "The Rowers"), 1).is_empty());
+        // A version of it looks for the song.
+        for title in ["Harbor (Old Town) - Stripped", "Harbor (Old Town) [Live at Home]", "Harbor (Old Town) (Acoustic) - Sped Up", "Harbor (Old Town)"] {
+            assert_eq!(song_of(title), "Harbor (Old Town)");
+        }
+        assert_eq!((song_of("Live"), song_of("(Live)"), song_of("Alive - Olive")), ("Live".into(), "(Live)".into(), "Alive - Olive".into()));
 
         let p = |a: &str, b: &str| (a.to_owned(), b.to_owned());
         let lines: Vec<Voices<String>> = ["Row until the morning", "The harbor is closed", "Hold the light"].map(|l| (l.to_owned(), None)).into();
