@@ -24,7 +24,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.view.KeyEvent
 import org.json.JSONObject
 import java.net.URL
 
@@ -43,17 +42,10 @@ class PlayerService : Service() {
 
         private const val CHANNEL = "player"
         private const val NOTE = 1
-
-        /** The keys on headphones. What they do is decided in `headset.rs`. */
-        private val BUTTONS = setOf(
-            KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS
-        )
     }
 
     private lateinit var session: MediaSession
     private lateinit var awake: PowerManager.WakeLock
-    private lateinit var clicked: PowerManager.WakeLock
     private lateinit var focus: AudioFocusRequest
     private var focused = false
     private var paused = false
@@ -74,7 +66,6 @@ class PlayerService : Service() {
             NotificationChannel(CHANNEL, "Mystify", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
         )
         awake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mystify:player")
-        clicked = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mystify:click").apply { setReferenceCounted(false) }
         focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setOnAudioFocusChangeListener { change ->
@@ -94,30 +85,7 @@ class PlayerService : Service() {
                     }
                 }
             }.build()
-        session = MediaSession(this, "Mystify").apply {
-            setCallback(object : MediaSession.Callback() {
-                override fun onMediaButtonEvent(intent: Intent): Boolean {
-                    @Suppress("DEPRECATION")
-                    val key = intent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-                    if (key == null || key.keyCode !in BUTTONS) return super.onMediaButtonEvent(intent)
-                    if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) {
-                        // Another click may follow, and the phone must not fall asleep over it.
-                        clicked.acquire(1500)
-                        Bridge.send("headset", key.keyCode)
-                    }
-                    return true
-                }
-
-                override fun onPlay() = Bridge.send("control", "play")
-                override fun onPause() = Bridge.send("control", "pause")
-                override fun onStop() = Bridge.send("control", "pause")
-                override fun onSkipToNext() = Bridge.send("control", "next")
-                override fun onSkipToPrevious() = Bridge.send("control", "previous")
-                override fun onCustomAction(action: String, extras: Bundle?) = Bridge.send("control", action)
-                override fun onSeekTo(position: Long) = Bridge.send("seek", position)
-            })
-            isActive = true
-        }
+        session = Deck.session(this).apply { isActive = true }
         registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         show()
     }
@@ -142,7 +110,9 @@ class PlayerService : Service() {
         unregisterReceiver(noisy)
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(focus)
         if (awake.isHeld) awake.release()
-        session.release()
+        // The car and headphones may still hold on to it.
+        session.isActive = false
+        session.setPlaybackState(PlaybackState.Builder().setActions(Deck.ACTIONS).setState(PlaybackState.STATE_NONE, 0, 1f).build())
         // Its buttons start the app from here on.
         PlayerWidget.refresh(applicationContext)
         super.onDestroy()
@@ -206,10 +176,7 @@ class PlayerService : Service() {
         session.setPlaybackState(
             PlaybackState.Builder()
                 .apply { heart?.let { addCustomAction(PlaybackState.CustomAction.Builder("like", like, it).build()) } }
-                .setActions(
-                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
-                        PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO
-                )
+                .setActions(Deck.ACTIONS)
                 .setState(if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED, s.optLong("position"), 1f)
                 .build()
         )

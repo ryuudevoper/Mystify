@@ -176,6 +176,15 @@ pub fn pick_extension() -> Option<String> {
     )
 }
 
+pub fn pick_settings() -> Option<String> {
+    #[cfg(windows)]
+    return run_dialog_filtered(FOS_FILEMUSTEXIST, Some(("Mystify settings", "*.json")));
+    #[cfg(target_os = "macos")]
+    return run_dialog(r#"choose file with prompt "Mystify settings""#);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    run_dialog(&["--file-selection", "--file-filter=JSON | *.json"], &["--getopenfilename", ".", "*.json"])
+}
+
 pub fn pick_theme() -> Option<String> {
     #[cfg(windows)]
     return run_dialog(FOS_FILEMUSTEXIST);

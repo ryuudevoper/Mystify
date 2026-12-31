@@ -2683,6 +2683,7 @@ fn evict_page_map(
     pub fn tell_media(&mut self) {
         let liked = self.audio.now_playing.as_ref().is_some_and(|t| self.saved(&t.uri));
         let stops = self.extra.stop_when_closed;
+        android::shelf(&self.jobs, self.library());
         headset::OFF.store(self.extra.no_headset_button, std::sync::atomic::Ordering::Relaxed);
         if let Some(m) = &mut self.media {
             (m.liked, m.stops) = (liked, stops)

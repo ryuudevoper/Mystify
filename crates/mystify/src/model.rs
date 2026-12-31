@@ -1768,6 +1768,8 @@ pub struct View {
     #[cfg(windows)]
     pub taskbar_lines: (usize, Arc<Vec<taskbar::Line>>),
     pub retro: Option<listening::retro::Retro>,
+    /// Settings from another device that were pasted.
+    pub settings_text: String,
     /// Whether the lyrics were open in the last frame.
     pub lyrics_seen: bool,
     pub device_profiles: device_profiles::Monitor,

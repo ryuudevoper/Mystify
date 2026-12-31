@@ -102,6 +102,8 @@ async fn an_update_is_told_and_explained() {
         assert!(!w.desk().updater.visible());
         w.save(&format!("update-{tag}-0-icon"));
         let icon = tf("Update to {version}", &[("version", "99.0.0")]);
+        // It is looked up again, as there may be a newer one by now.
+        w.desk().updater.simulate_update(Some("99.0.0"));
         w.click(&icon);
         w.wait().await;
         assert!(w.desk().updater.visible() && w.find(tr("Update Now")).is_some());

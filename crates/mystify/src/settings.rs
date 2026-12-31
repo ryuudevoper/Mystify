@@ -1503,6 +1503,7 @@ impl Desk {
                 }
             },
         );
+        self.carry_settings(ui);
         self.settings_card(
             ui,
             "updates",

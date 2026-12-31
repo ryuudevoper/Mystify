@@ -534,5 +534,20 @@
  "Push a song aside to queue it": "Deslizar a música para pôr na fila",
  "Vibrate with gestures": "Vibrar com os gestos",
  "Save energy while the battery is low": "Economizar energia com a bateria baixa",
- "Lyrics and colors become simpler and move less while the battery is low or the phone saves energy.": "A letra e as cores ficam mais simples e se mexem menos com a bateria baixa ou com a economia do celular ligada."
+ "Lyrics and colors become simpler and move less while the battery is low or the phone saves energy.": "A letra e as cores ficam mais simples e se mexem menos com a bateria baixa ou com a economia do celular ligada.",
+ "Take your settings along": "Levar suas configurações",
+ "To another computer, your phone or a friend": "Para outro PC, o celular ou um amigo",
+ "Looks, sound, lyrics and shortcuts go along. Your account, history, playlists and folders stay here.": "Vão junto a aparência, o som, a letra e os atalhos. Sua conta, seu histórico, suas playlists e suas pastas ficam aqui.",
+ "Save as a file": "Salvar em arquivo",
+ "Open a file": "Abrir um arquivo",
+ "Send as text": "Enviar como texto",
+ "Copy as text": "Copiar como texto",
+ "Copied. Send it in a message.": "Copiado. É só mandar numa mensagem.",
+ "Paste the text of settings here": "Cole aqui o texto das configurações",
+ "Use these settings": "Usar estas configurações",
+ "Settings saved to Downloads": "Configurações salvas em Downloads",
+ "Couldn’t save the settings. Check disk space and permissions.": "Não deu para salvar as configurações. Veja o espaço em disco e as permissões.",
+ "There are no Mystify settings in this.": "Isso não tem configurações do Mystify.",
+ "These settings are in use now. Open Mystify again so that all of them count.": "Configurações aplicadas. Abra o Mystify de novo para todas valerem.",
+ "Open Mystify on your phone": "Abra o Mystify no celular"
 }

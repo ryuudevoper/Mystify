@@ -320,6 +320,7 @@ impl Desk {
             Event::CastStarted(id, result) => self.cast_started(ctx, &id, result),
             Event::UpnpDevices(found) => self.v.casting.upnp.devices = found,
             Event::UpnpStopped(id, error) => self.upnp_stopped(ctx, id, error),
+            Event::Carried(found) => self.settings_carried(ctx, found),
             Event::Year(found) => self.year_loaded(ctx, found),
             Event::PictureShared(result) => self.picture_shared(ctx, result),
             Event::DownloadProgress(uri, title, done, total) => self.download_progress(ctx, &uri, &title, done, total),

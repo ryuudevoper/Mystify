@@ -98,6 +98,7 @@ pub enum Event {
     UpnpDevices(Vec<cast::upnp::soap::UpnpDevice>),
     UpnpStopped(u64, Option<String>),
     PictureShared(listening::picture::Shared),
+    Carried(carry::Found),
     Year(Option<mystify_core::catalog::YearTop>),
     /// Songs played before a restart, the latest first.
     Earlier(Vec<Track>),

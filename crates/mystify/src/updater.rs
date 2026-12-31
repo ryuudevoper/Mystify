@@ -796,7 +796,7 @@ impl Updater {
             asset: asset_name(version),
             size: 40_000_000,
             living: "9.0.0".into(),
-            notes: if cfg!(feature = "lab") { ["Um verso repetido usa a mesma tradução de quando apareceu antes, mesmo que venha sozinho.", "Fundo mais leve."].map(Into::into).into() } else { Vec::new() },
+            notes: if cfg!(feature = "lab") && version == "99.0.0" { ["Um verso repetido usa a mesma tradução de quando apareceu antes, mesmo que venha sozinho.", "Fundo mais leve."].map(Into::into).into() } else { Vec::new() },
             ..Default::default()
         })));
     }
@@ -1804,10 +1804,10 @@ mod tests {
         use rust_glass::input::Event::*;
         let mut up = Updater::default();
         let mut ctx = Context::new();
-        up.simulate_update(Some("99.0.0"));
+        up.simulate_update(Some("98.0.0"));
         up.check_now();
         assert!(up.poll_check(&mut ctx).is_none());
-        up.simulate_update(Some("99.0.1"));
+        up.simulate_update(Some("98.0.1"));
         for events in [
             vec![],
             vec![PointerMoved(vec2(400., 322.))],
@@ -1819,13 +1819,13 @@ mod tests {
             ctx.end_frame();
         }
         assert!(up.checking());
-        assert_eq!(up.poll_check(&mut ctx).expect("the last one").asset, asset_name("99.0.1"));
-        assert_eq!(up.offer.as_ref().unwrap().asset, asset_name("99.0.1"));
+        assert_eq!(up.poll_check(&mut ctx).expect("the last one").asset, asset_name("98.0.1"));
+        assert_eq!(up.offer.as_ref().unwrap().asset, asset_name("98.0.1"));
 
-        up.simulate_update(Some("99.0.1"));
+        up.simulate_update(Some("98.0.1"));
         up.begin_check(CheckKind::Download);
         let download = up.poll_check(&mut ctx).expect("confirmed the current offer");
-        assert_eq!(download.asset, asset_name("99.0.1"));
+        assert_eq!(download.asset, asset_name("98.0.1"));
     }
 
     #[test]

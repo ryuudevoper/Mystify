@@ -3015,7 +3015,7 @@ async fn updates_from_settings_and_sidebar() {
         w.click("Update to 99.0.0");
         w.wait().await;
         assert!(w.find("Update Now").is_some());
-        assert_eq!(w.desk().updater.summary(), "Update available: Mystify 99.0.1");
+        assert_eq!(w.desk().updater.summary(), "Update available: Mystify 99.0.1 + Living lyrics 9.0.0");
         w.save(&format!("refreshed-offer-{tag}"));
         w.click("Not Now");
         w.wait().await;

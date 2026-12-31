@@ -42,6 +42,22 @@
             android:name=".PlayerService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- The library in a car. It only answers Android Auto and the system. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/car" />
+        <service
+            android:name=".CarService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+        <!-- Only hands out covers of the servers of Spotify. -->
+        <provider
+            android:name=".CarArt"
+            android:authorities="vip.nyxz.mystify.art"
+            android:exported="true" />
         <receiver android:name=".InstallReceiver" android:exported="false" />
         <receiver
             android:name=".PlayerWidget"

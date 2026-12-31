@@ -59,6 +59,7 @@ use rust_glass::winit::{
 };
 #[cfg(any(not(windows), test))]
 mod canvas_codec;
+mod carry;
 mod changes;
 mod jam;
 mod library;

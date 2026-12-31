@@ -56,10 +56,14 @@ object Bridge {
             val running = PlayerService.running
             when {
                 running != null -> running.show()
-                // Android only lets a service start while the app is seen.
-                PlayerService.song?.optBoolean("playing") == true && activity?.seen == true ->
+                // Android only lets a service start while the app is seen, or what plays was asked for in a car.
+                PlayerService.song?.optBoolean("playing") == true && (activity?.seen == true || CarService.shown) ->
                     at.startForegroundService(Intent(at, PlayerService::class.java))
             }
+            return
+        }
+        if (m.has("shelf")) {
+            (activity ?: PlayerService.running)?.let { CarService.fill(it, m.getJSONObject("shelf")) }
             return
         }
         if (m.has("quit")) {

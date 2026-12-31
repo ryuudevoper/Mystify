@@ -236,6 +236,53 @@ fn headset_does(does: headset::Does) {
     control(PlayerCommand::SetPaused(paused));
 }
 
+static JOBS: Mutex<Option<Jobs>> = Mutex::new(None);
+
+/// Shows the library in a car. Call it as often as you like.
+pub fn shelf(jobs: &Jobs, items: &[LibraryItem]) {
+    static LAST: Mutex<(usize, usize)> = Mutex::new((0, 0));
+    let mut last = LAST.lock().unwrap();
+    let now = (items.as_ptr() as usize, items.len());
+    if *last == now || items.is_empty() {
+        return;
+    }
+    *last = now;
+    *JOBS.lock().unwrap() = Some(jobs.clone());
+    let group = |id: &str, name: &str, fits: &dyn Fn(&LibraryItem) -> bool| {
+        let items: Vec<Value> = items.iter().filter(|i| fits(i)).take(120).map(|i| {
+            let art = i.art.pick_ref(300).unwrap_or("");
+            json!({ "uri": i.uri, "name": i.name, "by": i.subtitle, "art": art })
+        }).collect();
+        json!({ "id": id, "name": name, "items": items })
+    };
+    let starts = |i: &LibraryItem, with: &str| i.uri.starts_with(with);
+    ask(json!({ "shelf": {
+        "closed": tr("Open Mystify on your phone"),
+        "groups": [
+            group("lists", tr("Playlists"), &|i| starts(i, "spotify:playlist:") || i.uri == crate::model::LIKED),
+            group("albums", tr("Albums"), &|i| starts(i, "spotify:album:")),
+            group("artists", tr("Artists"), &|i| starts(i, "spotify:artist:")),
+        ],
+    }}))
+}
+
+/// Plays what was chosen or asked for in the car. There may be nobody who draws a page meanwhile.
+fn play_from_car(route: Route) -> Option<()> {
+    let jobs = JOBS.lock().unwrap().clone()?;
+    let player = PLAYER.lock().unwrap().clone()?;
+    std::thread::spawn(move || {
+        let found = crate::block_on(async { tokio::time::timeout(Duration::from_secs(30), jobs.fetch(&route)).await });
+        let Ok(Ok(page)) = found else { return };
+        if let Some((label, uri, tracks)) = page.playback() {
+            let tracks: Vec<Track> = tracks.iter().filter(|t| t.is_playable()).cloned().collect();
+            if !tracks.is_empty() {
+                player.play_context(label.into(), uri.into(), tracks, 0)
+            }
+        }
+    });
+    Some(())
+}
+
 /// Whether the heart in the notification was pressed since the last call.
 pub fn like_pressed() -> bool {
     LIKED.swap(false, Relaxed)
@@ -284,6 +331,8 @@ fn told(message: &Value) -> Option<()> {
         // The keys on the side of the phone, while another device plays.
         "volume" => control(PlayerCommand::SetVolume(value.as_u64()? as f32 / 100.))?,
         "network" => mystify_core::spclient::set_metered(value.as_str()? == "metered"),
+        "play_uri" => play_from_car(Route::item(value.as_str()?))?,
+        "play_search" => play_from_car(Route::Search(value.as_str()?.into()))?,
         "saving" => {
             phone::set_saving(value.as_bool()?);
             tray::wake()
