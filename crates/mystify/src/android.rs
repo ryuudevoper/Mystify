@@ -256,7 +256,7 @@ pub fn shelf(jobs: &Jobs, items: &[LibraryItem]) {
     let group = |id: &str, name: &str, fits: &dyn Fn(&LibraryItem) -> bool| {
         let items: Vec<Value> = items.iter().filter(|i| fits(i)).take(120).map(|i| {
             let art = i.art.pick_ref(300).unwrap_or("");
-            json!({ "uri": i.uri, "name": i.name, "by": i.subtitle, "art": art })
+            json!({ "uri": i.uri, "name": i.name, "by": i18n::label(&i.subtitle), "art": art })
         }).collect();
         json!({ "id": id, "name": name, "items": items })
     };

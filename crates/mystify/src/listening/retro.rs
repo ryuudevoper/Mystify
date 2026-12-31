@@ -366,7 +366,8 @@ impl Desk {
 
         if let Some(copy) = share {
             let (many, _) = variety(&top.songs);
-            let first = match r.stats.as_ref().filter(|s| s.heard >= 30 * 60_000) {
+            let first = match r.stats.as_ref().filter(|s| s.heard >= 20 * 3_600_000) {
+                // Less than that looks like all of the year.
                 Some(s) => (tr("Listened in Mystify").to_owned(), duration(s.heard)),
                 None => (tr("Songs").to_owned(), top.songs.len().to_string()),
             };
